@@ -301,20 +301,85 @@ class UpdatePlannerTest {
         assertFalse(needsApkStep(dataOnly(obb(main11)), installedVersion = 10))
     }
 
+    /** [gameDataRefusal] as the job and the Updates list ask it: does the job install the APK, as [needsApkStep] says. */
+    private fun refusal(entry: Game, installedVersion: Long?, record: InstallRecord?, otherInstaller: Boolean = false) =
+        gameDataRefusal(entry, installedVersion, needsApkStep(entry, installedVersion), record, otherInstaller)
+
     @Test
     fun gameDataWithoutAnAppFileIsRefusedUnlessQuestShelfInstalledTheGame() {
         val entry = dataOnly(obb(main11))
-        assertTrue(dataOnlyRefusal(entry, installedVersion = 10, record = null)!!.contains("did not install"))
-        assertTrue(dataOnlyRefusal(entry, installedVersion = null, record = null) != null)
-        assertTrue(dataOnlyRefusal(entry, installedVersion = 10, record = InstallRecord(pkg, 9)) != null)
-        assertTrue(dataOnlyRefusal(entry, installedVersion = 10, record = InstallRecord(pkg, 0)) != null)
-        assertNull(dataOnlyRefusal(entry, installedVersion = 10, record = InstallRecord(pkg, 10)))
+        assertTrue(refusal(entry, installedVersion = 10, record = null)!!.contains("did not install"))
+        assertTrue(refusal(entry, installedVersion = null, record = null) != null)
+        assertTrue(refusal(entry, installedVersion = 10, record = InstallRecord(pkg, 9)) != null)
+        assertTrue(refusal(entry, installedVersion = 10, record = InstallRecord(pkg, 0)) != null)
+        assertNull(refusal(entry, installedVersion = 10, record = InstallRecord(pkg, 10)))
         // An entry with an app file is checked by the pre-install check and by Android instead.
-        assertNull(dataOnlyRefusal(game(obb(main11)), installedVersion = 10, record = null))
+        assertNull(refusal(game(obb(main11)), installedVersion = 10, record = null))
         // Rule 13: the reason never suggests uninstalling.
-        val text = dataOnlyRefusal(entry, 10, null)!!
+        val text = refusal(entry, 10, null)!!
         assertFalse(text, text.contains("uninstall", ignoreCase = true))
         assertTrue(text, text.contains("nothing was changed"))
+        assertTrue(text, text.contains("saves are untouched"))
+        // Not installed at all: there is no installed game to speak of.
+        val notInstalled = refusal(entry, null, null)!!
+        assertFalse(notInstalled, notInstalled.contains("installed game"))
+    }
+
+    // ---- M2: an entry with an app file whose APK step is skipped ----
+
+    @Test
+    fun gameDataOfAnEntryWhoseAppStepIsSkippedIsRefusedUnlessQuestShelfInstalledTheGame() {
+        // Build 10 is installed (by the store, say); the entry's APK is build 10 too, so it is not installed again.
+        val entry = game(obb(main10), version = 10)
+        val text = refusal(entry, installedVersion = 10, record = null)!!
+        assertTrue(text, text.startsWith("Beat build 10 is already installed, and QuestShelf did not install it, so nothing was changed."))
+        assertTrue(text, text.contains("saves are untouched"))
+        assertFalse(text, text.contains("uninstall", ignoreCase = true))
+        assertFalse(text, text.contains("remov", ignoreCase = true))
+        // A record of another version, or of checked files only, does not count.
+        assertTrue(refusal(entry, 10, InstallRecord(pkg, 9)) != null)
+        assertTrue(refusal(entry, 10, InstallRecord(pkg, 0, checked = listOf(recorded(main10)))) != null)
+        // QuestShelf installed build 10 itself (a retry after its game data failed to go in): allowed.
+        assertNull(refusal(entry, 10, InstallRecord(pkg, 10)))
+        // An entry without game data has nothing to put there.
+        assertNull(refusal(game(version = 10), 10, null))
+        // The job decides with what it does, not with a value worked out again: one that installs the APK passes.
+        assertNull(gameDataRefusal(entry, 10, installsApk = true, record = null, otherInstaller = false))
+    }
+
+    // ---- S4: a record does not count for a copy Android says someone else installed ----
+
+    @Test
+    fun aRecordDoesNotCountWhenAndroidNamesAnotherInstaller() {
+        val record = InstallRecord(pkg, 10, placed = listOf(recorded(main10)))
+        assertTrue(installedByQuestShelf(record, 10, otherInstaller = false))
+        assertFalse(installedByQuestShelf(record, 10, otherInstaller = true))
+        assertTrue(refusal(dataOnly(obb(main11)), 10, record, otherInstaller = true) != null)
+        assertTrue(refusal(game(obb(main10), version = 10), 10, record, otherInstaller = true) != null)
+        assertTrue(planUpdate(dataOnly(obb(main11)), 10, record, listOf(disk(main10)), otherInstaller = true).superfluous.isEmpty())
+    }
+
+    @Test
+    fun anInstallerIsAnotherOnlyWhenAndroidNamesOneThatIsNotQuestShelf() {
+        assertTrue(installedByAnother("com.oculus.store", "dev.questshelf"))
+        assertTrue(installedByAnother("com.android.shell", "dev.questshelf"))
+        assertFalse(installedByAnother("dev.questshelf", "dev.questshelf"))
+        // Not named, or not readable: the record alone decides (not checked on a headset).
+        assertFalse(installedByAnother(null, "dev.questshelf"))
+        assertFalse(installedByAnother(" ", "dev.questshelf"))
+    }
+
+    // ---- M1: removal follows what the job does ----
+
+    @Test
+    fun nothingIsChosenForRemovalForAJobThatInstallsNoApkOnAGameQuestShelfDidNotInstall() {
+        // The entry is build 10; the store installed build 11 with its own main.11. needsApkStep(10, 11)
+        // would say "install the APK", but this job decided it installs none.
+        val g = game(obb(main10), version = 10)
+        val folder = listOf(disk(main10), disk(main11))
+        assertTrue(planUpdate(g, 11, null, folder, installsApk = false).superfluous.isEmpty())
+        // The same plan for a job that really installs the APK may choose it.
+        assertEquals(listOf(main11), planUpdate(g, 11, null, folder, installsApk = true).superfluous)
     }
 
     // ---- the deletion rule against hostile and look-alike names ----

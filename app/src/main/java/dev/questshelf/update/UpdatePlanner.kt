@@ -89,10 +89,15 @@ data class UpdatePlan(
  * `patch.<n>.<package>.obb`) for this package when the new entry has the same kind with another
  * number. Nothing the new entry lists is ever chosen. Files placed for an unfinished update
  * ([InstallRecord.pending]) are never "placed" here; their recorded hashes only save hashing again.
- * And none at all unless the job installs the entry's APK ([needsApkStep]: the pre-install check
+ * And none at all unless the job installs the entry's APK ([installsApk]: the pre-install check
  * and Android's signature check then vouch that it is the same game) or QuestShelf itself installed
- * the version that is installed now ([installedByQuestShelf]): an entry with game data and no APK
- * for a game installed some other way could otherwise delete that game's own data.
+ * the version that is installed now ([installedByQuestShelf], with [otherInstaller]): an entry with
+ * game data and no APK for a game installed some other way could otherwise delete that game's own data.
+ *
+ * [installsApk] is whether the job hands the entry's APK to Android. The job passes the value it
+ * acts on, never one worked out again later; the default ([needsApkStep] now) is for pages that
+ * only show a plan. [otherInstaller] is true when Android names an installer for the package that
+ * is not QuestShelf ([installedByAnother]); the job always passes what Android says.
  *
  * [installedVersionConfirmed] is false when [installedVersion] does not come from a successful scan
  * of the installed apps (Android was asked about this one package instead): the order of an update
@@ -104,6 +109,8 @@ fun planUpdate(
     record: InstallRecord?,
     obbFolder: List<DiskFile>,
     installedVersionConfirmed: Boolean = true,
+    installsApk: Boolean = needsApkStep(game, installedVersion),
+    otherInstaller: Boolean = false,
 ): UpdatePlan {
     val isUpdate = installedVersion != null
     val disk = obbFolder.associateBy { it.name.lowercase() }
@@ -133,7 +140,7 @@ fun planUpdate(
         placeAfterApk = after,
         superfluous = if (
             isUpdate && installedVersionConfirmed &&
-            (needsApkStep(game, installedVersion) || installedByQuestShelf(record, installedVersion))
+            (installsApk || installedByQuestShelf(record, installedVersion, otherInstaller))
         ) {
             superfluous(game, record, obbFolder)
         } else {
@@ -151,30 +158,74 @@ fun needsApkStep(game: Game, installedVersion: Long?): Boolean =
     game.apks.isNotEmpty() && !(game.versionCode > 0 && installedVersion == game.versionCode)
 
 /**
- * True if [record] says QuestShelf itself installed the version of the package that is installed
- * now ([installedVersion]). Only then is game data it placed known to belong to the installed game.
+ * True if Android names an installer of record for the package ([installer]) and it is not
+ * QuestShelf ([ownPackage]): the copy installed now came from somewhere else, whatever QuestShelf's
+ * record says. No installer named, or one that could not be read (null or blank), is not counted
+ * as another: what a headset reports here has not been checked on a device, so it does not refuse.
  */
-fun installedByQuestShelf(record: InstallRecord?, installedVersion: Long?): Boolean =
-    installedVersion != null && record != null && record.versionCode > 0 && record.versionCode == installedVersion
+fun installedByAnother(installer: String?, ownPackage: String): Boolean =
+    !installer.isNullOrBlank() && installer != ownPackage
 
 /**
- * Why [game]'s game data may not be put on the headset, or null if it may. An entry with game data
- * and no APK has nothing that Android or QuestShelf could check against the installed game (no
- * signature, no package name), so its data goes only into a game QuestShelf installed itself
- * ([installedByQuestShelf]); otherwise it could replace or delete another game's data. Never
- * suggests uninstalling.
+ * True if QuestShelf itself installed the version of the package that is installed now
+ * ([installedVersion]): its [record] says it installed that version, and Android does not name
+ * another installer for it ([otherInstaller], see [installedByAnother]; a reinstall of the same
+ * version from elsewhere leaves the record behind). Only then is game data it placed known to
+ * belong to the installed game.
  */
-fun dataOnlyRefusal(game: Game, installedVersion: Long?, record: InstallRecord?): String? {
-    if (game.apks.isNotEmpty() || game.obbs.isEmpty() || installedByQuestShelf(record, installedVersion)) return null
-    return dataOnlyRefusedText(game.title)
+fun installedByQuestShelf(record: InstallRecord?, installedVersion: Long?, otherInstaller: Boolean): Boolean =
+    !otherInstaller && installedVersion != null && record != null && record.versionCode > 0 &&
+        record.versionCode == installedVersion
+
+/**
+ * The one rule for game data that goes onto the headset without an APK: why a job for [game] may
+ * not place, replace or remove anything in `Android/obb/<package>`, or null if it may.
+ *
+ * A job that hands the entry's APK to Android ([installsApk]: the value the job acts on) is checked
+ * by the pre-install check and by Android's signature check, so its data may go in. A job that does
+ * not (the entry has no APK, or the APK step is skipped because that exact version is installed)
+ * has nothing that checks the data belongs to the game on the headset, so its data goes only into
+ * a game QuestShelf installed itself ([installedByQuestShelf]); otherwise it could replace or
+ * delete another game's own files. An entry without game data has nothing to put there. Used by
+ * the job and by the Updates list, so the two cannot disagree. Never suggests uninstalling.
+ */
+fun gameDataRefusal(
+    game: Game,
+    installedVersion: Long?,
+    installsApk: Boolean,
+    record: InstallRecord?,
+    otherInstaller: Boolean,
+): String? {
+    if (installsApk || game.obbs.isEmpty() || installedByQuestShelf(record, installedVersion, otherInstaller)) return null
+    return if (game.apks.isEmpty() || installedVersion == null) {
+        dataOnlyRefusedText(game.title, installedVersion != null)
+    } else {
+        sameVersionDataRefusedText(game.title, installedVersion)
+    }
 }
 
-/** The reason for [dataOnlyRefusal]; its first sentence says the whole of it (a notice may quote only that). */
-fun dataOnlyRefusedText(title: String): String =
+/**
+ * The reason [gameDataRefusal] gives for an entry with game data and no app file; its first
+ * sentence says the whole of it (a notice may quote only that). [installed]: the game is on the headset.
+ */
+fun dataOnlyRefusedText(title: String, installed: Boolean): String =
     "The library entry for $title has game data but no app file, and QuestShelf did not install $title, so nothing " +
         "was changed. QuestShelf puts game data without an app file only into a game it installed itself: nothing " +
         "else can check that the data belongs to the game on the headset, and it could replace that game's own " +
-        "files. An entry that includes the app file can update it."
+        "files. An entry that includes the app file can update it." +
+        if (installed) " The installed game and its saves are untouched." else ""
+
+/**
+ * The reason [gameDataRefusal] gives when the entry's app file is the build already installed
+ * ([installedVersion]), which QuestShelf did not install, so the app is not installed again and its
+ * game data has nothing to check it by. The first sentence says the whole of it.
+ */
+fun sameVersionDataRefusedText(title: String, installedVersion: Long): String =
+    "$title build $installedVersion is already installed, and QuestShelf did not install it, so nothing was changed. " +
+        "The library entry's app file is that same build, so it is not installed again, and QuestShelf puts game " +
+        "data without installing the app only into a game it installed itself: nothing else can check that the " +
+        "data belongs to the game on the headset, and it could replace that game's own files. The installed game " +
+        "and its saves are untouched."
 
 private enum class InPlace { Yes, No, Check }
 

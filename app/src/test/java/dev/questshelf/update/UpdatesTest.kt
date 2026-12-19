@@ -171,6 +171,40 @@ class UpdatesTest {
         assertEquals(listOf("Downloads size not given: the app (size not given, always in full)"), lines)
     }
 
+    // ---- E4: an update without an app file does not describe one ----
+
+    @Test
+    fun anUpdateWithoutAnAppFileDoesNotMentionOne() {
+        val dataOnly = beat(main11).copy(apks = emptyList())
+        val record = InstallRecord(pkg, 10, placed = listOf(RecordedFile(main10.name, main10.size, "aa", 7)))
+        val downloads = updateSizeLines(planUpdate(dataOnly, 10, record, listOf(DiskFile(main10.name, main10.size, 7))))
+        assertEquals("Downloads 2.0 GB: game data main.11.$pkg.obb (this update has no app file)", downloads[0])
+        assertTrue(downloads.joinToString("\n"), downloads.none { it.contains("the app (") || it.contains("0 B") })
+
+        // Everything already in place: nothing to download, and no app either.
+        val inPlace = beat(main10).copy(apks = emptyList())
+        val nothing = updateSizeLines(planUpdate(inPlace, 10, record, listOf(DiskFile(main10.name, main10.size, 7))))
+        assertEquals("Downloads nothing: this update has no app file, and its game data is already on the headset", nothing[0])
+        assertTrue(nothing.joinToString("\n"), nothing.none { it.contains("the app (") || it.contains("0 B") })
+    }
+
+    // ---- E3: a file of another size on the server is left out of Update all ----
+
+    @Test
+    fun updateAllLeavesOutAnUpdateWhoseServerFileIsTheWrongSize() {
+        val wrongSize = game("wrong", "com.a.wrong", 2)
+        val fine = game("fine", "com.a.fine", 2)
+        // What the task manager leaves after a FileSizeMismatchException (TaskPhasesTest checks that it does).
+        val states = mapOf(wrongSize to dev.questshelf.tasks.TaskState.Failed("The file wrong.apk on the server does not match the catalog", blocked = true))
+        val choice = updateAllChoice(
+            listOf(update(wrongSize), update(fine)),
+            isBusy = { false },
+            isBlocked = { (states[it] as? dev.questshelf.tasks.TaskState.Failed)?.blocked == true },
+        )
+        assertEquals(listOf(fine), choice.start)
+        assertEquals(listOf(wrongSize), choice.blocked)
+    }
+
     @Test
     fun theVersionLineUsesNamesWhereKnown() {
         val plan = planUpdate(beat(), 10, null, emptyList())

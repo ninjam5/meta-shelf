@@ -6,6 +6,7 @@ import android.content.pm.PackageInstaller
 import dev.questshelf.install.InstallResult
 import dev.questshelf.install.InstallStatusReceiver
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -14,22 +15,90 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
-/** What the user reads when the system itself refuses an install. */
+/** What the user reads when the system itself refuses an install, and which request an answer belongs to. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 class InstallStatusReceiverTest {
 
     private val app = RuntimeEnvironment.getApplication()
 
+    private fun intent(requestId: Int, status: Int, sessionId: Int? = null, packageName: String? = null, detail: String? = null): Intent =
+        Intent()
+            .putExtra("requestId", requestId)
+            .putExtra(PackageInstaller.EXTRA_STATUS, status)
+            .apply {
+                if (sessionId != null) putExtra(PackageInstaller.EXTRA_SESSION_ID, sessionId)
+                if (packageName != null) putExtra(PackageInstaller.EXTRA_PACKAGE_NAME, packageName)
+                if (detail != null) putExtra(PackageInstaller.EXTRA_STATUS_MESSAGE, detail)
+            }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun answer(status: Int, detail: String?): InstallResult.Failure {
         val (id, result) = InstallStatusReceiver.newRequest()
-        val intent = Intent()
-            .putExtra("requestId", id)
-            .putExtra(PackageInstaller.EXTRA_STATUS, status)
-            .putExtra(PackageInstaller.EXTRA_STATUS_MESSAGE, detail)
-        InstallStatusReceiver().onReceive(app, intent)
+        InstallStatusReceiver.bindSession(id, 4242)
+        InstallStatusReceiver().onReceive(app, intent(id, status, sessionId = 4242, detail = detail))
         return result.getCompleted() as InstallResult.Failure
+    }
+
+    // ---- M3: an answer is taken only by the request whose session it is for ----
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun anAnswerForAnotherSessionIsIgnoredAndTheJobKeepsWaitingForItsOwn() {
+        // Game B's request; an earlier run of QuestShelf gave Android the same request id for game A's session.
+        val (id, result) = InstallStatusReceiver.newRequest()
+        InstallStatusReceiver.bindSession(id, 2002)
+
+        InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_SUCCESS, sessionId = 1001))
+        assertFalse("another session's Success completed this request", result.isCompleted)
+        // Nor does an answer that names no session at all, or a refusal for the other session.
+        InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_SUCCESS))
+        InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_FAILURE_ABORTED, sessionId = 1001))
+        assertFalse(result.isCompleted)
+
+        // Its own answer completes it.
+        InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_SUCCESS, sessionId = 2002))
+        assertEquals(InstallResult.Success, result.getCompleted())
+    }
+
+    @Test
+    fun anInstallRequestTakesNoAnswerBeforeItsSessionIsKnown() {
+        val (id, result) = InstallStatusReceiver.newRequest()
+        InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_SUCCESS, sessionId = 1001))
+        assertFalse(result.isCompleted)
+        InstallStatusReceiver.forget(id)
+    }
+
+    @Test
+    fun aPromptForAnotherSessionDoesNotSayThisJobsPromptIsShown() {
+        var shown = 0
+        val (id, result) = InstallStatusReceiver.newRequest(onPrompt = { shown++ })
+        InstallStatusReceiver.bindSession(id, 2002)
+        // Another session's prompt, which could not even be opened: neither "shown" nor a failure for this job.
+        InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_PENDING_USER_ACTION, sessionId = 1001))
+        assertEquals(0, shown)
+        assertFalse(result.isCompleted)
+        InstallStatusReceiver.forget(id)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun anUninstallTakesOnlyAnAnswerWithoutASessionForItsOwnPackage() {
+        val (id, result) = InstallStatusReceiver.newUninstallRequest("com.example.b")
+        // An install session's answer, or another package's, is not this uninstall's.
+        InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_SUCCESS, sessionId = 1001))
+        InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_SUCCESS, packageName = "com.example.a"))
+        assertFalse(result.isCompleted)
+        InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_SUCCESS, packageName = "com.example.b"))
+        assertEquals(InstallResult.Success, result.getCompleted())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun requestIdsOfOneRunAreUnique() {
+        val ids = (1..50).map { InstallStatusReceiver.newRequest().first }
+        ids.forEach(InstallStatusReceiver::forget)
+        assertEquals(ids.size, ids.toSet().size)
     }
 
     @Test

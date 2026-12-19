@@ -93,16 +93,22 @@ fun versionLine(update: AvailableUpdate): String {
 
 /**
  * The lines that say what an update downloads and what it skips, with sizes. The app file is
- * always downloaded in full; game data already in place is skipped.
+ * always downloaded in full; game data already in place is skipped. An update without an app file
+ * (game data only) does not mention one.
  */
 fun updateSizeLines(plan: UpdatePlan): List<String> {
     fun size(bytes: Long) = if (bytes >= 0) formatBytes(bytes) else "size not given"
     fun names(files: List<dev.questshelf.data.RemoteFile>) = files.joinToString(", ") { it.fileName }
     val lines = mutableListOf<String>()
     val dataDownloads = plan.download - plan.game.apks.toSet()
-    lines += buildString {
-        append("Downloads ${size(plan.downloadBytes)}: the app (${size(plan.apkBytes)}, always in full)")
-        if (dataDownloads.isNotEmpty()) append(" and game data ${names(dataDownloads)} (${size(plan.dataDownloadBytes)})")
+    lines += when {
+        plan.game.apks.isNotEmpty() -> buildString {
+            append("Downloads ${size(plan.downloadBytes)}: the app (${size(plan.apkBytes)}, always in full)")
+            if (dataDownloads.isNotEmpty()) append(" and game data ${names(dataDownloads)} (${size(plan.dataDownloadBytes)})")
+        }
+        dataDownloads.isNotEmpty() -> "Downloads ${size(plan.dataDownloadBytes)}: game data ${names(dataDownloads)} (this update has no app file)"
+        plan.toCheck.isNotEmpty() -> "Downloads nothing up front: this update has no app file"
+        else -> "Downloads nothing: this update has no app file, and its game data is already on the headset"
     }
     if (plan.skipped.isNotEmpty()) {
         lines += "Skips ${size(plan.skippedBytes)} of unchanged game data: ${names(plan.skipped)}"
@@ -121,7 +127,7 @@ fun updateSizeLines(plan: UpdatePlan): List<String> {
 /**
  * The note for a game another app (or a PC) installed. Only an update that includes the app file
  * gets the publisher check; one with only game data is not offered for such a game at all
- * ([dataOnlyRefusal]).
+ * ([gameDataRefusal]).
  */
 const val INSTALLED_ELSEWHERE_NOTE =
     "Installed by another app or from a PC. An update that includes the app file only works if that file has the " +

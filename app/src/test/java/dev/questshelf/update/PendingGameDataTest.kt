@@ -45,7 +45,46 @@ class PendingGameDataTest {
         fresh: Boolean = true,
         disk: List<DiskFile> = folder,
         abandoned: (PendingUpdate) -> Boolean = all,
-    ) = resolveAbandoned(record, abandoned, installed, fresh, disk)
+        // Version 10 was installed long before the update's files were written (time 70).
+        updatedAt: Long? = 5,
+    ) = resolveAbandoned(record, abandoned, installed, fresh, disk, updatedAt)
+
+    // ---- S3: the same version code does not prove the update never went in ----
+
+    @Test
+    fun theSameVersionInstalledAfterTheFilesWereWrittenKeepsThemAsTheInstalledGames() {
+        // The accepted APK had the installed version code (an unreadable APK, a catalog that said 11).
+        for (installedAt in listOf(70L, 71L, 10_000L)) {
+            val outcome = resolve(updatedAt = installedAt)
+            assertEquals("installed at $installedAt", emptyList<String>(), outcome.delete)
+            val after = outcome.applyTo(record, emptyList())
+            assertEquals(setOf(main10, main11), after.placed.map { it.name }.toSet())
+            assertEquals(emptyList<PendingUpdate>(), after.pending)
+        }
+    }
+
+    @Test
+    fun theSameVersionWithoutATimeFromAndroidDecidesNothing() {
+        val outcome = resolve(updatedAt = null)
+        assertEquals(emptyList<String>(), outcome.delete)
+        assertEquals(record.pending, outcome.kept)
+        assertEquals(record, outcome.applyTo(record, emptyList()))
+    }
+
+    @Test
+    fun theTimeOfTheEarliestFileCounts() {
+        // Two files, written at 70 and 90; an install at 80 came after the first one was written.
+        val two = record.copy(pending = listOf(PendingUpdate(v11, "beat", 10, listOf(file(main11), file("levels.pak", modified = 90)))))
+        val disk = folder + disk("levels.pak", modified = 90)
+        assertEquals(emptyList<String>(), resolve(record = two, disk = disk, updatedAt = 80).delete)
+        assertEquals(setOf(main11, "levels.pak"), resolve(record = two, disk = disk, updatedAt = 69).delete.toSet())
+    }
+
+    @Test
+    fun aGameThatIsNotInstalledLosesTheFilesWhateverTheTime() {
+        assertEquals(listOf(main11), resolve(installed = InstalledNow.NotInstalled, updatedAt = null).delete)
+        assertEquals(listOf(main11), resolve(installed = InstalledNow.NotInstalled, updatedAt = 10_000).delete)
+    }
 
     @Test
     fun theUpdateNeverWentInSoItsFilesAreDeletedAndNothingElse() {

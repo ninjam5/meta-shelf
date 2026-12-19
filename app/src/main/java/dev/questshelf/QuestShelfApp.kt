@@ -154,7 +154,8 @@ class AppContainer(app: Application) : AppServices {
         archivedVersion = { packageName -> archive.archived.value.firstOrNull { it.packageName == packageName }?.versionCode },
     )
 
-    override val storage: StorageRepository = StorageRepository(app, scope, installedApps, obbInstaller, downloadRoot = { tasks.downloadRoot })
+    override val storage: StorageRepository =
+        StorageRepository(app, scope, installedApps, obbInstaller, downloadRoot = { tasks.downloadRoot }, gameJobs = tasks)
 
     override val updates = UpdateCenter(
         scope = scope,

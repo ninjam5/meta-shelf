@@ -82,10 +82,13 @@ class UpdateCenterTest {
         override fun launch(packageName: String) = true
     }
 
+    /** The installer Android names, by package; "com.android.shell" (a PC) for any other. */
+    private val installers = mutableMapOf<String, String>()
+
     private val facts = object : PackageFacts {
         override fun readApk(apk: File): ApkFacts? = null
         override fun installed(packageName: String): InstalledFacts? = null
-        override fun installerOf(packageName: String): String? = "com.android.shell"
+        override fun installerOf(packageName: String): String? = installers[packageName] ?: "com.android.shell"
         override fun isInstalled(packageName: String): Boolean? = true
     }
 
@@ -116,7 +119,9 @@ class UpdateCenterTest {
 
     @Test
     fun gameDataWithoutAnAppFileIsNotOfferedForAGameQuestShelfDidNotInstall() {
-        // "Beat" was installed by QuestShelf (its record says version 10); "No version" was not.
+        // "Beat" was installed by QuestShelf (its record says version 10, and Android names QuestShelf
+        // as its installer); "No version" was not.
+        installers[pkg] = "dev.questshelf"
         val beatData = beat.copy(id = "beat-data", apks = emptyList(), versionCode = 12)
         val otherData = Game(
             id = "other-data", title = "Other data", packageName = "com.nover", versionCode = 4,
@@ -131,6 +136,22 @@ class UpdateCenterTest {
         // The page can say why the other one is not offered.
         assertEquals(listOf("other-data"), state.notOffered.map { it.game.id })
         assertTrue(state.notOffered.single().reason.contains("did not install Other data"))
+    }
+
+    @Test
+    fun gameDataWithoutAnAppFileIsNotOfferedWhenAndroidSaysAnotherAppInstalledTheGame() {
+        // QuestShelf's record says it installed version 10, but Android names the store as the
+        // installer: the game was installed again from there. The job would refuse the data.
+        installers[pkg] = "com.oculus.store"
+        val beatData = beat.copy(id = "beat-data", apks = emptyList(), versionCode = 12)
+        catalogState.value = catalogState.value.copy(catalog = Catalog(games = listOf(beatData)))
+        val center = center()
+
+        val state = runBlocking { withTimeout(5_000) { center.state.first { it.notOffered.isNotEmpty() } } }
+
+        assertTrue(state.items.isEmpty())
+        assertEquals(listOf("beat-data"), state.notOffered.map { it.game.id })
+        assertEquals(gameDataRefusal(beatData, 10, installsApk = false, record = InstallRecord(pkg, 10), otherInstaller = true), state.notOffered.single().reason)
     }
 
     @Test

@@ -19,6 +19,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.random.Random
 
 sealed interface InstallResult {
     data object Success : InstallResult
@@ -181,7 +182,7 @@ class ApkInstaller(private val context: Context) : PackageActions, AppInstaller 
     }
 
     override suspend fun uninstall(packageName: String): InstallResult {
-        val (requestId, result) = InstallStatusReceiver.newRequest()
+        val (requestId, result) = InstallStatusReceiver.newUninstallRequest(packageName)
         try {
             installer.uninstall(packageName, InstallStatusReceiver.sender(context, requestId))
         } catch (e: Exception) {
@@ -222,6 +223,8 @@ class ApkInstaller(private val context: Context) : PackageActions, AppInstaller 
         }
 
         val sessionId = installer.createSession(params)
+        // Before the commit: from then on only answers carrying this session id are this request's.
+        InstallStatusReceiver.bindSession(requestId, sessionId)
         var committed = false
         try {
             installer.openSession(sessionId).use { session ->
@@ -262,26 +265,44 @@ class ApkInstaller(private val context: Context) : PackageActions, AppInstaller 
     }
 }
 
-/** Receives install and uninstall results from the system and hands them to the waiting caller. */
+/**
+ * Receives install and uninstall results from the system and hands them to the waiting caller.
+ *
+ * An answer is handed to a request only if it is provably that request's: an install request takes
+ * only answers that carry its own session id ([PackageInstaller.EXTRA_SESSION_ID]); an uninstall
+ * request only answers without a session id, for its own package when Android names one. A
+ * request id alone proves nothing: a session committed by an earlier run of QuestShelf (never
+ * abandoned, its prompt may still be open) reports to the PendingIntent it was given, and a new
+ * run can reuse that id (request ids also start at a random point, which makes that rare). An
+ * answer no live request owns is never turned into a job's outcome; Android's package broadcast
+ * makes the installed-apps list scan again when such an install goes in.
+ */
 class InstallStatusReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val requestId = intent.getIntExtra(EXTRA_REQUEST_ID, -1)
+        val sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, NO_SESSION)
+        val packageName = intent.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME)
+        val owner = ownerOf(requestId, sessionId, packageName)
         when (val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                // The system wants the user to confirm: show its dialog.
+                // The system wants the user to confirm: show its dialog (also for a session of an
+                // earlier run, as before: only Android's answer ends it).
                 val confirm = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java)
                 val shown = confirm != null && runCatching {
                     context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }.isSuccess
-                if (shown) prompts[requestId]?.invoke() else complete(requestId, InstallResult.Failure("Could not open the system confirmation"))
+                if (owner == null) return
+                if (shown) owner.onPrompt() else complete(requestId, owner, InstallResult.Failure("Could not open the system confirmation"))
             }
-            PackageInstaller.STATUS_SUCCESS -> complete(requestId, InstallResult.Success)
-            PackageInstaller.STATUS_FAILURE_ABORTED -> complete(requestId, InstallResult.Cancelled)
+            PackageInstaller.STATUS_SUCCESS -> owner?.let { complete(requestId, it, InstallResult.Success) }
+            PackageInstaller.STATUS_FAILURE_ABORTED -> owner?.let { complete(requestId, it, InstallResult.Cancelled) }
             else -> {
+                if (owner == null) return
                 val detail = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
                 complete(
                     requestId,
+                    owner,
                     InstallResult.Failure(
                         message = installStatusMessage(status, detail),
                         isConflict = status == PackageInstaller.STATUS_FAILURE_CONFLICT,
@@ -293,33 +314,64 @@ class InstallStatusReceiver : BroadcastReceiver() {
         }
     }
 
+    /**
+     * One caller waiting for Android's answer. [packageName] is set for an uninstall; an install
+     * gets its [sessionId] once the session exists ([bindSession]), before it is committed.
+     */
+    private class Request(val result: CompletableDeferred<InstallResult>, val onPrompt: () -> Unit, val packageName: String?) {
+        @Volatile
+        var sessionId: Int = NO_SESSION
+    }
+
     companion object {
         private const val ACTION_STATUS = "dev.questshelf.INSTALL_STATUS"
         private const val EXTRA_REQUEST_ID = "requestId"
 
-        private val nextId = AtomicInteger(1)
-        private val pending = ConcurrentHashMap<Int, CompletableDeferred<InstallResult>>()
+        /** What `getIntExtra` gives when the answer carries no session id (Android's ids are positive). */
+        private const val NO_SESSION = -1
 
-        /** Told when the system prompt of a request was shown. */
-        private val prompts = ConcurrentHashMap<Int, () -> Unit>()
+        /** Starts at a random point, so a new run of QuestShelf rarely reuses an id an earlier run gave Android. */
+        private val nextId = AtomicInteger(Random.nextInt(1, 1 shl 30))
+        private val pending = ConcurrentHashMap<Int, Request>()
 
-        /** A new request; [onPrompt] runs when the system shows its install prompt for it. */
-        fun newRequest(onPrompt: () -> Unit = {}): Pair<Int, CompletableDeferred<InstallResult>> {
+        /** A new install request; [onPrompt] runs when the system shows its install prompt for it. Bind its session before committing. */
+        fun newRequest(onPrompt: () -> Unit = {}): Pair<Int, CompletableDeferred<InstallResult>> = add(Request(CompletableDeferred(), onPrompt, null))
+
+        /** A new uninstall request for [packageName]. */
+        fun newUninstallRequest(packageName: String): Pair<Int, CompletableDeferred<InstallResult>> =
+            add(Request(CompletableDeferred(), {}, packageName))
+
+        private fun add(request: Request): Pair<Int, CompletableDeferred<InstallResult>> {
             val id = nextId.getAndIncrement()
-            val result = CompletableDeferred<InstallResult>()
-            pending[id] = result
-            prompts[id] = onPrompt
-            return id to result
+            pending[id] = request
+            return id to request.result
+        }
+
+        /** The install request [requestId] is for session [sessionId]: only answers carrying that id are its. Call before committing. */
+        fun bindSession(requestId: Int, sessionId: Int) {
+            pending[requestId]?.sessionId = sessionId
         }
 
         fun forget(requestId: Int) {
             pending.remove(requestId)
-            prompts.remove(requestId)
         }
 
-        private fun complete(requestId: Int, result: InstallResult) {
-            prompts.remove(requestId)
-            pending.remove(requestId)?.complete(result)
+        /**
+         * The live request an answer for [requestId] provably belongs to, or null: an install request
+         * whose bound session is [sessionId], or an uninstall request answered without a session id
+         * for its own package (or for none named).
+         */
+        private fun ownerOf(requestId: Int, sessionId: Int, packageName: String?): Request? {
+            val request = pending[requestId] ?: return null
+            return when {
+                request.packageName != null ->
+                    request.takeIf { sessionId == NO_SESSION && (packageName == null || packageName == request.packageName) }
+                else -> request.takeIf { it.sessionId != NO_SESSION && it.sessionId == sessionId }
+            }
+        }
+
+        private fun complete(requestId: Int, request: Request, result: InstallResult) {
+            if (pending.remove(requestId, request)) request.result.complete(result)
         }
 
         /** Where the system should report the outcome of request [requestId]. */

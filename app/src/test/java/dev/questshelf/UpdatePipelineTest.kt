@@ -118,7 +118,15 @@ class UpdatePipelineTest {
         @Volatile
         var failing = false
 
+        /** Scans made so far. */
+        val refreshes = AtomicInteger(0)
+
+        /** Runs before scan n (1 is the first) publishes: something else changes what is installed. */
+        @Volatile
+        var beforeScan: (Int) -> Unit = {}
+
         override suspend fun refreshNow() {
+            beforeScan(refreshes.incrementAndGet())
             if (failing) {
                 visible.value = emptyMap()
                 return
@@ -128,6 +136,9 @@ class UpdatePipelineTest {
     }
 
     private val installed = FakeVersions()
+
+    /** When Android last installed or updated each package; version 10 long before any file of a test was written. */
+    private val updatedAt = java.util.concurrent.ConcurrentHashMap<String, Long>(mapOf(pkg to 1_000L))
 
     /** What the downloaded APK and the installed copy say about themselves. */
     @Volatile
@@ -150,6 +161,7 @@ class UpdatePipelineTest {
             installedApk = apks.single().readText()
             val result = installResult
             if (result == InstallResult.Success) {
+                updatedAt[packageName] = System.currentTimeMillis()
                 installed.actual = installed.actual + (packageName to (apkFacts?.versionCode ?: 11L))
             }
             return result
@@ -166,7 +178,7 @@ class UpdatePipelineTest {
     private val facts = object : PackageFacts {
         override fun readApk(apk: File): ApkFacts? = apkFacts
         override fun installed(packageName: String): InstalledFacts? =
-            if (!factsWork) null else installed.actual[packageName]?.let { InstalledFacts(it, installedSigning) }
+            if (!factsWork) null else installed.actual[packageName]?.let { InstalledFacts(it, installedSigning, updatedAt[packageName]) }
         override fun installerOf(packageName: String): String? = app.packageName
         override fun isInstalled(packageName: String): Boolean? = if (!factsWork) null else packageName in installed.actual
     }
@@ -517,6 +529,37 @@ class UpdatePipelineTest {
         assertFalse(requested.contains("/$main11"))
     }
 
+    // ---- M1: what is installed changed between deciding and installing ----
+
+    @Test
+    fun anUpdateWhoseGameWasUpdatedElsewhereBeforeItsInstallStopsWithoutTouchingAnything() {
+        placedEarlier(main10, "old main data")
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+        // The job decided on the first scan (version 10). Before its install step scans again, the
+        // store installs version 12 with its own new data.
+        installed.beforeScan = { n ->
+            if (n == 2) {
+                File(obbDir, "main.12.$pkg.obb").writeText("store data v12")
+                installed.actual = installed.actual + (pkg to 12L)
+            }
+        }
+
+        manager.start(v11)
+
+        val state = finalState(v11)
+        assertTrue("$state", state is TaskState.Failed && state.message.contains("changed on the headset"))
+        assertFalse("blocked: Try again must work", (state as TaskState.Failed).blocked)
+        assertTrue(state.message, state.message.contains("It was build 10") && state.message.contains("build 12 now"))
+        assertFalse(state.message, state.message.contains("uninstall", ignoreCase = true))
+        // Nothing was placed, handed to Android or removed.
+        assertEquals(emptyList<String>(), events.toList())
+        assertEquals("old main data", File(obbDir, main10).readText())
+        assertEquals("store data v12", File(obbDir, "main.12.$pkg.obb").readText())
+        assertFalse(File(obbDir, main11).exists())
+        // The download is kept for Try again.
+        assertTrue(File(downloadFolder(v11), "beat.apk").isFile)
+    }
+
     // ---- decisions rest on a scan of this run ----
 
     @Test
@@ -580,8 +623,10 @@ class UpdatePipelineTest {
 
     @Test
     fun withoutAWorkingScanTheAppIsNotInstalledAgainWhenAndroidSaysThisVersionIsThere() {
-        // A retry after the app went in but its game data did not: version 11 is already installed.
+        // A retry after the app went in but its game data did not: version 11 is already installed,
+        // by QuestShelf (it records the version as soon as Android accepts the APK).
         installed.actual = mapOf(pkg to 11L)
+        records.update(pkg) { it.copy(versionCode = 11) }
         installed.failing = true
         listTimeoutMs = 1_000
         val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
@@ -754,6 +799,51 @@ class UpdatePipelineTest {
 
             runBlocking { withTimeout(10_000) { while (File(obbDir, main11).exists()) delay(50) } }
             assertInstalledGameUntouched()
+        } finally {
+            restarted.cancel()
+        }
+    }
+
+    // ---- E2: a notice about a folder without a task names the game, not the folder ----
+
+    private fun restartedManager(restarted: CoroutineScope) = GameTaskManager(
+        context = app, scope = restarted, downloader = FileDownloader(OkHttpClient()), apkInstaller = installer,
+        obbInstaller = obbInstaller, installedApps = installed, isAppInForeground = { true }, headersFor = { emptyMap() },
+        notices = notices, installRecords = records, packageFacts = facts,
+    )
+
+    @Test
+    fun deletingAFolderWithoutATaskNamesTheGameByItsCatalogTitle() {
+        unfinishedUpdate()
+        removeWorks = false
+        val restarted = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val again = restartedManager(restarted)
+            // The catalog now lists the game under another id (and title), so no task comes back
+            // for the old folder "beat"; the folder's record still names the package.
+            val renamed = Game(id = "beat-deluxe", title = "Beat Deluxe", packageName = pkg, versionCode = 11, apks = listOf(serve("/beat.apk", "APK 11")))
+            runBlocking { again.restore(listOf(renamed)).join() }
+            assertNull(again.tasks.value["beat"])
+
+            runBlocking { again.deleteDownloadFolder("beat") }
+
+            val messages = notices.pending.value.map { it.message }
+            assertTrue(messages.toString(), messages.any { it.contains("unfinished update of Beat Deluxe could not all be removed") })
+            assertTrue(messages.toString(), messages.none { it.contains("update of beat ") })
+        } finally {
+            restarted.cancel()
+        }
+    }
+
+    @Test
+    fun deletingAFolderTheCatalogDoesNotKnowNamesItByItsFolder() {
+        unfinishedUpdate()
+        removeWorks = false
+        val restarted = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            runBlocking { restartedManager(restarted).deleteDownloadFolder("beat") }
+            val messages = notices.pending.value.map { it.message }
+            assertTrue(messages.toString(), messages.any { it.contains("unfinished update of beat could not all be removed") })
         } finally {
             restarted.cancel()
         }

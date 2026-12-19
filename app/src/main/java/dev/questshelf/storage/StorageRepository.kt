@@ -65,6 +65,18 @@ data class StorageSnapshot(
     val otherBytes: Long get() = (usedBytes - appsBytes - downloadsBytes).coerceAtLeast(0)
 }
 
+/**
+ * What the Storage page may ask of the task manager before it deletes game data: only whether a job
+ * is working on a package's game. Implemented by `GameTaskManager`.
+ */
+fun interface GameDataJobs {
+    /**
+     * True while a job of [packageName]'s game runs, or finished in this run and Android's list may
+     * not show the install yet: its game data in `Android/obb/<package>` is in use.
+     */
+    fun isUsingGameData(packageName: String): Boolean
+}
+
 /** Measures what is using the headset's storage and deletes the parts this app may delete. */
 class StorageRepository(
     private val context: Context,
@@ -72,6 +84,8 @@ class StorageRepository(
     private val installedApps: AppInventory,
     private val obbInstaller: ObbInstaller,
     private val downloadRoot: () -> File,
+    /** Jobs that may be placing game data right now; their package's data is never deleted as leftover. */
+    private val gameJobs: GameDataJobs,
     /** Deletes a folder and everything in it; false if anything is left. Replaced in tests. */
     private val deleteTree: (File) -> Boolean = { it.deleteRecursively() },
 ) : StorageController {
@@ -126,7 +140,9 @@ class StorageRepository(
 
     /**
      * Deletes `Android/obb/<packageName>`. Only ever a direct child of Android/obb, and only once
-     * the installed-app list has loaded and does not contain [packageName]. Anything else is
+     * the installed-app list has loaded and does not contain [packageName], and no job of that
+     * game is running or just finished ([GameDataJobs]: between Android installing a game and the
+     * next scan the list does not show it yet, while its data is already in place). Anything else is
      * refused with an [IOException] whose message tells the user why nothing (or not
      * everything) was deleted; it is written to follow "Could not delete ...: ". The storage
      * figures are measured again either way.
@@ -144,6 +160,12 @@ class StorageRepository(
             }
             if (installed.containsKey(packageName)) {
                 throw IOException("$packageName is installed, so its game data is in use and nothing was deleted.")
+            }
+            if (gameJobs.isUsingGameData(packageName)) {
+                throw IOException(
+                    "QuestShelf is installing $packageName right now (or has just finished), so its game data is in " +
+                        "use and nothing was deleted.",
+                )
             }
             if (!deleteTree(dir)) {
                 throw IOException("some files in Android/obb/$packageName could not be deleted. Try again.")
