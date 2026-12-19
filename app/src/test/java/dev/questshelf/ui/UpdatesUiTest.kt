@@ -352,7 +352,7 @@ class UpdatesUiTest {
         // The rail counts only what can be updated.
         composeRule.onNode(hasText("1") and hasAnyAncestor(hasTestTag("rail-badge-Updates")), useUnmergedTree = true).assertExists()
         openUpdates()
-        val moon = hasText("Moon Atlas") and hasText(dataOnlyRefusedText("Moon Atlas"))
+        val moon = hasText("Moon Atlas") and hasText(dataOnlyRefusedText("Moon Atlas", installed = true))
         composeRule.onNode(hasScrollAction()).performScrollToNode(moon)
         composeRule.onNode(moon).assertExists()
         assertEquals(0, count(hasText("Update") and hasClickAction() and hasAnyAncestor(moon)))
@@ -382,7 +382,7 @@ class UpdatesUiTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithText("Back").assertExists()
         assertEquals(0, count(hasText("Update") and hasClickAction()))
-        composeRule.onNodeWithText(dataOnlyRefusedText("Moon Atlas")).assertExists()
+        composeRule.onNodeWithText(dataOnlyRefusedText("Moon Atlas", installed = true)).assertExists()
     }
 
     @Test

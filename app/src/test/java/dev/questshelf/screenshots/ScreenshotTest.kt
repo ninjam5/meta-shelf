@@ -252,7 +252,7 @@ class ScreenshotTest {
         show(UpdatesWorld.notOfferedServices())
         openTab("Updates")
         composeRule.onNodeWithText("Not offered as updates").assertExists()
-        composeRule.onNodeWithText(dev.questshelf.update.dataOnlyRefusedText("Moon Atlas")).assertExists()
+        composeRule.onNodeWithText(dev.questshelf.update.dataOnlyRefusedText("Moon Atlas", installed = true)).assertExists()
         capture("34-updates-not-offered.png")
     }
 

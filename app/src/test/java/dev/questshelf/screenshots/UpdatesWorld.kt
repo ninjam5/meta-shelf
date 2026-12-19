@@ -14,7 +14,8 @@ import dev.questshelf.update.NotOfferedUpdate
 import dev.questshelf.update.RecordedFile
 import dev.questshelf.update.UpdatesState
 import dev.questshelf.update.availableUpdates
-import dev.questshelf.update.dataOnlyRefusal
+import dev.questshelf.update.gameDataRefusal
+import dev.questshelf.update.needsApkStep
 import dev.questshelf.update.differentPublisherText
 import dev.questshelf.update.planUpdate
 
@@ -139,7 +140,11 @@ object UpdatesWorld {
             updates = UpdatesState(
                 items = items(listOf(orbit)),
                 lastCheckedAt = checkedAt(),
-                notOffered = listOfNotNull(dataOnlyRefusal(moon, 20, null)?.let { NotOfferedUpdate(moon, it) }),
+                // The same rule the update check uses (UpdateCenter): no record, and Android names no other installer.
+                notOffered = listOfNotNull(
+                    gameDataRefusal(moon, 20, needsApkStep(moon, 20), record = null, otherInstaller = false)
+                        ?.let { NotOfferedUpdate(moon, it) },
+                ),
             ),
         )
     }
