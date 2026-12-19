@@ -460,7 +460,8 @@ private fun GameCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(6.dp))
-                val taskLabel = shortTaskLabel(taskState)
+                // From the task, not only its state: a stop waiting for Android's answer is not "Confirm install".
+                val taskLabel = shortTaskLabel(tasks[game.id])
                 val (label, color) = when {
                     taskState is TaskState.Failed -> taskLabel.orEmpty() to MaterialTheme.colorScheme.error
                     taskLabel != null -> taskLabel to MaterialTheme.colorScheme.primary

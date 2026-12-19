@@ -7,6 +7,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollAction
@@ -137,6 +138,37 @@ class TaskUiTest {
     private fun FakeServices.setTasks(tasks: Map<String, GameTask>) {
         (this.tasks.tasks as MutableStateFlow<Map<String, GameTask>>).value = tasks
         composeRule.waitForIdle()
+    }
+
+    // ---- L1: a stop that waits for Android's answer reads the same on every page ----
+
+    @Test
+    fun aStopWaitingForAndroidIsNotConfirmOnTheLibraryCardNorSortedFirstOnDownloads() {
+        val catalog = demo()
+        val gallery = game(catalog, "fossify-gallery")
+        val notes = game(catalog, "fossify-notes")
+        val world = FakeServices(
+            catalog = catalog,
+            tasks = mapOf(
+                gallery.id to GameTask(gallery, TaskState.Downloading(10, 100, 1)),
+                // Stop was pressed while the system prompt was up: QuestShelf waits for Android's answer.
+                notes.id to GameTask(notes, TaskState.Installing, stopping = true),
+            ),
+        )
+        show(world)
+
+        // The Library card says what the indicator says, not "Confirm install".
+        val notesCard = hasText("Fossify Notes") and hasClickAction() and hasAnyAncestor(hasScrollAction())
+        // The grid of titles (the filter row scrolls too, but holds no game).
+        composeRule.onNode(hasScrollAction() and hasAnyDescendant(hasText("Fossify", substring = true))).performScrollToNode(notesCard)
+        assertEquals(0, count(notesCard and hasText("Confirm install")))
+        assertEquals(1, count(notesCard and hasText("Waiting for Android's answer")))
+
+        // On Downloads it is not sorted first as if it needed the user: both are working, so by title.
+        openTab("Downloads")
+        fun top(title: String) = composeRule.onNode(hasText(title) and hasClickAction() and hasAnyAncestor(hasScrollAction()))
+            .fetchSemanticsNode().boundsInRoot.top
+        assertTrue("the stopping task was sorted first", top("Fossify Gallery") < top("Fossify Notes"))
     }
 
     // ---- F5: "Installed" only while the installed list shows it ----

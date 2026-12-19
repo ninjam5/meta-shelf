@@ -444,6 +444,11 @@ class TaskTextTest {
         assertEquals(TaskGroup.ToConfirm, taskGroup(GameTask(game, TaskState.Installing)))
         assertEquals(TaskGroup.Installing, taskGroup(stopping))
         assertTrue(stopWaitsForAndroid(stopping))
+        // L1: the card's short words say the same; without a stop they are unchanged.
+        assertEquals("Waiting for Android's answer", shortTaskLabel(stopping))
+        assertEquals("Confirm install", shortTaskLabel(GameTask(game, TaskState.Installing)))
+        assertEquals(shortTaskLabel(TaskState.Downloading(4, 10, 0)), shortTaskLabel(GameTask(game, TaskState.Downloading(4, 10, 0), stopping = true)))
+        assertNull(shortTaskLabel(null as GameTask?))
         // A stop before Android has the app is not waiting for Android.
         assertFalse(stopWaitsForAndroid(GameTask(game, TaskState.HandingOver(1, 2), stopping = true)))
     }

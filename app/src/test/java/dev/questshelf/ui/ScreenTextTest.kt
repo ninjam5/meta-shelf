@@ -190,5 +190,12 @@ class ScreenTextTest {
         assertTrue(downloadGroup(TaskState.ReadyToInstall()) < downloadGroup(TaskState.Failed("x")))
         assertTrue(downloadGroup(TaskState.Failed("x")) < downloadGroup(TaskState.Paused(1, 2)))
         assertTrue(downloadGroup(TaskState.Paused(1, 2)) < downloadGroup(TaskState.Done))
+        // L1: a stop that waits for Android's answer does not need the user: it sorts with the running ones.
+        val game = Game(id = "g", title = "G", packageName = "com.example.g")
+        assertEquals(
+            downloadGroup(TaskState.Downloading(1, 2, 3)),
+            downloadGroup(dev.questshelf.tasks.GameTask(game, TaskState.Installing, stopping = true)),
+        )
+        assertEquals(downloadGroup(TaskState.Installing), downloadGroup(dev.questshelf.tasks.GameTask(game, TaskState.Installing)))
     }
 }

@@ -26,6 +26,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.questshelf.data.Game
+import dev.questshelf.tasks.GameTask
 import dev.questshelf.tasks.TaskState
 
 /**
@@ -34,12 +35,23 @@ import dev.questshelf.tasks.TaskState
  */
 internal fun downloadGroup(state: TaskState): Int = when {
     state == TaskState.Installing -> 0
-    state.isBusy -> 1
+    state.isBusy -> RUNNING_GROUP
     state is TaskState.ReadyToInstall -> 2
     state is TaskState.Failed -> 3
     state is TaskState.Paused -> 4
     else -> 5
 }
+
+/**
+ * Where [task] sorts on the Downloads page: as [downloadGroup] of its state, except a stop that
+ * waits for Android's answer ([stopWaitsForAndroid]), which does not need the user: it sorts with
+ * the running ones, as it is counted with the installs.
+ */
+internal fun downloadGroup(task: GameTask): Int =
+    if (stopWaitsForAndroid(task)) RUNNING_GROUP else downloadGroup(task.state)
+
+/** [downloadGroup] of a running task. */
+private const val RUNNING_GROUP = 1
 
 @Composable
 fun DownloadsScreen(onOpen: (Game) -> Unit) {
@@ -47,7 +59,7 @@ fun DownloadsScreen(onOpen: (Game) -> Unit) {
     val openTab = LocalOpenTab.current
     val tasks by container.tasks.tasks.collectAsStateWithLifecycle()
     val versions = rememberInstalledVersions()
-    val list = tasks.values.sortedWith(compareBy({ downloadGroup(it.state) }, { it.game.title.lowercase() }))
+    val list = tasks.values.sortedWith(compareBy({ downloadGroup(it) }, { it.game.title.lowercase() }))
     val done = list.filter { it.state is TaskState.Done }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 24.dp)) {
