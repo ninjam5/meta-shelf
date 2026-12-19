@@ -27,7 +27,7 @@ fun archivedNotes(record: ArchivedApp): List<String> = buildList {
     }
     if (!record.keptConfirmed) add("QuestShelf could not confirm that its saves were kept.")
     when {
-        record.dataFolderBefore == Check.Yes && record.dataFolder == Check.No ->
+        dataFolderLost(record) ->
             add("Its Android/data folder was gone after archiving, so saves the game kept there may be lost.")
         record.dataFolderBefore != Check.No && record.dataFolder == Check.Unknown ->
             add("QuestShelf could not check its Android/data folder after archiving.")
@@ -96,6 +96,31 @@ fun notInCatalogText(record: ArchivedApp): String =
 fun removedUnconfirmedText(label: String): String =
     "$label was removed, but QuestShelf could not confirm that its saves were kept."
 
+/**
+ * True if the archive's own check found `Android/data/<package>` there before archiving and gone
+ * after: saves a game kept in that folder may be lost, whatever else was confirmed.
+ */
+fun dataFolderLost(record: ArchivedApp): Boolean = record.dataFolderBefore == Check.Yes && record.dataFolder == Check.No
+
+/**
+ * The outcome of an archive that finished with Android listing [record]'s package as uninstalled
+ * with its data kept. It says saves are kept only when nothing checked says otherwise: when its
+ * `Android/data` folder was there before and is gone now ([dataFolderLost]), it says what was
+ * checked and found instead. [gameFilesLeft]: its game data files could not be deleted.
+ */
+fun archivedResultText(record: ArchivedApp, gameFilesLeft: Boolean): String {
+    val label = record.label
+    val outcome = if (dataFolderLost(record)) {
+        "$label was removed, and Android lists its data as kept. But its folder Android/data/${record.packageName}, " +
+            "which was there before archiving, is not there now, so saves the game kept in that folder may be lost."
+    } else {
+        "$label is archived. Its saves are kept on the headset."
+    }
+    val freed = if (record.freedBytes > 0) " About ${formatBytes(record.freedBytes)} freed." else ""
+    val files = if (gameFilesLeft) " Its game data files could not be deleted; they are listed under Leftover game data." else ""
+    return outcome + freed + files
+}
+
 private const val KEPT_LABEL = "Archived, saves kept"
 private const val NOT_CONFIRMED_LABEL = "Removed, saves not confirmed"
 
@@ -123,6 +148,21 @@ fun restoreOption(record: ArchivedApp, games: List<Game>): RestoreOption {
         RestoreOption.Available(best)
     }
 }
+
+/**
+ * Why [record] cannot be restored from the catalog: it only has [catalogVersion], older than the
+ * archived build. A confirmed record speaks of its kept saves; an unconfirmed one only of saves that
+ * may have been kept.
+ */
+fun olderCatalogText(record: ArchivedApp, catalogVersion: Long): String =
+    if (record.keptConfirmed) {
+        "Your library has build $catalogVersion, older than the archived build ${record.versionCode}. Android only " +
+            "brings saves back with the same or a newer version, so it cannot be restored from here yet."
+    } else {
+        "Your library has build $catalogVersion, older than the removed build ${record.versionCode}. If its saves " +
+            "were kept, Android only gives them back with the same or a newer version, so it cannot be restored " +
+            "from here yet."
+    }
 
 /** Shown for an archived app that is not in the catalog and whose saves were confirmed kept. */
 const val NOT_IN_CATALOG_TEXT =

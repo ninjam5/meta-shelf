@@ -70,6 +70,7 @@ import dev.questshelf.archive.archivedNotes
 import dev.questshelf.archive.archivedSections
 import dev.questshelf.archive.archivedSummary
 import dev.questshelf.archive.notInCatalogText
+import dev.questshelf.archive.olderCatalogText
 import dev.questshelf.archive.restoreOption
 import dev.questshelf.data.Game
 import dev.questshelf.install.InstallResult
@@ -284,7 +285,8 @@ fun StorageScreen(onOpenHelperSetup: () -> Unit = {}) {
             if (snapshot != null && downloads.isEmpty() && leftovers.isEmpty()) {
                 item(key = "tidy") {
                     // Leftovers are only looked for once the installed apps were checked: no "nothing to clean up" before.
-                    val empty = cleanupEmpty(ledger.source)
+                    // ... and only by a measurement made with that list that has finished.
+                    val empty = cleanupEmpty(ledger.source, measuring, measuredWithList = snapshot?.appSizes?.isNotEmpty() == true)
                     Column {
                         Text(
                             empty.text,
@@ -982,7 +984,7 @@ private fun ArchivedRow(
                     Text(archivedSummary(record), style = MaterialTheme.typography.bodySmall, color = muted)
                     val notes = archivedNotes(record) + when (option) {
                         is RestoreOption.Available -> emptyList()
-                        is RestoreOption.CatalogOlder -> listOf(olderCatalogText(option.catalogVersion, option.archivedVersion))
+                        is RestoreOption.CatalogOlder -> listOf(olderCatalogText(record, option.catalogVersion))
                         RestoreOption.NotInCatalog -> listOf(notInCatalogText(record))
                     }
                     notes.forEach { note ->

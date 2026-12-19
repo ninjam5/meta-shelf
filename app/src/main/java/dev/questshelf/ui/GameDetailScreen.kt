@@ -45,6 +45,8 @@ fun GameDetailScreen(game: Game, onBack: () -> Unit) {
     val versions = rememberInstalledVersions()
     val archived = rememberArchivedVersions()
     val archivedRecord = rememberArchivedRecords()[game.packageName]
+    // Why a newer entry of this installed game is not offered as an update, if it is not.
+    val notOffered = rememberNotOfferedUpdates()
     val task = tasks[game.id]
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val updates by container.updates.state.collectAsStateWithLifecycle()
@@ -75,7 +77,7 @@ fun GameDetailScreen(game: Game, onBack: () -> Unit) {
                 }
                 Spacer(Modifier.height(6.dp))
                 val installedVersion = versions[game.packageName]
-                val status = statusOf(game, versions, archived)
+                val status = statusOf(game, versions, archived, notOffered.keys)
                 fun version(name: String?, code: Long?) =
                     if (!name.isNullOrBlank()) "$name (build $code)" else "build $code"
                 val facts = listOf(
@@ -96,8 +98,10 @@ fun GameDetailScreen(game: Game, onBack: () -> Unit) {
                 // What the job will do, before it is started: the same plan as the Updates page.
                 if (task == null || task.state == dev.questshelf.tasks.TaskState.Done) {
                     val update = updates.items.firstOrNull { it.game.id == game.id }
+                    val notOfferedReason = notOffered[game.id]
                     val lines = when {
                         status == InstallStatus.UpdateAvailable && update != null -> updateSizeLines(update.plan)
+                        status == InstallStatus.Installed && notOfferedReason != null -> listOf(notOfferedReason)
                         status == InstallStatus.NotInstalled || status == InstallStatus.Archived ->
                             listOfNotNull(
                                 planUpdate(game, null, null, emptyList()).freeSpaceNeeded(0)?.let { needed ->

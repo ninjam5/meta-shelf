@@ -76,6 +76,8 @@ fun LibraryScreen(onOpen: (Game) -> Unit) {
     val versions = rememberInstalledVersions()
     val archived = rememberArchivedVersions()
     val archivedRecords = rememberArchivedRecords()
+    // Newer entries the job would refuse are not shown as updates (cards, the Updates filter).
+    val notOffered = rememberNotOfferedUpdates().keys
     // Until a list of installed apps is known, cards and status filters do not guess "not installed".
     val ledger by container.installedApps.ledger.collectAsStateWithLifecycle()
     val unknownLabel = unknownInstallLabel(ledger)
@@ -90,12 +92,12 @@ fun LibraryScreen(onOpen: (Game) -> Unit) {
     val index = remember(games) { SearchIndex(games) }
     val genres = remember(games) { games.flatMap { it.genres }.distinct().sorted() }
 
-    val results = remember(index, query, genre, status, sort, versions, archived) {
+    val results = remember(index, query, genre, status, sort, versions, archived, notOffered) {
         var list = index.search(query)
         genre?.let { wanted -> list = list.filter { wanted in it.genres } }
         status?.let { wanted ->
             list = list.filter { game ->
-                when (statusOf(game, versions, archived)) {
+                when (statusOf(game, versions, archived, notOffered)) {
                     // An archived title is not installed; its saves just wait on the headset.
                     InstallStatus.NotInstalled, InstallStatus.Archived, InstallStatus.ArchivedCatalogOlder ->
                         wanted == LibraryFilter.NotInstalled
@@ -293,7 +295,7 @@ fun LibraryScreen(onOpen: (Game) -> Unit) {
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
                 items(results, key = { it.id }) { game ->
-                    GameCard(game, versions, archived, archivedRecords[game.packageName], unknownLabel, onClick = { onOpen(game) })
+                    GameCard(game, versions, archived, notOffered, archivedRecords[game.packageName], unknownLabel, onClick = { onOpen(game) })
                 }
             }
         }
@@ -414,6 +416,8 @@ private fun GameCard(
     game: Game,
     versions: Map<String, Long>,
     archived: Map<String, Long>,
+    /** Ids of newer entries that are not offered as updates ([statusOf]). */
+    notOffered: Set<String>,
     /** This title's archive record, if it is archived. */
     record: ArchivedApp?,
     /** Shown instead of "Installed" / "Not installed" while no list of installed apps is known ([unknownInstallLabel]). */
@@ -461,7 +465,7 @@ private fun GameCard(
                     taskState is TaskState.Failed -> taskLabel.orEmpty() to MaterialTheme.colorScheme.error
                     taskLabel != null -> taskLabel to MaterialTheme.colorScheme.primary
                     else -> {
-                        val installStatus = statusOf(game, versions, archived)
+                        val installStatus = statusOf(game, versions, archived, notOffered)
                         val archivedNow = installStatus == InstallStatus.Archived || installStatus == InstallStatus.ArchivedCatalogOlder
                         if (unknownLabel != null && !archivedNow) {
                             // No list of installed apps is known yet: say that rather than guess.

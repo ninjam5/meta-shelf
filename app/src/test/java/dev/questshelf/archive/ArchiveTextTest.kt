@@ -198,3 +198,67 @@ class ArchiveProgressTextTest {
         assertEquals(0f, archiveProgressFraction(ArchiveProgress(ArchiveWork.Archiving, "Echo Caverns", 1, 0)), 0f)
     }
 }
+
+/** What an archive's result and an older catalog version say about the record (rules 10 and 11). */
+class ArchiveResultTextTest {
+
+    private val record = ArchivedApp(
+        packageName = "com.deepwell.echocaverns",
+        label = "Echo Caverns",
+        versionCode = 42,
+        archivedAt = 1_766_102_400_000,
+        freedBytes = 4L * 1024 * 1024 * 1024,
+        finished = true,
+        keptConfirmed = true,
+        dataFolderBefore = Check.Yes,
+        dataFolder = Check.Yes,
+        obbRemoved = true,
+    )
+
+    // ---- the result of an archive (rule 10: say what was checked) ----
+
+    @Test
+    fun anArchiveThatCheckedOutSaysItsSavesAreKept() {
+        assertFalse(dataFolderLost(record))
+        assertEquals("Echo Caverns is archived. Its saves are kept on the headset. About 4.0 GB freed.", archivedResultText(record, gameFilesLeft = false))
+        assertTrue(archivedResultText(record, gameFilesLeft = true).endsWith("they are listed under Leftover game data."))
+        assertEquals("Echo Caverns is archived. Its saves are kept on the headset.", archivedResultText(record.copy(freedBytes = 0), false))
+    }
+
+    @Test
+    fun anArchiveWhoseDataFolderWentSaysWhatWasFoundNotThatSavesAreKept() {
+        val gone = record.copy(dataFolder = Check.No)
+        assertTrue(dataFolderLost(gone))
+        val text = archivedResultText(gone, gameFilesLeft = false)
+        assertEquals(
+            "Echo Caverns was removed, and Android lists its data as kept. But its folder " +
+                "Android/data/com.deepwell.echocaverns, which was there before archiving, is not there now, so saves the " +
+                "game kept in that folder may be lost. About 4.0 GB freed.",
+            text,
+        )
+        assertFalse(text, text.contains("saves are kept", ignoreCase = true))
+        assertFalse(text, text.contains("is archived"))
+        for (word in listOf("safe", "guarantee", "always")) assertFalse(text, text.lowercase().contains(word))
+        // Only a folder seen before and gone after counts: one never seen, or not checked, is not "lost".
+        assertFalse(dataFolderLost(record.copy(dataFolderBefore = Check.No, dataFolder = Check.No)))
+        assertFalse(dataFolderLost(record.copy(dataFolderBefore = Check.Unknown, dataFolder = Check.No)))
+        assertFalse(dataFolderLost(record.copy(dataFolder = Check.Unknown)))
+    }
+
+    // ---- an older catalog version (rule 11: worded from the record) ----
+
+    @Test
+    fun anOlderCatalogVersionIsWordedByWhetherTheSavesWereConfirmed() {
+        val confirmed = olderCatalogText(record, 13)
+        assertEquals(
+            "Your library has build 13, older than the archived build 42. Android only brings saves back with the " +
+                "same or a newer version, so it cannot be restored from here yet.",
+            confirmed,
+        )
+        val unconfirmed = olderCatalogText(record.copy(keptConfirmed = false), 13)
+        assertTrue(unconfirmed, unconfirmed.contains("removed build 42"))
+        assertTrue(unconfirmed, unconfirmed.contains("If its saves were kept"))
+        assertFalse(unconfirmed, unconfirmed.contains("archived build"))
+        assertFalse(confirmed == unconfirmed)
+    }
+}

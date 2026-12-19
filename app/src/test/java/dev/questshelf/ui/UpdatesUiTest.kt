@@ -27,6 +27,7 @@ import dev.questshelf.tasks.TaskState
 import dev.questshelf.update.INSTALLED_ELSEWHERE_NOTE
 import dev.questshelf.update.UPDATES_EXPLANATION
 import dev.questshelf.update.UpdatesState
+import dev.questshelf.update.dataOnlyRefusedText
 import dev.questshelf.update.differentPublisherText
 import org.junit.After
 import androidx.compose.ui.geometry.Rect
@@ -317,6 +318,71 @@ class UpdatesUiTest {
         assertEquals(0, count(hasText("Everything is up to date")))
         composeRule.onNodeWithText("Couldn't check for updates").assertExists()
         composeRule.onNodeWithText(COULD_NOT_SCAN_TEXT).assertExists()
+    }
+
+    @Test
+    fun aFailedScanWithASavedListIsNotCalledUpToDateAndHasNoPlayfulLine() {
+        // The first scan of this run failed; the ledger shows the list an earlier run saved.
+        val world = FakeServices(
+            catalog = CatalogState(catalog = Catalog(games = UpdatesWorld.games)),
+            versions = UpdatesWorld.games.associate { it.packageName to it.versionCode },
+            updates = UpdatesState(lastCheckedAt = UpdatesWorld.checkedAt()),
+            ledgerSource = LedgerSource.ScanFailed,
+            scannedAt = UpdatesWorld.checkedAt(),
+            scanError = "the package manager did not answer",
+        )
+        show(world)
+        openUpdates()
+        assertEquals(0, count(hasText("up to date", substring = true, ignoreCase = true)))
+        // It says what the page rests on and offers to check again.
+        assertEquals(1, count(hasText("could not be checked just now", substring = true)))
+        assertEquals(1, count(hasText("Check for updates") and hasClickAction()))
+        // A playful line would come after its wait.
+        composeRule.mainClock.advanceTimeBy(5_000)
+        composeRule.waitForIdle()
+        assertEquals(0, composeRule.onAllNodes(hasTestTag(QUIP_TAG), useUnmergedTree = true).fetchSemanticsNodes().size)
+    }
+
+    // ---- a newer entry the job would refuse (game data without an app file) ----
+
+    @Test
+    fun aRefusedDataOnlyEntryIsListedWithItsReasonAndNoUpdateButton() {
+        val world = UpdatesWorld.notOfferedServices()
+        show(world)
+        // The rail counts only what can be updated.
+        composeRule.onNode(hasText("1") and hasAnyAncestor(hasTestTag("rail-badge-Updates")), useUnmergedTree = true).assertExists()
+        openUpdates()
+        val moon = hasText("Moon Atlas") and hasText(dataOnlyRefusedText("Moon Atlas"))
+        composeRule.onNode(hasScrollAction()).performScrollToNode(moon)
+        composeRule.onNode(moon).assertExists()
+        assertEquals(0, count(hasText("Update") and hasClickAction() and hasAnyAncestor(moon)))
+        assertEquals(0, count(hasText("Update") and hasClickAction() and hasText("Moon Atlas")))
+        // Orbit Golf's update is still offered.
+        assertEquals(1, count(hasText("Update") and hasClickAction() and hasAnyAncestor(row("Orbit Golf"))))
+    }
+
+    @Test
+    fun theLibraryDoesNotCallARefusedDataOnlyEntryAnUpdate() {
+        val world = UpdatesWorld.notOfferedServices()
+        show(world)
+        composeRule.onNodeWithTag("rail-Library").performClick()
+        composeRule.waitForIdle()
+        assertEquals(0, count(hasText("Moon Atlas") and hasText("Update available")))
+        assertEquals(1, count(hasText("Moon Atlas") and hasText("Installed")))
+        assertEquals(1, count(hasText("Orbit Golf") and hasText("Update available")))
+        // The Updates filter leaves it out.
+        composeRule.onNode(hasText("Updates") and hasClickAction() and !hasTestTag("rail-Updates")).performClick()
+        composeRule.waitForIdle()
+        assertEquals(0, count(hasText("Moon Atlas")))
+        assertEquals(1, count(hasText("Orbit Golf") and hasClickAction()))
+        // Its page offers no Update and says why.
+        composeRule.onNode(hasText("Updates") and hasClickAction() and !hasTestTag("rail-Updates")).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNode(hasText("Moon Atlas") and hasClickAction()).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Back").assertExists()
+        assertEquals(0, count(hasText("Update") and hasClickAction()))
+        composeRule.onNodeWithText(dataOnlyRefusedText("Moon Atlas")).assertExists()
     }
 
     @Test

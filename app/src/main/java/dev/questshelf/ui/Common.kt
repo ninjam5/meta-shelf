@@ -49,15 +49,17 @@ import coil3.compose.AsyncImage
 import dev.questshelf.AppServices
 import dev.questshelf.NoticeKind
 import dev.questshelf.archive.ArchivedApp
+import dev.questshelf.archive.olderCatalogText
 import dev.questshelf.data.Game
 import dev.questshelf.install.InstallResult
 import dev.questshelf.launchReporting
 import dev.questshelf.uninstallProblem
-import dev.questshelf.uninstalledText
 import dev.questshelf.tasks.FailureKind
 import dev.questshelf.tasks.GameTask
 import dev.questshelf.tasks.JobKind
 import dev.questshelf.tasks.TaskState
+import dev.questshelf.tasks.deleteRefusal
+import dev.questshelf.tasks.deleteRefusedText
 import dev.questshelf.install.listNotCheckedProblem
 import dev.questshelf.install.scanStatus
 import dev.questshelf.privileged.HelperState
@@ -142,21 +144,24 @@ enum class InstallStatus {
  * each archived package to the version code it had when archived. An installed package always
  * wins over an archive record (the record is about to be dropped). Whether an installed game has
  * an update is [updateAvailable], the same rule as the Updates page (a catalog version code of 0
- * is never an update). For an archived game, 0 means "not given": Restore is offered, and Android
- * itself refuses it if it cannot work.
+ * is never an update). An entry the Updates page does not offer ([notOffered]: ids of newer entries
+ * the job would refuse, `UpdatesState.notOffered`) is not one either: the game is shown as installed.
+ * For an archived game, 0 means "not given": Restore is offered, and Android itself refuses it if it
+ * cannot work. For display only (rule 14): the job decides again from a fresh scan.
  */
-fun statusOf(game: Game, versions: Map<String, Long>, archived: Map<String, Long> = emptyMap()): InstallStatus {
+fun statusOf(
+    game: Game,
+    versions: Map<String, Long>,
+    archived: Map<String, Long> = emptyMap(),
+    notOffered: Set<String> = emptySet(),
+): InstallStatus {
     versions[game.packageName]?.let { installed ->
-        return if (updateAvailable(game.versionCode, installed)) InstallStatus.UpdateAvailable else InstallStatus.Installed
+        val offered = updateAvailable(game.versionCode, installed) && game.id !in notOffered
+        return if (offered) InstallStatus.UpdateAvailable else InstallStatus.Installed
     }
     val kept = archived[game.packageName] ?: return InstallStatus.NotInstalled
     return if (game.versionCode in 1 until kept) InstallStatus.ArchivedCatalogOlder else InstallStatus.Archived
 }
-
-/** Why an archived title cannot be restored from the catalog: it only has an older version. */
-fun olderCatalogText(catalogVersion: Long, archivedVersion: Long): String =
-    "Your library has build $catalogVersion, older than the archived build $archivedVersion. Android only brings " +
-        "saves back with the same or a newer version, so it cannot be restored from here yet."
 
 /**
  * The installed version of each of the user's apps, for display (statuses, buttons): the ledger,
@@ -168,6 +173,17 @@ fun rememberInstalledVersions(): Map<String, Long> {
     val container = LocalContainer.current
     val ledger by container.installedApps.ledger.collectAsStateWithLifecycle()
     return remember(ledger.entries) { ledger.versions }
+}
+
+/**
+ * The newer catalog entries that are not offered as updates (game data without an app file, for a
+ * game QuestShelf did not install), by game id, with why: for [statusOf] and a game's page.
+ */
+@Composable
+fun rememberNotOfferedUpdates(): Map<String, String> {
+    val container = LocalContainer.current
+    val updates by container.updates.state.collectAsStateWithLifecycle()
+    return remember(updates.notOffered) { updates.notOffered.associate { it.game.id to it.reason } }
 }
 
 /** The line saying when the installed apps were scanned, and whether the list is a saved one or the scan failed. */
@@ -390,6 +406,8 @@ fun GameActions(game: Game, modifier: Modifier = Modifier) {
     val tasks by container.tasks.tasks.collectAsStateWithLifecycle()
     val versions = rememberInstalledVersions()
     val archived = rememberArchivedVersions()
+    val archivedRecords = rememberArchivedRecords()
+    val notOffered = rememberNotOfferedUpdates()
     val task = tasks[game.id]
     val state = task?.state
 
@@ -425,7 +443,7 @@ fun GameActions(game: Game, modifier: Modifier = Modifier) {
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         when {
             task != null && task.stopping ->
-                TonalButton(onClick = {}, enabled = false) { Text(if (state?.stopsBeforeInstall == true) "Stopping…" else "Pausing…") }
+                TonalButton(onClick = {}, enabled = false) { Text(stopButtonLabel(task.state)) }
             state != null && state.stopsBeforeInstall ->
                 TonalButton(onClick = { container.tasks.pause(game.id) }) { Text("Stop install") }
             state != null && state.canStop -> {
@@ -466,7 +484,7 @@ fun GameActions(game: Game, modifier: Modifier = Modifier) {
                 Spacer(Modifier.width(8.dp))
                 Text("Uninstalling…")
             }
-            else -> when (statusOf(game, versions, archived)) {
+            else -> when (statusOf(game, versions, archived, notOffered.keys)) {
                 InstallStatus.NotInstalled -> PrimaryButton(onClick = start) {
                     Text(if (game.totalBytes > 0) "Download  ·  ${formatBytes(game.totalBytes)}" else "Download")
                 }
@@ -488,12 +506,15 @@ fun GameActions(game: Game, modifier: Modifier = Modifier) {
                 InstallStatus.Archived -> PrimaryButton(onClick = start) {
                     Text(if (game.totalBytes > 0) "Restore  ·  ${formatBytes(game.totalBytes)}" else "Restore")
                 }
-                InstallStatus.ArchivedCatalogOlder -> Text(
-                    olderCatalogText(game.versionCode, archived[game.packageName] ?: 0L),
-                    modifier = Modifier.widthIn(max = 520.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                // statusOf only says this when there is a record; its words come from ArchiveText (rule 11).
+                InstallStatus.ArchivedCatalogOlder -> archivedRecords[game.packageName]?.let { record ->
+                    Text(
+                        olderCatalogText(record, game.versionCode),
+                        modifier = Modifier.widthIn(max = 520.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
     }
@@ -508,11 +529,15 @@ fun GameActions(game: Game, modifier: Modifier = Modifier) {
             onDismiss = { askDelete = false },
             onConfirm = {
                 askDelete = false
-                // Checked again: the task may have moved on since this frame was drawn.
-                if (deleteDownloadAllowed(container.tasks.tasks.value[game.id]?.state)) {
-                    container.tasks.cancel(game.id)
-                } else {
-                    container.notices.show(deleteRefusedText(game.title))
+                // Checked again: the task may have moved on since this frame was drawn. A refusal is
+                // worded as the task manager words its own (which still decides, and may refuse too).
+                val now = container.tasks.tasks.value[game.id]?.state
+                val refusal = now?.let { deleteRefusal(it, committed = false) }
+                when {
+                    refusal != null -> container.notices.show(deleteRefusedText(game.title, refusal))
+                    deleteDownloadAllowed(now) -> container.tasks.cancel(game.id)
+                    // Gone, or finished meanwhile: its own job deleted the download.
+                    else -> Unit
                 }
             },
             keepLabel = deleteDownloadKeepLabel(task.state),
@@ -539,7 +564,7 @@ fun GameActions(game: Game, modifier: Modifier = Modifier) {
                             if (result == InstallResult.Success) {
                                 removed = true
                                 uninstall = UninstallStage.Removed
-                                container.notices.post(uninstalledText(game.title), NoticeKind.Info)
+                                container.notices.post(uninstalledText(listOf(game.title)), NoticeKind.Info)
                                 // The row's buttons follow the installed list: scan it now.
                                 container.installedApps.refresh()
                             } else {

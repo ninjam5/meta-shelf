@@ -227,10 +227,49 @@ class TaskTextTest {
             "Pausing. What is downloaded is kept.",
             taskStatus(task(TaskState.Downloading(1, 2, 0), stopping = true), 0).detail,
         )
+        // Before Android has the app, the stop cancels the job: it stops, and the download stays.
+        for (state in listOf(TaskState.WaitingForInstall("Orbit Golf"), TaskState.HandingOver(300 * mb, 1200 * mb))) {
+            assertEquals(
+                "$state",
+                "Stopping before Android gets the app. The download is kept.",
+                taskStatus(task(state, stopping = true), 0).detail,
+            )
+        }
+    }
+
+    // ---- a stop after the app was handed to Android only asks Android (b862e46) ----
+
+    @Test
+    fun aStopAfterTheHandOverSaysAndroidIsAskedAndTheInstallMayStillFinish() {
+        // The prompt is up: the APK is committed, so Android is asked to drop it and its answer is awaited.
+        val prompt = taskStatus(task(TaskState.Installing, stopping = true), 0, inStateMs = PROMPT_HINT_AFTER_MS)
+        assertEquals("Stopping: waiting for Android's answer", prompt.line)
         assertEquals(
-            "Stopping the install. The download is kept.",
-            taskStatus(task(TaskState.Installing, stopping = true), 0).detail,
+            "QuestShelf asks Android to drop the install and waits for its answer. The install may still finish: if " +
+                "the system prompt is still open, confirming it installs the game.",
+            prompt.detail,
         )
+        // Fully handed over: Android may have it already, or the job may stop just before the commit.
+        val handed = taskStatus(task(TaskState.HandingOver(1200 * mb, 1200 * mb), stopping = true), 0)
+        assertEquals(
+            "Stopping. If Android already has the app, QuestShelf asks it to drop the install and waits for its " +
+                "answer: the install may still finish.",
+            handed.detail,
+        )
+        for (status in listOf(prompt, handed)) {
+            val words = status.line + " " + status.detail
+            // Never that it stopped, or that the download stays: an install that goes in deletes it.
+            assertFalse(words, words.contains("stopped", ignoreCase = true))
+            assertFalse(words, words.contains("download is kept"))
+            assertFalse(words, words.contains("uninstall", ignoreCase = true))
+            assertTrue(words, words.contains("may still finish"))
+            assertNull(status.quip)
+        }
+        // The disabled button says the same.
+        assertEquals("Waiting for Android…", stopButtonLabel(TaskState.Installing))
+        assertEquals("Stopping…", stopButtonLabel(TaskState.HandingOver(1, 2)))
+        assertEquals("Stopping…", stopButtonLabel(TaskState.WaitingForInstall(null)))
+        assertEquals("Pausing…", stopButtonLabel(TaskState.Downloading(1, 2, 3)))
     }
 
     // ---- short labels ----
@@ -456,6 +495,8 @@ class TaskTextTest {
         val installed = tasks + GameTask(other("f", size = 300 * mb), TaskState.Preparing(PrepStep.CheckingInstalled))
         assertEquals("2 downloading, 1 paused", downloadsHeader(installed, mapOf("com.example.f" to 1L)))
         assertNull(downloadsHeader(listOf(GameTask(other("c"), TaskState.Done)), emptyMap()))
+        // A download whose size is not known: counted, but no amount or time is claimed.
+        assertEquals("1 downloading", downloadsHeader(listOf(GameTask(other("d"), TaskState.Downloading(1, -1, 0))), emptyMap()))
     }
 
     // ---- F17, F25: the delete dialog ----

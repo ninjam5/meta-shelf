@@ -5,7 +5,9 @@ import dev.questshelf.install.LedgerEntry
 import dev.questshelf.install.LedgerSource
 import dev.questshelf.AppInventory
 import dev.questshelf.NoticeBoard
+import dev.questshelf.NoticeKind
 import dev.questshelf.install.InstalledApp
+import dev.questshelf.ui.archiveNoticeKind
 import dev.questshelf.privileged.AdbShellHelper
 import dev.questshelf.privileged.HelperNotConnectedException
 import dev.questshelf.privileged.HelperState
@@ -394,6 +396,38 @@ class ArchiveManagerTest {
         store.remove(pkg)
         archive()
         assertEquals(Check.Unknown, store.find(pkg)!!.dataFolder)
+    }
+
+    /**
+     * Rule 10 (review probe aGoneDataFolderIsNotReportedAsSavesKept): the archive's own check found
+     * Android/data/<pkg> there before and gone after. The result must say what was checked and found,
+     * never "saves are kept", and never be shown as a success.
+     */
+    @Test
+    fun aGoneDataFolderIsNotReportedAsSavesKept() {
+        val answers = ArrayDeque(
+            listOf(
+                ShellResult(0, "/sdcard/Android/data/$pkg\n"),
+                ShellResult(1, "ls: /sdcard/Android/data/$pkg: No such file or directory\n"),
+            ),
+        )
+        shell.onRun = { text -> if (text == lsData) shell.answers[lsData] = answers.removeFirst() }
+        val result = archive()
+
+        val record = store.find(pkg)!!
+        assertEquals(Check.No, record.dataFolder)
+        // What the procedure does is unchanged: the same steps, in the same order.
+        assertEquals(listOf(lsData, uninstallK, listInstalled, listKept, lsData, rmObb), commands())
+        val says = "${archiveNoticeKind(result)}: ${result.message}"
+        assertFalse(says, archiveNoticeKind(result) == NoticeKind.Success && result.message.contains("saves are kept"))
+        assertFalse(says, archiveNoticeKind(result) == NoticeKind.Success)
+        assertFalse(says, result.message.contains("saves are kept", ignoreCase = true))
+        assertTrue("$result", result is ArchiveResult.ArchivedDataFolderGone)
+        assertEquals(record, (result as ArchiveResult.ArchivedDataFolderGone).record)
+        assertEquals(archivedResultText(record, gameFilesLeft = false), result.message)
+        assertTrue(result.message, result.message.contains("Android lists its data as kept"))
+        assertTrue(result.message, result.message.contains("Android/data/$pkg"))
+        assertTrue(result.message, result.message.contains("may be lost"))
     }
 
     // ---- step 7: the game files ----

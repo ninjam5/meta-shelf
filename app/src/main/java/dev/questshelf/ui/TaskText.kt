@@ -3,6 +3,7 @@ package dev.questshelf.ui
 import dev.questshelf.NoticeAction
 import dev.questshelf.archive.ArchiveProgress
 import dev.questshelf.archive.ArchiveWork
+import dev.questshelf.archive.archiveProgressFraction
 import dev.questshelf.data.Game
 import dev.questshelf.tasks.CheckKind
 import dev.questshelf.tasks.FailureKind
@@ -12,6 +13,7 @@ import dev.questshelf.tasks.JobKind
 import dev.questshelf.tasks.PrepStep
 import dev.questshelf.tasks.ReadyWhy
 import dev.questshelf.tasks.TaskState
+import dev.questshelf.tasks.deleteRefusal
 import dev.questshelf.tasks.stepText
 import dev.questshelf.util.formatBytes
 import dev.questshelf.util.formatEta
@@ -115,10 +117,41 @@ fun taskStatus(
 ): TaskStatus {
     val status = stateStatus(task, now, inStateMs, installedVersion).let { if (mustStayPlain(task, archived)) it.copy(quip = null) else it }
     if (task.stopping) {
-        val stoppingLine = if (task.state.stopsBeforeInstall) "Stopping the install. The download is kept." else "Pausing. What is downloaded is kept."
-        return status.copy(detail = stoppingLine)
+        // The prompt is up, so Android has the app: the line no longer asks for a confirm, it says what is awaited.
+        val line = if (task.state == TaskState.Installing) STOP_PROMPT_LINE else status.line
+        return status.copy(line = line, detail = stoppingDetail(task.state))
     }
     return status.copy(step = stepText(task))
+}
+
+/** The line of a task whose system prompt is up while its stop is being dealt with. */
+internal const val STOP_PROMPT_LINE = "Stopping: waiting for Android's answer"
+
+/**
+ * Under a task that is being stopped. Before the APK is committed to Android the job is cancelled,
+ * so it does stop and the download stays. After the commit (the prompt is up) Pause or Stop only
+ * asks Android to drop the install and waits for its answer (`GameTaskManager.pause`): the install
+ * may still go in, and then the job finishes and deletes the download as usual. When the APK is
+ * fully handed over the state cannot tell which of the two it is, so the words cover both. Never
+ * says that it stopped before that is known.
+ */
+internal fun stoppingDetail(state: TaskState): String = when {
+    !state.stopsBeforeInstall -> "Pausing. What is downloaded is kept."
+    state == TaskState.Installing ->
+        "QuestShelf asks Android to drop the install and waits for its answer. The install may still finish: if " +
+            "the system prompt is still open, confirming it installs the game."
+    state is TaskState.WaitingForInstall || (state is TaskState.HandingOver && state.totalBytes > 0 && state.doneBytes < state.totalBytes) ->
+        "Stopping before Android gets the app. The download is kept."
+    else ->
+        "Stopping. If Android already has the app, QuestShelf asks it to drop the install and waits for its answer: " +
+            "the install may still finish."
+}
+
+/** The disabled button of a task being stopped: what it waits for ([stoppingDetail] says more). */
+fun stopButtonLabel(state: TaskState): String = when {
+    state == TaskState.Installing -> "Waiting for Android…"
+    state.stopsBeforeInstall -> "Stopping…"
+    else -> "Pausing…"
 }
 
 /**
@@ -130,14 +163,32 @@ fun taskStatus(
  */
 internal fun mustStayPlain(task: GameTask, archived: Boolean): Boolean {
     if (archived || task.job == JobKind.Restore || task.stopping) return true
+    // Every `when` here names each entry, with no `else`: a new step, reason or state does not
+    // compile until someone decides whether it may ever be joked about.
     return when (val state = task.state) {
-        is TaskState.Preparing -> state.step == PrepStep.ClearingOldDownload
-        is TaskState.Downloading -> state.retry != null || state.stalled
-        is TaskState.Finishing -> state.step != FinishStep.ConfirmingInstall
+        is TaskState.Preparing -> when (state.step) {
+            PrepStep.CheckingInstalled, PrepStep.Planning -> false
+            // Deletes an old download.
+            PrepStep.ClearingOldDownload -> true
+        }
+        // Playful only for a plain running download: any flag set (a retry, a stall, or one added
+        // later with a default) makes it plain, since it compares unequal to the state without flags.
+        is TaskState.Downloading -> state != TaskState.Downloading(state.doneBytes, state.totalBytes, state.bytesPerSecond)
+        is TaskState.Finishing -> when (state.step) {
+            FinishStep.ConfirmingInstall -> false
+            // Removing old game data, deleting the downloaded files.
+            FinishStep.RemovingOldData, FinishStep.CleaningUp -> true
+        }
         is TaskState.HandingOver -> state.totalBytes <= 0 || state.doneBytes >= state.totalBytes
-        TaskState.Installing, is TaskState.Paused, is TaskState.ReadyToInstall, TaskState.Done, is TaskState.Failed -> true
-        is TaskState.WaitingForDownload, is TaskState.Checking, is TaskState.Verifying,
-        is TaskState.WaitingForInstall, is TaskState.PlacingData -> false
+        is TaskState.Checking -> when (state.kind) {
+            CheckKind.GameData, CheckKind.App -> false
+        }
+        // Not a wait: the user has to act (or nothing is running).
+        is TaskState.ReadyToInstall -> when (state.why) {
+            ReadyWhy.Downloaded, ReadyWhy.NotOnScreen, ReadyWhy.NoPermission, ReadyWhy.PromptClosed, ReadyWhy.Stopped -> true
+        }
+        TaskState.Installing, is TaskState.Paused, TaskState.Done, is TaskState.Failed -> true
+        is TaskState.WaitingForDownload, is TaskState.Verifying, is TaskState.WaitingForInstall, is TaskState.PlacingData -> false
     }
 }
 
@@ -381,23 +432,17 @@ fun deleteDownloadText(bytes: Long?, canPause: Boolean, isUpdate: Boolean): Stri
 }
 
 /**
- * Whether "Delete download" may be offered and confirmed for a task in [state]: while it downloads
- * (Pause works), and when it is paused, ready to install or failed. Never from the moment the
- * install starts: a dialog opened earlier closes when the task gets there.
+ * Whether "Delete download" may be offered and confirmed on a game's page for a task in [state]:
+ * while it downloads (Pause works), and when it is paused, ready to install or failed. Never from
+ * the moment the install starts (the task manager's own rule, [deleteRefusal]; a dialog opened
+ * earlier closes when the task gets there), and not for a finished task, whose job deleted it.
  */
-fun deleteDownloadAllowed(state: TaskState?): Boolean = when (state) {
-    null -> false
-    is TaskState.Paused, is TaskState.ReadyToInstall, is TaskState.Failed -> true
-    else -> state.canStop && !state.stopsBeforeInstall
-}
+fun deleteDownloadAllowed(state: TaskState?): Boolean =
+    state != null && state != TaskState.Done && deleteRefusal(state, committed = false) == null
 
 /** The safe button of the "Delete download" dialog: "Keep downloading" while it downloads, otherwise "Keep". */
 fun deleteDownloadKeepLabel(state: TaskState?): String =
     if (state != null && taskGroup(state) in setOf(TaskGroup.Downloading, TaskGroup.InLine)) "Keep downloading" else "Keep"
-
-/** Why "Delete download" did nothing: the task moved into its install while the dialog was open. */
-fun deleteRefusedText(title: String): String =
-    "The download of $title was not deleted: its install had already started."
 
 /**
  * What the uninstall confirmation says, on the Storage page and on a game's page. [bytes] is how
@@ -558,7 +603,7 @@ fun activitySummary(tasks: Collection<GameTask>, archive: Collection<ArchiveProg
             failedText = failedPart,
             title = work.label,
             status = "Step ${work.step} of ${work.of}",
-            fraction = archiveFraction(work),
+            fraction = archiveProgressFraction(work),
             failed = anyFailed,
             working = true,
             opensStorage = true,
@@ -582,9 +627,3 @@ fun activitySummary(tasks: Collection<GameTask>, archive: Collection<ArchiveProg
     )
 }
 
-/**
- * How far archive work is, for its bar: the step shown is the one running, so the steps before it
- * are done. Step 1 of 8 is 0, step 8 of 8 is 7/8; nothing is drawn as finished while it still runs.
- */
-fun archiveFraction(progress: ArchiveProgress): Float =
-    if (progress.of <= 0) 0f else ((progress.step - 1).coerceIn(0, progress.of)).toFloat() / progress.of

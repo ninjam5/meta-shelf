@@ -26,10 +26,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.questshelf.data.Game
-import dev.questshelf.tasks.GameTask
 import dev.questshelf.tasks.TaskState
-import dev.questshelf.util.formatBytes
-import dev.questshelf.util.formatEta
 
 /**
  * Where a task sorts on the Downloads page: the one that needs the user (a system prompt) first,
@@ -42,41 +39,6 @@ internal fun downloadGroup(state: TaskState): Int = when {
     state is TaskState.Failed -> 3
     state is TaskState.Paused -> 4
     else -> 5
-}
-
-/**
- * The page's old header sum. It counted paused downloads in the time left and a queued update at the
- * game's full size; the page uses [downloadsHeader] instead. Only `ScreenTextTest` still calls it.
- */
-@Deprecated("Counts paused downloads in the time left; use downloadsHeader", ReplaceWith("downloadsHeader(tasks, emptyMap())"))
-internal fun downloadsSummary(tasks: Collection<GameTask>): String? {
-    val unfinished = tasks.filter { it.state.isActive || it.state is TaskState.Paused }
-    if (unfinished.isEmpty()) return null
-    var left = 0L
-    var known = true
-    var speed = 0L
-    for (task in unfinished) {
-        when (val state = task.state) {
-            is TaskState.Downloading -> if (state.totalBytes > 0) {
-                left += state.totalBytes - state.doneBytes
-                speed = maxOf(speed, state.bytesPerSecond)
-            } else {
-                known = false
-            }
-            is TaskState.Paused -> if (state.totalBytes > 0) left += state.totalBytes - state.doneBytes else known = false
-            is TaskState.Preparing, is TaskState.WaitingForDownload ->
-                if (task.game.totalBytes > 0) left += task.game.totalBytes else known = false
-            else -> Unit
-        }
-    }
-    // Not all of them download: some install or wait for Install. "Tasks" stays true for all.
-    val count = if (unfinished.size == 1) "1 task" else "${unfinished.size} tasks"
-    val parts = mutableListOf(count)
-    if (known && left > 0) {
-        parts += "${formatBytes(left)} left"
-        formatEta(left, speed).takeIf { it.isNotEmpty() }?.let { parts += "about ${it.removeSuffix(" left")}" }
-    }
-    return parts.joinToString("  ·  ")
 }
 
 @Composable

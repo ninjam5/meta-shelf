@@ -171,6 +171,68 @@ class QuipsTest {
         assertNull(quipFor(TaskState.Preparing(PrepStep.ClearingOldDownload)))
     }
 
+    // ---- every entry of every step, reason and kind is decided, not defaulted ----
+
+    @Test
+    fun everyPreparingStepHasAnExplicitAnswer() {
+        for (step in PrepStep.entries) {
+            val expected = when (step) {
+                PrepStep.CheckingInstalled, PrepStep.Planning -> QuipSituation.GettingReady
+                PrepStep.ClearingOldDownload -> null
+            }
+            assertEquals("$step", expected, quipFor(TaskState.Preparing(step)))
+            assertEquals("$step", expected == null, mustStayPlain(GameTask(game, TaskState.Preparing(step)), archived = false))
+        }
+    }
+
+    @Test
+    fun everyFinishingStepHasAnExplicitAnswer() {
+        for (step in FinishStep.entries) {
+            val expected = when (step) {
+                FinishStep.ConfirmingInstall -> QuipSituation.Finishing
+                FinishStep.RemovingOldData, FinishStep.CleaningUp -> null
+            }
+            assertEquals("$step", expected, quipFor(TaskState.Finishing(step)))
+            assertEquals("$step", expected == null, mustStayPlain(GameTask(game, TaskState.Finishing(step)), archived = false))
+        }
+    }
+
+    @Test
+    fun everyReasonToWaitForInstallIsPlain() {
+        for (why in ReadyWhy.entries) {
+            val plain = when (why) {
+                ReadyWhy.Downloaded, ReadyWhy.NotOnScreen, ReadyWhy.NoPermission, ReadyWhy.PromptClosed, ReadyWhy.Stopped -> true
+            }
+            assertTrue("$why", plain)
+            assertNull("$why", quipFor(TaskState.ReadyToInstall(why)))
+            assertTrue("$why", mustStayPlain(GameTask(game, TaskState.ReadyToInstall(why)), archived = false))
+        }
+    }
+
+    @Test
+    fun everyCheckKindHasAnExplicitAnswer() {
+        for (kind in CheckKind.entries) {
+            val expected = when (kind) {
+                CheckKind.GameData -> QuipSituation.CheckingGameData
+                CheckKind.App -> QuipSituation.CheckingApp
+            }
+            assertEquals("$kind", expected, quipFor(TaskState.Checking(1, 2, kind)))
+        }
+    }
+
+    @Test
+    fun aDownloadWithAnyFlagSetIsPlain() {
+        val retry = Retry(1, 5, 0)
+        for (withRetry in listOf(false, true)) {
+            for (stalled in listOf(false, true)) {
+                val state = TaskState.Downloading(1, 2, 5L * 1024 * 1024, retry = if (withRetry) retry else null, stalled = stalled)
+                val plain = withRetry || stalled
+                assertEquals("$state", plain, mustStayPlain(GameTask(game, state), archived = false))
+                assertEquals("$state", if (plain) null else QuipSituation.Downloading, quipFor(state))
+            }
+        }
+    }
+
     @Test
     fun aDroppedConnectionOrAStalledServerIsAProblemAndStaysPlain() {
         assertNull(quipFor(TaskState.Downloading(1, 2, 0, retry = Retry(1, 5, 0))))

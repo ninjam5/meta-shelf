@@ -15,9 +15,10 @@ import androidx.core.content.ContextCompat
 import dev.questshelf.R
 
 /**
- * Runs while downloads are active so the system keeps the process, the CPU and Wi-Fi
- * awake. The downloading itself happens in GameTaskManager; this service only holds
- * the "keep me alive" state.
+ * Runs while a job works on files (downloading, checking, handing the app to Android, moving game
+ * data, finishing: TaskState.keepsServiceRunning) so the system keeps the process, the CPU and
+ * Wi-Fi awake. The work itself happens in GameTaskManager; this service only holds the "keep me
+ * alive" state.
  */
 class DownloadService : Service() {
 
@@ -34,8 +35,9 @@ class DownloadService : Service() {
         )
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_download)
-            .setContentTitle("Downloading")
-            .setContentText("QuestShelf is downloading files")
+            // True for every phase the service covers, not only downloading (WorkNotification.kt).
+            .setContentTitle(WORK_NOTIFICATION_TITLE)
+            .setContentText(WORK_NOTIFICATION_TEXT)
             .setOngoing(true)
             .build()
         try {

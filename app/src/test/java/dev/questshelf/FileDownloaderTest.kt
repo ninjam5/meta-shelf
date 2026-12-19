@@ -425,7 +425,14 @@ class FileDownloaderTest {
         assertEquals(11L, e.expectedBytes)
         assertEquals(larger.length.toLong(), e.serverBytes)
         assertTrue(e.message!!, e.message!!.contains("does not match the catalog"))
-        assertTrue("a mismatch is permanent", e is FatalDownloadException)
+        // Permanent: the task manager does not retry a FatalDownloadException, and shows the downloader's
+        // own words for it. Checked through what the task manager makes of it, typed as any exception.
+        val thrown: Exception = e
+        assertEquals(
+            "a mismatch is permanent and shown as the downloader words it",
+            e.message,
+            dev.questshelf.tasks.downloadFailure("Game", dest().name, thrown).message,
+        )
         assertNothingKept()
         assertEquals(1, server.requestCount)
         progress.assertNeverPast(11)

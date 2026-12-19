@@ -22,6 +22,7 @@ import dev.questshelf.archive.ArchivedApp
 import dev.questshelf.archive.Check
 import dev.questshelf.archive.NOT_IN_CATALOG_TEXT
 import dev.questshelf.archive.notInCatalogText
+import dev.questshelf.archive.olderCatalogText
 import dev.questshelf.data.AssetCatalogSource
 import dev.questshelf.data.CatalogState
 import dev.questshelf.install.InstalledApp
@@ -229,7 +230,7 @@ class ArchiveUiTest {
 
         // The catalog only has an older version.
         scrollTo("Fossify Notes")
-        composeRule.onNodeWithText(olderCatalogText(13, 20)).assertExists()
+        composeRule.onNodeWithText(olderCatalogText(notesRecord(world), 13)).assertExists()
         assertEquals(0, composeRule.onAllNodes(hasText("Restore") and hasClickAction() and rowOf("Fossify Notes")).fetchSemanticsNodes().size)
 
         // A check that was not positive is noted.
@@ -318,11 +319,12 @@ class ArchiveUiTest {
 
     @Test
     fun anOlderCatalogVersionExplainsInsteadOfOfferingRestore() {
-        show(storageWorld(helper = HelperState.Connected))
+        val world = storageWorld(helper = HelperState.Connected)
+        show(world)
         composeRule.onNodeWithText("Fossify Notes").performClick()
         composeRule.waitForIdle()
 
-        composeRule.onNodeWithText(olderCatalogText(13, 20)).assertExists()
+        composeRule.onNodeWithText(olderCatalogText(notesRecord(world), 13)).assertExists()
         assertEquals(0, composeRule.onAllNodes(hasText("Restore", substring = true) and hasClickAction()).fetchSemanticsNodes().size)
         // No Download button either (the rail's "Downloads" tab is not one).
         val download = hasText("Download") or hasText("Download  ·", substring = true)
@@ -436,6 +438,9 @@ class ArchiveUiTest {
     /** Any record whose saves were not confirmed; the wording depends on nothing else. */
     private fun unconfirmedRecord() =
         ArchivedApp(packageName = "com.lumenstudio.puzzlerift", label = "Puzzle Rift", versionCode = 7, archivedAt = 0, finished = true)
+
+    /** Fossify Notes's archive record (confirmed, build 20; the catalog has build 13). */
+    private fun notesRecord(world: FakeServices) = world.archive.archived.value.first { it.label == "Fossify Notes" }
 
     private fun storageWorld(
         helper: HelperState,

@@ -18,21 +18,27 @@ import javax.net.ssl.SSLException
  * a raw network message for a known cause. Pure; tested by JobMessagesTest.
  */
 
-/** "The server answered 503 for notes.apk": the downloader's wording of an HTTP refusal. */
-private val HTTP_STATUS = Regex("""answered (\d{3})\b""")
+/**
+ * "The server answered 503 for notes.apk": the downloader's wording of an HTTP refusal, from its
+ * start, so a file name that happens to contain "answered 404" in another message is not read as one.
+ */
+private val HTTP_STATUS = Regex("""^The server answered (\d{3}) for """)
 
 /**
  * The failed state of [title]'s job when downloading [fileName] ended with [error], for good (a
- * refusal retrying cannot fix) or after the retries. A [FatalDownloadException] is already worded
- * for the user by the downloader and is shown exactly as it is. Otherwise a known cause gets a
- * plain sentence and the next step; running out of storage is [FailureKind.NotEnoughSpace], so the
- * screen can offer the Storage page. An unknown cause keeps its own words after a plain lead.
+ * refusal retrying cannot fix) or after the retries. A [FatalDownloadException] the downloader
+ * worded for the user (a file that does not match the catalog, a checksum mismatch) is shown exactly
+ * as it is; one that only carries the server's HTTP status (a 404, say) gets a sentence of its own.
+ * Otherwise a known cause gets a plain sentence and the next step; running out of storage is
+ * [FailureKind.NotEnoughSpace], so the screen can offer the Storage page. An unknown cause keeps its
+ * own words after a plain lead.
  */
 fun downloadFailure(title: String, fileName: String, error: Throwable): TaskState.Failed {
     val message = error.message.orEmpty()
-    // A refusal retrying cannot fix: the downloader words it for the user (a file on the server that
-    // does not match the catalog, a checksum mismatch, a missing file). Shown exactly as it is.
-    if (error is FatalDownloadException && message.isNotBlank()) return TaskState.Failed(message)
+    val status = HTTP_STATUS.find(message)?.groupValues?.get(1)?.toIntOrNull()
+    // A refusal retrying cannot fix, worded for the user by the downloader. Shown exactly as it is,
+    // unless all it says is the server's status code.
+    if (error is FatalDownloadException && message.isNotBlank() && status == null) return TaskState.Failed(message)
     if (message.contains("ENOSPC") || message.contains("No space left", ignoreCase = true)) {
         return TaskState.Failed(
             "The headset ran out of storage while $title downloaded. Free up space on the Storage page, then press " +
@@ -40,12 +46,18 @@ fun downloadFailure(title: String, fileName: String, error: Throwable): TaskStat
             kind = FailureKind.NotEnoughSpace,
         )
     }
-    val status = HTTP_STATUS.find(message)?.groupValues?.get(1)?.toIntOrNull()
     val text = when {
-        // A retried HTTP answer: 408, 429 and 5xx (the downloader gives up on other 4xx at once, above).
+        // A retried HTTP answer: 408, 429 and 5xx (the downloader gives up on other 4xx at once).
         status != null && (status == 408 || status == 429 || status >= 500) ->
             "The server is having trouble sending $fileName (it answered $status). Try again later; what was " +
                 "downloaded is kept."
+        // The rest are refusals that the same request meets again: the next step is the catalog entry.
+        status == 404 || status == 410 ->
+            "The server does not have $fileName (it answered $status). Check that the catalog entry for $title points " +
+                "to the right address, then press Try again."
+        status == 401 || status == 403 ->
+            "The server would not send $fileName (it answered $status). It may need a sign-in or block downloads " +
+                "from the headset. Check the server and the catalog entry for $title, then press Try again."
         status != null ->
             "The server refused the request for $fileName (it answered $status). Check the catalog entry for $title, " +
                 "then press Try again."
@@ -71,10 +83,11 @@ fun downloadFailure(title: String, fileName: String, error: Throwable): TaskStat
             "The connection to the server kept breaking off while $title downloaded. Check the headset's Wi-Fi and " +
                 "that the server is still running, then press Try again. What was downloaded is kept."
         // The cause comes first, alone in its sentence (a notice quotes only the first one); the
-        // unknown reason's own words, which may hold sentences of their own, come last.
-        message.isNotBlank() -> "The download of $title did not finish. Press Try again; what was downloaded is kept. " +
-            "The reason given: $message"
-        else -> "The download of $title did not finish. Press Try again; what was downloaded is kept."
+        // unknown reason's own words, which may hold sentences of their own, come last. Nothing is
+        // said about what is on disk: for an unknown cause the downloader may have discarded the
+        // part file (a server that sent more than it announced, for example).
+        message.isNotBlank() -> "The download of $title did not finish. Press Try again. The reason given: $message"
+        else -> "The download of $title did not finish. Press Try again."
     }
     return TaskState.Failed(text)
 }
@@ -93,21 +106,59 @@ fun interruptedDownloadsText(titles: List<String>): String? = when (titles.size)
         "Downloads page."
 }
 
+/** Why "Delete download" cannot run for a task now ([deleteRefusal]). */
+enum class DeleteRefusal {
+    /** It waits for another game's install before its own: Stop install comes first. */
+    InLineToInstall,
+
+    /** The APK is being handed to Android, or Android has it and its answer is awaited (the prompt may be open). */
+    WithAndroid,
+
+    /** Past the point of no return without Android: the app is installed, game data is placed, or the job finishes. */
+    Installing,
+}
+
 /**
- * Why a download cannot be deleted now, written to follow "Could not delete the download of X: ":
- * its install is past the point where it can be stopped. [withAndroid]: the APK is with Android,
- * waiting for its answer (the system prompt may still be open); otherwise the app is installed and
- * the rest of the job is running. Always says that nothing was deleted.
+ * Whether "Delete download" may run for a task in [state]: null if it may, otherwise why not. The
+ * rule of the game page and the Storage page. [committed]: the job is past its point of no return
+ * (`JobGate`). Only the task manager knows that, so a page passes false. The task manager decides
+ * for itself when a delete is confirmed (`GameTaskManager.deleteRefusal`): it refuses only states
+ * this rule refuses too, or a committed job, and words its refusal with [deleteRefusedReason], so a
+ * page is never less strict about a state and the words are the same whichever refused.
  */
-fun deleteRefusedReason(withAndroid: Boolean): String =
-    if (withAndroid) {
+fun deleteRefusal(state: TaskState, committed: Boolean): DeleteRefusal? = when {
+    state is TaskState.HandingOver || state == TaskState.Installing -> DeleteRefusal.WithAndroid
+    state is TaskState.WaitingForInstall && !committed -> DeleteRefusal.InLineToInstall
+    committed || (state.isBusy && !state.canStop) -> DeleteRefusal.Installing
+    else -> null
+}
+
+/**
+ * Why a download cannot be deleted now ([refusal]), written to follow "Could not delete the
+ * download of X: ". Always says that nothing was deleted, and what to do instead.
+ */
+fun deleteRefusedReason(refusal: DeleteRefusal): String = when (refusal) {
+    DeleteRefusal.InLineToInstall ->
+        "it waits to be installed next, so the download is still needed. Nothing was deleted. Press Stop install " +
+            "first; then the download can be deleted."
+    DeleteRefusal.WithAndroid ->
         "Android has the install now and is waiting for its answer, so the download is still needed. Nothing was " +
             "deleted. If the system install prompt is still open, answer or close it first."
-    } else {
+    DeleteRefusal.Installing ->
         "it is being installed right now, so the download is still needed. Nothing was deleted. QuestShelf deletes " +
             "it when the install has finished."
-    }
+}
 
-/** The notice when Delete download on [title]'s task is refused ([deleteRefusedReason]). */
-fun deleteRefusedText(title: String, withAndroid: Boolean): String =
-    "Could not delete the download of $title: ${deleteRefusedReason(withAndroid)}"
+/** The notice when Delete download on [title]'s task is refused ([deleteRefusedReason]): the same words everywhere. */
+fun deleteRefusedText(title: String, refusal: DeleteRefusal): String =
+    "Could not delete the download of $title: ${deleteRefusedReason(refusal)}"
+
+/** The task manager's refusal: [withAndroid] is [DeleteRefusal.WithAndroid], otherwise [DeleteRefusal.Installing]. */
+private fun refusalOf(withAndroid: Boolean): DeleteRefusal =
+    if (withAndroid) DeleteRefusal.WithAndroid else DeleteRefusal.Installing
+
+/** [deleteRefusedReason] as the task manager asks for it (`GameTaskManager.deleteRefusal` gives [withAndroid]). */
+fun deleteRefusedReason(withAndroid: Boolean): String = deleteRefusedReason(refusalOf(withAndroid))
+
+/** [deleteRefusedText] as the task manager asks for it (`GameTaskManager.deleteRefusal` gives [withAndroid]). */
+fun deleteRefusedText(title: String, withAndroid: Boolean): String = deleteRefusedText(title, refusalOf(withAndroid))

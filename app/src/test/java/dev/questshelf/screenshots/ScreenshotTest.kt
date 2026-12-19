@@ -248,6 +248,15 @@ class ScreenshotTest {
     }
 
     @Test
+    fun updatesNotOffered() {
+        show(UpdatesWorld.notOfferedServices())
+        openTab("Updates")
+        composeRule.onNodeWithText("Not offered as updates").assertExists()
+        composeRule.onNodeWithText(dev.questshelf.update.dataOnlyRefusedText("Moon Atlas")).assertExists()
+        capture("34-updates-not-offered.png")
+    }
+
+    @Test
     fun updatesEmpty() {
         val catalog = demoCatalog()
         val games = catalog.catalog!!.games
@@ -451,19 +460,26 @@ class ScreenshotTest {
         val catalog = demoCatalog()
         val gallery = game(catalog, "fossify-gallery")
         val notes = game(catalog, "fossify-notes")
+        // As the app words it: the task manager's failure after the retries ran out on a 503, and the
+        // notice AppRoot posts for it (outcomeNotice) when the job ends off screen.
+        val failed = dev.questshelf.tasks.downloadFailure(
+            notes.title,
+            notes.apks.first().fileName,
+            java.io.IOException("The server answered 503 for ${notes.apks.first().fileName}"),
+        )
+        val failedTask = GameTask(notes, failed)
         val world = FakeServices(
             catalog = catalog,
             tasks = mapOf(
                 gallery.id to GameTask(gallery, TaskState.Downloading(15_400_000, gallery.totalBytes, 2_350_000)),
-                notes.id to GameTask(notes, TaskState.Failed("The download kept failing: The server answered 503 for notes.apk")),
+                notes.id to failedTask,
             ),
             updates = UpdatesState(lastCheckedAt = UpdatesWorld.checkedAt()),
         )
-        world.notices.post(
-            "Fossify Notes did not finish: The download kept failing: The server answered 503 for notes.apk. The Downloads page has the details.",
-            NoticeKind.Problem,
-            action = dev.questshelf.NoticeAction.OpenDownloads,
-        )
+        val notice = dev.questshelf.ui.outcomeNotice(failedTask, TaskState.Downloading(1, 2, 0), onScreen = false)!!
+        world.notices.post(notice.message, NoticeKind.Problem, action = notice.action)
+        // No wrapper colon in front of the reason (the old fixture had "did not finish: The download ...").
+        assertTrue(notice.message, !notice.message.contains(':'))
         show(world)
         openTab("Updates")
         composeRule.onNodeWithTag("activity-indicator").assertExists()

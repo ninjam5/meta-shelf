@@ -37,7 +37,11 @@ import dev.questshelf.tasks.FinishStep
 import dev.questshelf.tasks.GameTask
 import dev.questshelf.tasks.JobKind
 import dev.questshelf.tasks.TaskState
+import dev.questshelf.tasks.DeleteRefusal
+import dev.questshelf.tasks.deleteRefusedReason
+import dev.questshelf.tasks.deleteRefusedText
 import kotlinx.coroutines.flow.MutableStateFlow
+import java.io.IOException
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -181,7 +185,36 @@ class StorageUiTest {
         // The user is told why the dialog went away.
         val notice = world.notices.pending.value.single()
         assertTrue(notice.message, notice.message.contains("Fossify Gallery"))
-        assertTrue(notice.message, notice.message.contains("not deleted"))
+        assertTrue(notice.message, notice.message.contains("Nothing was deleted"))
+    }
+
+    @Test
+    fun aDeleteThePageOfferedButTheTaskManagerRefusedSaysNothingWasDeletedAndWhy() {
+        // The page offers Delete for a running download; by the time it is confirmed the job is past its
+        // point of no return (no APK to install, its game data is about to be placed), which only the task
+        // manager knows. It refuses by throwing; the page must not say anything was deleted.
+        val gallery = gallery()
+        val reason = deleteRefusedReason(DeleteRefusal.Installing)
+        val world = world(
+            tasks = mapOf(gallery.id to GameTask(gallery, TaskState.Downloading(100 * mb, 100 * mb, 0))),
+            deleteDownloadFailure = IOException(reason),
+        )
+        show(world)
+        openStorage()
+        clickDelete("Fossify Gallery")
+        composeRule.onNode(hasText("Delete download") and hasAnyAncestor(isDialog()) and hasClickAction()).performClick()
+        composeRule.waitUntil(5_000) { world.notices.pending.value.isNotEmpty() }
+        composeRule.waitForIdle()
+
+        assertTrue(world.calls.contains("deleteDownloadFolder(fossify-gallery)"))
+        val notices = world.notices.pending.value
+        assertEquals(notices.toString(), 1, notices.size)
+        assertEquals(NoticeKind.Problem, notices.single().kind)
+        // The same sentence the page uses when it refuses itself.
+        assertEquals(deleteRefusedText("Fossify Gallery", DeleteRefusal.Installing), notices.single().message)
+        assertTrue(notices.single().message.contains("Nothing was deleted."))
+        assertFalse(notices.single().message, notices.single().message.contains("freed"))
+        assertTrue(notices.none { it.kind == NoticeKind.Success })
     }
 
     @Test
@@ -217,6 +250,31 @@ class StorageUiTest {
         show(world(tasks = emptyMap(), downloads = emptyList(), ledgerSource = LedgerSource.Saved))
         openStorage()
         assertFalse(exists("No unfinished downloads or leftover game data"))
+    }
+
+    @Test
+    fun whileStorageIsMeasuredThePageDoesNotClaimThereIsNothingToCleanUp() {
+        // The installed list is fresh, but the measurement that looks for leftovers has not finished.
+        show(world(tasks = emptyMap(), downloads = emptyList(), measuring = true))
+        openStorage()
+        assertFalse(exists("No unfinished downloads or leftover game data"))
+        assertTrue(exists("No unfinished downloads."))
+    }
+
+    @Test
+    fun aMeasurementMadeWithoutTheInstalledListDoesNotClaimThereIsNothingToCleanUp() {
+        // No sizes: the snapshot was measured before the installed list of this run was there, and
+        // leftovers are only looked for with that list.
+        show(world(tasks = emptyMap(), downloads = emptyList(), sized = false))
+        openStorage()
+        assertFalse(exists("No unfinished downloads or leftover game data"))
+    }
+
+    @Test
+    fun afterAMeasurementWithTheInstalledListThePageSaysThereIsNothingToCleanUp() {
+        show(world(tasks = emptyMap(), downloads = emptyList()))
+        openStorage()
+        assertTrue(exists("No unfinished downloads or leftover game data to clean up."))
     }
 
     @Test
@@ -370,6 +428,8 @@ class StorageUiTest {
         uninstall: (String) -> InstallResult = { InstallResult.Cancelled },
         archived: List<ArchivedApp> = emptyList(),
         archiveProgress: Map<String, ArchiveProgress> = emptyMap(),
+        deleteDownloadFailure: Exception? = null,
+        measuring: Boolean = false,
     ): FakeServices {
         val apps = listOf(
             InstalledApp("com.deepwell.echocaverns", "Echo Caverns", "1.0", 1),
@@ -392,6 +452,8 @@ class StorageUiTest {
             uninstallResult = uninstall,
             archived = archived,
             archiveProgress = archiveProgress,
+            deleteDownloadFailure = deleteDownloadFailure,
+            measuring = measuring,
         )
     }
 

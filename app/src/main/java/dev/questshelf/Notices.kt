@@ -118,6 +118,3 @@ fun uninstallProblem(label: String, result: InstallResult): String? = when (resu
     InstallResult.Success, InstallResult.Cancelled -> null
     is InstallResult.Failure -> "Could not uninstall $label: ${result.message}"
 }
-
-/** The information notice after Android reported that [label] was uninstalled. Plain: never playful. */
-fun uninstalledText(label: String): String = "$label is uninstalled."

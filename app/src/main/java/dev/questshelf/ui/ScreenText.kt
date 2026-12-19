@@ -4,6 +4,8 @@ import dev.questshelf.data.CatalogState
 import dev.questshelf.data.catalogHost
 import dev.questshelf.install.InstalledLedger
 import dev.questshelf.install.LedgerSource
+import dev.questshelf.update.NotOfferedUpdate
+import dev.questshelf.update.UpdatesState
 import dev.questshelf.util.formatWhen
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.time.ZoneId
@@ -132,14 +134,21 @@ internal enum class UpdatesEmpty {
     /** The installed apps could not be read, and no earlier list of them is known. */
     CouldNotScan,
 
+    /**
+     * The latest scan of this run failed, but a list is shown (saved by an earlier run, or the last
+     * good one): nothing in it has an update, but it could not be checked just now ([scanFailedListText]).
+     */
+    ScanFailedListShown,
+
     /** Checked: nothing installed has a newer version in the catalog. */
     UpToDate,
 }
 
 /**
  * Which empty state the Updates page shows. "Up to date" only when a catalog is loaded, no check
- * is running and a list of installed apps is known ([listed] apps on it, from a scan of this run or
- * an earlier one). A failed scan with nothing listed knows nothing about what is installed.
+ * is running and a list of installed apps is known ([listed] apps on it) whose latest scan did not
+ * fail. After a failed scan the page says what its answer rests on instead
+ * ([UpdatesEmpty.ScanFailedListShown]); with nothing listed it knows nothing about what is installed.
  */
 internal fun updatesEmptyState(
     catalogLoaded: Boolean,
@@ -153,9 +162,50 @@ internal fun updatesEmptyState(
     !catalogLoaded && error != null -> UpdatesEmpty.CouldNotCheck
     !catalogLoaded -> UpdatesEmpty.Checking
     listed == 0 && ledger == LedgerSource.ScanFailed -> UpdatesEmpty.CouldNotScan
+    ledger == LedgerSource.ScanFailed -> UpdatesEmpty.ScanFailedListShown
     // A saved list that is empty says nothing yet; the scan that replaces it is on its way.
     listed == 0 && ledger == LedgerSource.Saved -> UpdatesEmpty.LookingAtInstalled
     else -> UpdatesEmpty.UpToDate
+}
+
+/**
+ * Whether the Updates page shows a list rather than an empty state: an update to offer, or a newer
+ * entry it does not offer and explains ([UpdatesState.notOffered]). A page with only the latter never
+ * says "up to date".
+ */
+internal fun updatesHasRows(state: UpdatesState): Boolean = state.items.isNotEmpty() || state.notOffered.isNotEmpty()
+
+/** The heading over newer entries that are not offered as updates. */
+internal const val NOT_OFFERED_TITLE = "Not offered as updates"
+
+/** Under [NOT_OFFERED_TITLE]: what the rows below are. Each row's own reason says why. */
+internal const val NOT_OFFERED_INTRO =
+    "Your library lists a newer version of these installed games, but QuestShelf does not install it. Each one " +
+        "says why. The installed game is not changed."
+
+/**
+ * "Installed 2.0 (build 20)  →  Your library: 2.1 (build 21)" for a newer entry that is not offered.
+ * [installedName] and [installedCode] are the installed copy's from the list on screen; null when it
+ * is not on it (then only the library's version is named).
+ */
+internal fun notOfferedVersionLine(item: NotOfferedUpdate, installedName: String?, installedCode: Long?): String {
+    fun version(name: String?, code: Long) = if (name.isNullOrBlank()) "build $code" else "$name (build $code)"
+    val library = "Your library: ${version(item.game.versionName, item.game.versionCode)}"
+    return if (installedCode == null) library else "Installed ${version(installedName, installedCode)}  →  $library"
+}
+
+/** The heading of [UpdatesEmpty.ScanFailedListShown]: about the list shown, never "up to date". */
+internal const val SCAN_FAILED_LIST_TITLE = "No update found in the list shown"
+
+/**
+ * Under [SCAN_FAILED_LIST_TITLE]: the latest scan failed, so the answer rests on the list from
+ * [scannedAt] (when the list shown was scanned; null if not known), and how to try again. Plain:
+ * it is about a failed scan (rule 18).
+ */
+internal fun scanFailedListText(scannedAt: Long?, now: Long, zone: ZoneId = ZoneId.systemDefault()): String {
+    val from = scannedAt?.let { "the list from ${formatWhen(it, now, zone)}" } ?: "a list saved earlier"
+    return "The installed apps could not be checked just now, so this rests on $from. Press Check for updates to " +
+        "try again."
 }
 
 /** What the Updates page says when the installed apps could not be read ([UpdatesEmpty.CouldNotScan]). */

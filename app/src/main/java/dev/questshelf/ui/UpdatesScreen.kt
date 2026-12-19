@@ -35,6 +35,7 @@ import dev.questshelf.tasks.GameTask
 import dev.questshelf.tasks.TaskState
 import dev.questshelf.update.AvailableUpdate
 import dev.questshelf.update.INSTALLED_ELSEWHERE_NOTE
+import dev.questshelf.update.NotOfferedUpdate
 import dev.questshelf.update.UPDATES_EXPLANATION
 import dev.questshelf.update.lastCheckedText
 import dev.questshelf.update.updateAllChoice
@@ -113,7 +114,7 @@ fun UpdatesScreen(onOpen: (Game) -> Unit) {
         InstallPermissionBanner()
         Spacer(Modifier.height(8.dp))
 
-        if (state.items.isEmpty()) {
+        if (!updatesHasRows(state)) {
             val empty = updatesEmptyState(catalog.catalog != null, state.checking, state.error, ledger.source, ledger.entries.size)
             Box(Modifier.fillMaxSize().padding(bottom = 48.dp), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -148,6 +149,18 @@ fun UpdatesScreen(onOpen: (Game) -> Unit) {
                                 textAlign = TextAlign.Center,
                             )
                         }
+                        // Plain only (rule 18): it rests on a list the latest scan could not confirm.
+                        UpdatesEmpty.ScanFailedListShown -> {
+                            Text(SCAN_FAILED_LIST_TITLE, style = MaterialTheme.typography.titleMedium)
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                scanFailedListText(ledger.scannedAt, now),
+                                modifier = Modifier.widthIn(max = 560.dp),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = muted,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
                         UpdatesEmpty.UpToDate -> {
                             Text("Everything is up to date", style = MaterialTheme.typography.titleMedium)
                             Spacer(Modifier.height(6.dp))
@@ -172,6 +185,40 @@ fun UpdatesScreen(onOpen: (Game) -> Unit) {
         ) {
             items(state.items, key = { it.game.id }) { item ->
                 UpdateRow(item, tasks[item.game.id], onClick = { onOpen(item.game) })
+            }
+            // Newer entries the job would refuse: listed with why, never with an Update button.
+            if (state.notOffered.isNotEmpty()) {
+                item(key = "not-offered-title") {
+                    Column(Modifier.padding(top = 8.dp)) {
+                        SectionTitle(NOT_OFFERED_TITLE)
+                        Text(NOT_OFFERED_INTRO, style = MaterialTheme.typography.bodySmall, color = muted)
+                    }
+                }
+                items(state.notOffered, key = { "not-offered:" + it.game.id }) { item ->
+                    val installed = ledger.entries.firstOrNull { it.packageName == item.game.packageName }
+                    NotOfferedRow(item, installed?.versionName, installed?.versionCode, onClick = { onOpen(item.game) })
+                }
+            }
+        }
+    }
+}
+
+/** A newer entry that is not offered as an update: what it is and why, and no button that would start it. */
+@Composable
+private fun NotOfferedRow(item: NotOfferedUpdate, installedName: String?, installedCode: Long?, onClick: () -> Unit) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    Card(
+        onClick = onClick,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+    ) {
+        Row(Modifier.padding(16.dp)) {
+            GameArt(item.game, Modifier.size(72.dp), preferBanner = false)
+            Spacer(Modifier.width(16.dp))
+            Column(Modifier.weight(1f)) {
+                Text(item.game.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(notOfferedVersionLine(item, installedName, installedCode), style = MaterialTheme.typography.bodyMedium, color = muted)
+                Spacer(Modifier.height(4.dp))
+                Text(item.reason, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary)
             }
         }
     }
