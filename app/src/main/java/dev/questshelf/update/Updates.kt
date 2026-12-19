@@ -68,6 +68,9 @@ data class AvailableUpdate(
     val installedByAnotherApp: Boolean,
 )
 
+/** A newer catalog entry for an installed game that is not offered as an update, and why ([reason], ready to show). */
+data class NotOfferedUpdate(val game: Game, val reason: String)
+
 /** What the Updates page shows. */
 data class UpdatesState(
     val items: List<AvailableUpdate> = emptyList(),
@@ -77,6 +80,8 @@ data class UpdatesState(
     val lastCheckedAt: Long? = null,
     /** Why the last check failed, if it did. */
     val error: String? = null,
+    /** Newer entries that are not offered (game data without an app file, for a game QuestShelf did not install). */
+    val notOffered: List<NotOfferedUpdate> = emptyList(),
 )
 
 /** "Installed 1.0 (build 10)  ->  1.1 (build 11)", with whatever version names are known. */
@@ -113,14 +118,19 @@ fun updateSizeLines(plan: UpdatePlan): List<String> {
     return lines
 }
 
-/** The note for a game another app (or a PC) installed. */
+/**
+ * The note for a game another app (or a PC) installed. Only an update that includes the app file
+ * gets the publisher check; one with only game data is not offered for such a game at all
+ * ([dataOnlyRefusal]).
+ */
 const val INSTALLED_ELSEWHERE_NOTE =
-    "Installed by another app or from a PC. This update only works if the new file has the same publisher " +
-        "signature as the installed copy; QuestShelf checks that after the download, before anything is installed."
+    "Installed by another app or from a PC. An update that includes the app file only works if that file has the " +
+        "same publisher signature as the installed copy: QuestShelf checks it after the download, and Android checks " +
+        "it again when it installs."
 
-/** The short statement at the top of the Updates page of what an update does. */
+/** The short statement at the top of the Updates page of what an update does. Says what Android normally does; promises nothing. */
 const val UPDATES_EXPLANATION =
-    "An update downloads the app file in full; game data that has not changed is skipped. Android keeps a game's " +
-        "saves when it installs an update over it. " +
+    "An update downloads the app file in full; game data that has not changed is skipped. It is installed over the " +
+        "game, which is how Android normally keeps a game's saves; QuestShelf does not make a copy of them. " +
         "Updating closes the game if it is running. If the new file is from a different publisher or is an older " +
-        "version, Android refuses it and nothing changes."
+        "version, Android refuses it and the installed game stays as it is."

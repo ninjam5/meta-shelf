@@ -77,8 +77,17 @@ sealed interface TaskState {
      */
     data class WaitingForDownload(val holder: String?, val position: Int) : TaskState
 
-    /** Reading files before going on; [totalBytes] is -1 when there is no progress to show. */
-    data class Checking(val doneBytes: Long, val totalBytes: Long, val kind: CheckKind) : TaskState
+    /**
+     * Reading files before going on; [doneBytes] of [totalBytes] of all of them ([totalBytes] is -1
+     * when there is no progress to show). [file] of [files] is the one being read now.
+     */
+    data class Checking(
+        val doneBytes: Long,
+        val totalBytes: Long,
+        val kind: CheckKind,
+        val file: Int = 1,
+        val files: Int = 1,
+    ) : TaskState
 
     /**
      * Downloading. [totalBytes] is -1 when the catalog does not give sizes. [retry] is set while a
@@ -92,8 +101,21 @@ sealed interface TaskState {
         val stalled: Boolean = false,
     ) : TaskState
 
-    /** Checking a finished file against the catalog's checksum: [doneBytes] of [totalBytes] read. */
-    data class Verifying(val doneBytes: Long, val totalBytes: Long, val fileName: String) : TaskState
+    /**
+     * Checking a finished file against the catalog's checksum: [doneBytes] of its [totalBytes] read.
+     * It is file [file] of the [files] the job downloads; [jobDoneBytes] of [jobTotalBytes] is the
+     * whole download so far (this file included), the same measure [Downloading] uses, so a bar can
+     * stay on it (-1 when the total is not known).
+     */
+    data class Verifying(
+        val doneBytes: Long,
+        val totalBytes: Long,
+        val fileName: String,
+        val file: Int = 1,
+        val files: Int = 1,
+        val jobDoneBytes: Long = -1,
+        val jobTotalBytes: Long = -1,
+    ) : TaskState
 
     /**
      * Stopped part way; what is downloaded is kept. [totalBytes] is what is left to download from
@@ -150,9 +172,18 @@ sealed interface TaskState {
     /** The task still needs time or attention. */
     val isActive: Boolean get() = isBusy || this is ReadyToInstall
 
-    /** The job is fetching or reading files, which is what keeps the download service (and its wake lock) running. */
+    /**
+     * The job is working on files (fetching, reading, copying the APK into Android's installer,
+     * moving game data, finishing), which is what keeps the download service (and its wake lock)
+     * running, so taking the headset off does not suspend a multi-gigabyte copy. Waiting for the
+     * user (the system prompt, another game's install) does not.
+     */
     val keepsServiceRunning: Boolean
-        get() = this is Preparing || this is WaitingForDownload || this is Downloading || this is Verifying || this is Checking
+        get() = when (this) {
+            is Preparing, is WaitingForDownload, is Downloading, is Verifying, is Checking,
+            is HandingOver, is PlacingData, is Finishing -> true
+            is Paused, is ReadyToInstall, is WaitingForInstall, Installing, Done, is Failed -> false
+        }
 
     /** Pause (or Stop) can stop the job here and keep what is downloaded. */
     val canStop: Boolean

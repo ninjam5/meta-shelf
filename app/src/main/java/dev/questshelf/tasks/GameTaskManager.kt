@@ -27,11 +27,12 @@ import dev.questshelf.update.PendingUpdate
 import dev.questshelf.update.RecordedFile
 import dev.questshelf.update.UpdatePlan
 import dev.questshelf.update.checkDownloadedApk
+import dev.questshelf.update.dataOnlyRefusal
+import dev.questshelf.update.needsApkStep
 import dev.questshelf.update.normalizeSha256
 import dev.questshelf.update.planUpdate
 import dev.questshelf.update.resolveAbandoned
 import dev.questshelf.util.SafePaths
-import dev.questshelf.util.formatBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +40,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,8 +64,83 @@ import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
-/** Not enough free space for a download; the message says how much is needed and how much is free. */
-class NotEnoughSpaceException(message: String) : IOException(message)
+/** A job ends with [failure], worded for the user (a download that could not finish, not enough space). */
+private class JobFailedException(val failure: TaskState.Failed) : IOException(failure.message)
+
+/**
+ * Decides, under one lock, which comes first in a job: a stop, or the job's point of no return.
+ * That point is committing the APK to Android (after it only Android's answer ends the install),
+ * or, with no APK to install, starting to put game data in place for the installed game. Before
+ * it a stop cancels the job; after it the job is never cut short: a stop only asks Android to drop
+ * the install it holds, and the job is waited for.
+ */
+private class JobGate {
+    private var stopRequested = false
+    private var committed = false
+    private var abandon: (() -> Unit)? = null
+
+    val isCommitted: Boolean
+        @Synchronized get() = committed
+
+    val isStopRequested: Boolean
+        @Synchronized get() = stopRequested
+
+    /** The job reaches its point of no return. False if a stop came first: then it must not go on. */
+    @Synchronized
+    fun commit(): Boolean {
+        if (stopRequested) return false
+        committed = true
+        return true
+    }
+
+    /** Android installed the app: whatever was asked meanwhile, the job now runs to its end. */
+    @Synchronized
+    fun installed() {
+        committed = true
+        abandon = null
+    }
+
+    /** Android holds the APK; [action] asks it to drop the install. Runs at once if a stop came already. */
+    fun onAbandon(action: () -> Unit) {
+        val stopNow = synchronized(this) {
+            abandon = action
+            stopRequested
+        }
+        if (stopNow) action()
+    }
+
+    /** Android answered: there is nothing left to ask it to drop. */
+    @Synchronized
+    fun answered() {
+        abandon = null
+    }
+
+    /**
+     * Asks the job to stop. True: it was not committed, so cancelling it is safe. False: it is past
+     * its point of no return; Android was asked to drop its install, if it holds one, and the job
+     * must be waited for.
+     */
+    fun stop(): Boolean {
+        val action = synchronized(this) {
+            stopRequested = true
+            if (!committed) return true
+            abandon
+        }
+        action?.invoke()
+        return false
+    }
+
+    /** Stops the job only if it is not committed yet. True if it was (cancel it); false leaves it alone. */
+    @Synchronized
+    fun stopIfNotCommitted(): Boolean {
+        if (committed) return false
+        stopRequested = true
+        return true
+    }
+}
+
+/** A running job and the gate that decides whether a stop may still cancel it. */
+private class Running(val job: Job, val gate: JobGate)
 
 /**
  * Runs the whole job for a game: download what is needed, check the downloaded APK, install it,
@@ -98,11 +175,21 @@ class GameTaskManager(
     private val retryDelayMs: Long = RETRY_DELAY_MS,
     /** With no byte for this long, a download is shown as waiting for the server. Replaced in tests. */
     private val stallAfterMs: Long = STALL_AFTER_MS,
+    /** Told of every state a task is set to, in the order they are set; tests check the order of phases with it. */
+    private val onStateChange: (gameId: String, state: TaskState) -> Unit = { _, _ -> },
+    /** Downloads one file ([FileDownloader.download]). Replaced in tests by a server that misbehaves in ways a real one rarely does. */
+    private val fetch: suspend (
+        file: RemoteFile,
+        dest: File,
+        headers: Map<String, String>,
+        onVerify: (doneBytes: Long, totalBytes: Long) -> Unit,
+        onProgress: (doneBytes: Long, totalBytes: Long) -> Unit,
+    ) -> Unit = { file, dest, headers, onVerify, onProgress -> downloader.download(file, dest, headers, onVerify, onProgress) },
 ) : TaskController {
     private val _tasks = MutableStateFlow<Map<String, GameTask>>(emptyMap())
     override val tasks: StateFlow<Map<String, GameTask>> = _tasks.asStateFlow()
 
-    private val jobs = ConcurrentHashMap<String, Job>()
+    private val jobs = ConcurrentHashMap<String, Running>()
     private val downloadSlot = Semaphore(1)
     private val installLock = Mutex()
 
@@ -126,15 +213,36 @@ class GameTaskManager(
     /** Held while a download folder is checked against its catalog entry, discarded or written to first. */
     private val folderLock = Mutex()
 
+    /** The version each finished task left installed, where known: a scan that no longer shows it ends the task. */
+    private val doneVersions = ConcurrentHashMap<String, Long>()
+
     init {
-        // Keep the foreground service running exactly while something is downloading or being checked.
+        // Keep the foreground service running exactly while a job works on files (see keepsServiceRunning).
         scope.launch {
             tasks
                 .map { all -> all.values.any { it.state.keepsServiceRunning } }
                 .distinctUntilChanged()
-                .collect { downloading ->
-                    if (downloading) DownloadService.start(context) else DownloadService.stop(context)
+                .collect { working ->
+                    if (working) DownloadService.start(context) else DownloadService.stop(context)
                 }
+        }
+        // A finished task must not keep saying "Installed" for a game a scan of this run no longer shows.
+        scope.launch {
+            installedApps.versions.collect { versions -> if (versions.isNotEmpty()) dropUninstalledDone(versions) }
+        }
+    }
+
+    /**
+     * Removes finished tasks whose game [versions] (a successful scan) no longer lists, or lists at
+     * another version than the one the task installed.
+     */
+    private fun dropUninstalledDone(versions: Map<String, Long>) {
+        _tasks.update { all ->
+            all.filterNot { (id, task) ->
+                if (task.state != TaskState.Done) return@filterNot false
+                val now = versions[task.game.packageName] ?: return@filterNot true
+                doneVersions[id]?.let { it != now } == true
+            }
         }
     }
 
@@ -154,26 +262,62 @@ class GameTaskManager(
         if (_tasks.value[game.id]?.state?.isBusy == true) return
         announced -= game.id
         stepsOf.remove(game.id)
+        doneVersions.remove(game.id)
         setState(game, TaskState.Preparing(PrepStep.CheckingInstalled))
-        jobs[game.id] = scope.launch {
+        val gate = JobGate()
+        val job = scope.launch {
             try {
-                runPipeline(game)
+                runPipeline(game, gate)
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: NotEnoughSpaceException) {
-                setState(game, TaskState.Failed(e.message.orEmpty(), kind = FailureKind.NotEnoughSpace))
+            } catch (e: JobFailedException) {
+                setState(game, e.failure)
             } catch (e: Exception) {
-                setState(game, TaskState.Failed(e.message ?: e.javaClass.simpleName))
+                val message = e.message?.takeIf { it.isNotBlank() }
+                    ?: "The job for ${game.title} stopped because of an unexpected error. Press Try again."
+                setState(game, TaskState.Failed(message))
             }
+        }
+        jobs[game.id] = Running(job, gate)
+    }
+
+    /**
+     * Stops [id]'s job and returns once it has ended. Before its point of no return ([JobGate]) the
+     * job is cancelled. After it, it is not cut short: Android is asked to drop the install it holds
+     * (it may not), and the job is waited for. It then ends with what really happened: installed and
+     * finished, refused, or dropped.
+     */
+    private suspend fun stopJob(id: String) {
+        val running = jobs[id] ?: return
+        if (running.gate.stop()) running.job.cancelAndJoin() else running.job.join()
+        jobs.remove(id, running)
+    }
+
+    /**
+     * Whether [task]'s download cannot be deleted now: null if it can; otherwise true while Android
+     * holds the APK (its prompt may still be confirmed), false while game data is put in place or
+     * the job finishes. Deleting then could leave an installed game without its data, or remove
+     * the data of an install that is still going in. See [deleteRefusedReason].
+     */
+    private fun deleteRefusal(task: GameTask): Boolean? {
+        val running = jobs[task.game.id]
+        val committed = running != null && running.job.isActive && running.gate.isCommitted
+        val withAndroid = task.state is TaskState.HandingOver || task.state == TaskState.Installing
+        return when {
+            committed && withAndroid -> true
+            committed || (task.state.isBusy && !task.state.canStop) -> false
+            else -> null
         }
     }
 
     /**
      * Stops the job but keeps what was fetched so far. During the download it becomes Paused (or
-     * ready to install, if everything is there); while it waits for another install, hands the APK
-     * to Android or waits for the system prompt, it becomes ready to install again (the prompt's
-     * session is abandoned, as when the user closes the prompt). The task says it is stopping at
-     * once. Nothing is stopped once Android has installed the app ([TaskState.Finishing]).
+     * ready to install, if everything is there). While it waits for another install or copies the
+     * APK, it becomes ready to install again. Once the APK is committed to Android, Android is asked
+     * to drop the install and the task keeps saying it is stopping until Android answers: dropped or
+     * refused, it is ready to install again ([ReadyWhy.Stopped]); installed after all, the job
+     * finishes as usual. The task says it is stopping at once. Nothing is stopped once Android has
+     * installed the app or game data is being moved ([TaskState.canStop]).
      */
     override fun pause(id: String) {
         val task = _tasks.value[id] ?: return
@@ -181,7 +325,8 @@ class GameTaskManager(
         if (!state.canStop || !stopping.add(id)) return
         _tasks.update { all -> all[id]?.let { all + (id to it.copy(stopping = true)) } ?: all }
         scope.launch {
-            jobs.remove(id)?.cancelAndJoin()
+            val reachedAndroid = jobs[id]?.gate?.isCommitted == true
+            stopJob(id)
             val now = _tasks.value[id]?.state
             stopping -= id
             // The job ended on its own while it was being stopped (installed, or failed): keep that.
@@ -189,14 +334,13 @@ class GameTaskManager(
                 _tasks.update { all -> all[id]?.let { all + (id to it.copy(stopping = false)) } ?: all }
                 return@launch
             }
-            val next = if (state.stopsBeforeInstall || now.stopsBeforeInstall) {
+            val next = if (reachedAndroid || state.stopsBeforeInstall || now.stopsBeforeInstall) {
                 TaskState.ReadyToInstall(ReadyWhy.Stopped)
             } else {
+                // A pause during the download (or while the downloaded app is checked): what is on
+                // disk says what it is, "Downloaded" if nothing is left to fetch.
                 try {
-                    when (val fromDisk = withContext(Dispatchers.IO) { stateFromDisk(task.game) }) {
-                        is TaskState.ReadyToInstall -> TaskState.ReadyToInstall(ReadyWhy.Stopped)
-                        else -> fromDisk
-                    }
+                    withContext(Dispatchers.IO) { stateFromDisk(task.game) }
                 } catch (e: IOException) {
                     TaskState.Failed(e.message ?: "Could not read the downloaded files")
                 }
@@ -209,12 +353,19 @@ class GameTaskManager(
      * Stops the job and deletes its downloaded files. If they cannot all be deleted, the task
      * stays, as [TaskState.Failed] with the reason, so the user sees it and can try again.
      * The update is abandoned, so game data it already placed in Android/obb is cleaned up
-     * ([abandonUpdate]).
+     * ([abandonUpdate]). Refused, with a notice saying why ([deleteRefusal]), once the job is past
+     * its point of no return.
      */
     override fun cancel(id: String) {
         val task = _tasks.value[id] ?: return
+        deleteRefusal(task)?.let { withAndroid ->
+            notices.show(deleteRefusedText(task.game.title, withAndroid))
+            return
+        }
         scope.launch {
-            jobs.remove(id)?.cancelAndJoin()
+            stopJob(id)
+            // Android installed it while the job was being stopped: the job finished, and its download went with it.
+            if (_tasks.value[id]?.state == TaskState.Done && task.state != TaskState.Done) return@launch
             val problem = try {
                 val deleted = withContext(Dispatchers.IO) { deleteTree(dirFor(task.game)) }
                 if (deleted) null else "Could not delete all downloaded files of ${task.game.title}. Try again."
@@ -222,7 +373,7 @@ class GameTaskManager(
                 "Could not delete the downloaded files of ${task.game.title}: ${e.message}"
             }
             if (problem == null) {
-                abandonUpdate(task)
+                abandonUpdate(task.game)
                 _tasks.update { it - id }
             } else {
                 setState(task.game, TaskState.Failed(problem))
@@ -231,17 +382,14 @@ class GameTaskManager(
     }
 
     /**
-     * [task]'s download is gone and its update will not finish: clean up the game data it placed
-     * (see [cleanUpPending]). Not while the system install prompt may still be open (handing over,
-     * [TaskState.Installing]) or the app was just installed ([TaskState.Finishing]):
-     * if the user still confirms it, those files are the new version's. A later sweep ([restore])
-     * handles them then.
+     * [game]'s download is gone and its update will not finish: clean up the game data it placed
+     * (see [cleanUpPending]). Called only once the game's job has ended, so its own install is not
+     * still with Android; an install from an earlier run that Android still holds keeps the data
+     * ([cleanUpPending] asks).
      */
-    private suspend fun abandonUpdate(task: GameTask) {
-        val state = task.state
-        if (state is TaskState.HandingOver || state == TaskState.Installing || state is TaskState.Finishing) return
-        val entry = DownloadFolderRecord.recordFor(task.game)
-        cleanUpPending(task.game.packageName, exceptTask = task.game.id, scan = true, title = task.game.title) { item ->
+    private suspend fun abandonUpdate(game: Game) {
+        val entry = DownloadFolderRecord.recordFor(game)
+        cleanUpPending(game.packageName, exceptTask = game.id, scan = true, title = game.title) { item ->
             item.entry != entry
         }
     }
@@ -255,33 +403,40 @@ class GameTaskManager(
      * Run for every published catalog. Brings back unfinished downloads that are still on disk,
      * but only those whose folder belongs to the entry the catalog lists now; a folder from another
      * version is deleted instead, never offered for install. A task whose game changed in the
-     * catalog follows it (see [followCatalog]). Last, game data placed for updates that can no
-     * longer finish (no task, no folder of their entry) is cleaned up ([sweepPending]).
+     * catalog follows it (see [followCatalog]). Downloads found cut off (QuestShelf closed while they
+     * ran) are told about in one notice with a way to the Downloads page. Last, game data placed
+     * for updates that can no longer finish (no task, no folder of their entry) is cleaned up
+     * ([sweepPending]). The returned job ends when all of that is done.
      */
-    fun restore(games: List<Game>) {
+    fun restore(games: List<Game>): Job =
         scope.launch(Dispatchers.IO) {
             val folders = downloadRoot.list()?.toSet().orEmpty()
+            val cutOff = mutableListOf<String>()
             for (game in games) {
                 val task = _tasks.value[game.id]
                 if (task != null) {
                     followCatalog(task, game)
                     continue
                 }
-                if (game.safeId in folders) restoreFromDisk(game)
+                if (game.safeId in folders) {
+                    val restored = restoreFromDisk(game)
+                    if (restored is TaskState.Paused && !restored.byUser) cutOff += game.title
+                }
             }
+            interruptedDownloadsText(cutOff)?.let { notices.post(it, NoticeKind.Info, NoticeAction.OpenDownloads) }
             sweepPending()
         }
-    }
 
-    private suspend fun restoreFromDisk(game: Game) = folderLock.withLock {
-        if (_tasks.value.containsKey(game.id)) return@withLock
+    /** Brings back [game]'s task from its folder; returns the state it was given, or null if none was. */
+    private suspend fun restoreFromDisk(game: Game): TaskState? = folderLock.withLock {
+        if (_tasks.value.containsKey(game.id)) return@withLock null
         val state = try {
             if (discardIfStale(game)) {
                 notices.show(
                     "An unfinished download of ${game.title} was for a different version than your library lists " +
                         "now, so it was deleted. Download it again from the Library.",
                 )
-                return@withLock
+                return@withLock null
             }
             // Nobody pressed Pause: QuestShelf closed while it downloaded.
             when (val fromDisk = stateFromDisk(game)) {
@@ -291,8 +446,15 @@ class GameTaskManager(
         } catch (e: IOException) {
             TaskState.Failed(e.message ?: "Could not read the downloaded files")
         }
-        if (state is TaskState.Paused && state.doneBytes == 0L) return@withLock
-        _tasks.update { if (it.containsKey(game.id)) it else it + (game.id to GameTask(game, state)) }
+        if (state is TaskState.Paused && state.doneBytes == 0L) return@withLock null
+        var added = false
+        _tasks.update {
+            added = !it.containsKey(game.id)
+            if (added) it + (game.id to GameTask(game, state)) else it
+        }
+        if (!added) return@withLock null
+        onStateChange(game.id, state)
+        state
     }
 
     /**
@@ -302,7 +464,8 @@ class GameTaskManager(
      *   (which cleans up game data the old entry placed, when it starts);
      * - paused, ready to install or failed: its folder is deleted, game data the old entry's update
      *   placed is cleaned up ([abandonUpdate]), and the task removed;
-     * - installing, copying data or done: left alone (the install is under way or over).
+     * - installing, copying data or done: left alone (the install is under way or over), also when
+     *   the job reached Android while this was being decided.
      */
     private suspend fun followCatalog(task: GameTask, game: Game) {
         if (DownloadFolderRecord.recordFor(task.game) == DownloadFolderRecord.recordFor(game)) return
@@ -312,7 +475,13 @@ class GameTaskManager(
             TaskState.Done -> return
             is TaskState.Preparing, is TaskState.WaitingForDownload, is TaskState.Downloading, is TaskState.Verifying,
             is TaskState.Checking, is TaskState.WaitingForInstall -> {
-                jobs.remove(game.id)?.cancelAndJoin()
+                val running = jobs[game.id]
+                if (running != null) {
+                    // It reached its point of no return meanwhile: the install is under way.
+                    if (running.job.isActive && !running.gate.stopIfNotCommitted()) return
+                    running.job.cancelAndJoin()
+                    jobs.remove(game.id, running)
+                }
                 _tasks.update { it - game.id }
                 notices.show(
                     "Your library now lists a different version of ${game.title}, so its download started again " +
@@ -337,7 +506,7 @@ class GameTaskManager(
                     return
                 }
                 // The old entry's update is abandoned: its game data in Android/obb goes too.
-                if (_tasks.value[game.id] == task) abandonUpdate(task)
+                if (_tasks.value[game.id] == task) abandonUpdate(task.game)
                 val removed = _tasks.value[game.id] == task
                 _tasks.update { if (it[game.id] == task) it - game.id else it }
                 if (removed && task.state !is TaskState.Failed) {
@@ -353,14 +522,18 @@ class GameTaskManager(
     /**
      * Deletes one folder of downloaded files, stopping its task first if there is one.
      * Throws an [IOException] if [folder] is not a plain folder name directly inside
-     * [downloadRoot] (nothing is touched then), or if not everything could be deleted. The
-     * message is written to follow "Could not delete ...: ".
+     * [downloadRoot] (nothing is touched then), if its task's job is past its point of no return
+     * (nothing is touched then either; [deleteRefusal] says why), or if not everything could be
+     * deleted. The message is written to follow "Could not delete ...: ".
      */
     override suspend fun deleteDownloadFolder(folder: String) {
         val dir = SafePaths.childOf(downloadRoot, folder)
         val task = _tasks.value.values.firstOrNull { it.game.safeId == folder }
         if (task != null) {
-            jobs.remove(task.game.id)?.cancelAndJoin()
+            deleteRefusal(task)?.let { withAndroid -> throw IOException(deleteRefusedReason(withAndroid)) }
+            stopJob(task.game.id)
+            // Android installed it while the job was being stopped: the job finished and deleted the download.
+            if (task.state != TaskState.Done && _tasks.value[task.game.id]?.state == TaskState.Done) return
             _tasks.update { it - task.game.id }
         }
         // Which entry the folder was for, read before it goes (there may be no task, after a restart).
@@ -375,7 +548,7 @@ class GameTaskManager(
         if (!deleted) throw IOException("some files in $folder could not be deleted. Try again.")
         // The update of that entry is abandoned: game data it placed in Android/obb is cleaned up.
         if (task != null) {
-            abandonUpdate(task)
+            abandonUpdate(task.game)
         } else if (record != null && PackageNames.isValid(record.packageName)) {
             cleanUpPending(record.packageName, exceptTask = null, scan = true, title = folder) { item ->
                 item.entry != record || item.folder != folder
@@ -393,14 +566,24 @@ class GameTaskManager(
             job = kindOf[game.id] ?: JobKind.Install,
         )
         _tasks.update { it + (game.id to task) }
+        onStateChange(game.id, state)
     }
 
     /** Sets [state] only if [game]'s task is still in a state [current] accepts (a stop may have replaced it). */
     private fun replaceState(game: Game, current: (TaskState) -> Boolean, state: (TaskState) -> TaskState) {
+        var applied: TaskState? = null
         _tasks.update { all ->
             val task = all[game.id]
-            if (task != null && current(task.state)) all + (game.id to task.copy(state = state(task.state))) else all
+            applied = null
+            if (task != null && current(task.state)) {
+                val next = state(task.state)
+                applied = next
+                all + (game.id to task.copy(state = next))
+            } else {
+                all
+            }
         }
+        applied?.let { onStateChange(game.id, it) }
     }
 
     // ---- the download folder belongs to one exact catalog entry ----
@@ -488,19 +671,49 @@ class GameTaskManager(
         return InstalledKnowledge(now, fresh = false)
     }
 
+    /** A plan and what it was made from: the installed version and QuestShelf's record of the package. */
+    private class Planned(val plan: UpdatePlan, val installed: InstalledKnowledge, val record: InstallRecord?) {
+        /**
+         * Why this job may not put its game data on the headset (an entry without an app file, for
+         * a game QuestShelf did not install: [dataOnlyRefusal]); null if it may, or has none to put there.
+         */
+        val refusal: String?
+            get() = if (plan.download.isEmpty() && plan.toCheck.isEmpty()) null else dataOnlyRefusal(plan.game, installed.version, record)
+    }
+
     /** The plan for [game] as things are on disk now. [extra] are hashes just computed, used even if they could not be saved. */
-    private suspend fun currentPlan(game: Game, extra: List<RecordedFile> = emptyList()): UpdatePlan {
+    private suspend fun planNow(game: Game, extra: List<RecordedFile> = emptyList()): Planned {
         val installed = installedKnowledge(game.packageName)
         return withContext(Dispatchers.IO) {
-            val record = installRecords.find(game.packageName) ?: InstallRecord(game.packageName)
-            planUpdate(
+            val saved = installRecords.find(game.packageName)
+            val record = saved ?: InstallRecord(game.packageName)
+            val plan = planUpdate(
                 game = game,
                 installedVersion = installed.version,
                 record = record.copy(checked = record.checked + extra),
                 obbFolder = obbInstaller.listFiles(game.packageName),
                 installedVersionConfirmed = installed.fresh,
             )
+            Planned(plan, installed, saved)
         }
+    }
+
+    private suspend fun currentPlan(game: Game, extra: List<RecordedFile> = emptyList()): UpdatePlan = planNow(game, extra).plan
+
+    /**
+     * Bytes of [file] already at [dest], finished or partial, but never more than its catalog size:
+     * a part file an older build wrote past it is thrown away by the next attempt, so it must not
+     * make a bar pass 100% or count as more of the download than there is.
+     */
+    private fun onDiskAtMostSize(dest: File, file: RemoteFile): Long {
+        val bytes = FileDownloader.bytesOnDisk(dest)
+        return if (file.size > 0) bytes.coerceAtMost(file.size) else bytes
+    }
+
+    /** True if [file] is downloaded completely into [dir] (the downloader would not fetch anything). */
+    private fun isComplete(dir: File, file: RemoteFile): Boolean {
+        val dest = fileIn(dir, file)
+        return dest.isFile && (file.size <= 0 || dest.length() == file.size)
     }
 
     /**
@@ -525,13 +738,13 @@ class GameTaskManager(
         val entries = dir.list()?.toList().orEmpty()
         if (DownloadFolderRecord.isStale(readFolderRecord(dir), game, entries)) return TaskState.Paused(0, total, toCheck)
         if (files.all { fileIn(dir, it).isFile }) return TaskState.ReadyToInstall()
-        val done = files.sumOf { FileDownloader.bytesOnDisk(fileIn(dir, it)) }
-        return TaskState.Paused(done, total, toCheck)
+        val done = files.sumOf { onDiskAtMostSize(fileIn(dir, it), it) }
+        return TaskState.Paused(if (total > 0) done.coerceAtMost(total) else done, total, toCheck)
     }
 
     // ---- the job ----
 
-    private suspend fun runPipeline(game: Game) {
+    private suspend fun runPipeline(game: Game, gate: JobGate) {
         if (game.apks.isEmpty() && game.obbs.isEmpty()) throw IOException(NO_FILES)
         val dir = dirFor(game)
         // What is installed decides the plan: rest it on a scan made now, never on a saved list.
@@ -548,12 +761,14 @@ class GameTaskManager(
         cleanUpPending(game.packageName, exceptTask = game.id, scan = false, title = null) { item ->
             item.entry == DownloadFolderRecord.recordFor(game)
         }
-        val checked = withDownloadSlot(game) { downloadAll(game, dir, installedAtStart) }
+        val prepared = prepareDownload(game, dir, installedAtStart) ?: return
+        // Only a job that has something to fetch waits for the download slot: a downloaded game
+        // goes on to its install while another game downloads.
+        if (prepared.toFetch.isNotEmpty()) withDownloadSlot(game) { downloadAll(game, dir, prepared) }
 
         // Skip the APK step if this exact version is already installed (a retry after the
         // data copy failed, for example).
-        val needsApk = game.apks.isNotEmpty() &&
-            !(game.versionCode > 0 && installedKnowledge(game.packageName).version == game.versionCode)
+        val needsApk = needsApkStep(game, installedKnowledge(game.packageName).version)
         stepsOf[game.id]?.let { steps ->
             if ((JobStep.CheckApp in steps) != needsApk) {
                 stepsOf[game.id] = jobSteps(JobStep.CheckData in steps, JobStep.Download in steps, needsApk)
@@ -580,12 +795,23 @@ class GameTaskManager(
             }
         }
 
-        if (needsApk && (!isAppInForeground() || !apkInstaller.canInstall())) {
-            // The system prompt can only be shown while the app is on screen.
-            setState(game, TaskState.ReadyToInstall(if (!isAppInForeground()) ReadyWhy.NotOnScreen else ReadyWhy.NoPermission))
-            return
+        if (needsApk && waitsForTheUser(game)) return
+        withInstallLock(game) {
+            // Waiting for another game's install may have taken long: check again before handing over.
+            if (needsApk && waitsForTheUser(game)) return@withInstallLock
+            installAll(game, dir, needsApk, apkVersion, prepared.checked, gate)
         }
-        withInstallLock(game) { installAll(game, dir, needsApk, apkVersion, checked) }
+    }
+
+    /**
+     * True (and the task is ready to install, saying why) if the system prompt could not be shown
+     * now: QuestShelf is not on screen, or not allowed to install apps.
+     */
+    private fun waitsForTheUser(game: Game): Boolean {
+        val onScreen = isAppInForeground()
+        if (onScreen && apkInstaller.canInstall()) return false
+        setState(game, TaskState.ReadyToInstall(if (!onScreen) ReadyWhy.NotOnScreen else ReadyWhy.NoPermission))
+        return true
     }
 
     /**
@@ -640,56 +866,91 @@ class GameTaskManager(
     }
 
     /**
-     * Makes the folder belong to [game]'s entry, checks game data already in place, and downloads
-     * the rest. Returns the hashes it computed, so the install step can use them even if they could
-     * not be saved. [installed] is the version installed when the job started, for the job's steps.
+     * What [prepareDownload] worked out: the [files] of the plan (in download order), the [total]
+     * bytes of them (-1 if a size is unknown), those not complete in the folder yet ([toFetch]),
+     * the [plan] itself and the hashes [checked] on the way.
      */
-    private suspend fun downloadAll(game: Game, dir: File, installed: Long?): List<RecordedFile> {
+    private class Prepared(
+        val plan: UpdatePlan,
+        val files: List<RemoteFile>,
+        val toFetch: List<RemoteFile>,
+        val total: Long,
+        val checked: List<RecordedFile>,
+    )
+
+    /**
+     * Makes the folder belong to [game]'s entry, works out what to download, checks game data
+     * already in place, and checks there is room. Returns null if the job ends here (an entry
+     * whose game data may not go on the headset: the task says why). [installed] is the version
+     * installed when the job started, for the job's steps.
+     */
+    private suspend fun prepareDownload(game: Game, dir: File, installed: Long?): Prepared? {
         setState(game, TaskState.Preparing(PrepStep.Planning))
         prepareFolder(game, dir)
 
-        var plan = currentPlan(game)
-        val needsApk = game.apks.isNotEmpty() && !(game.versionCode > 0 && installed == game.versionCode)
+        var planned = planNow(game)
+        planned.refusal?.let {
+            setState(game, TaskState.Failed(it, blocked = true))
+            return null
+        }
+        var plan = planned.plan
+        val needsApk = needsApkStep(game, installed)
         stepsOf[game.id] = jobSteps(
             checksData = plan.toCheck.isNotEmpty(),
-            downloads = plan.download.isNotEmpty(),
+            downloads = plan.download.any { !isComplete(dir, it) },
             checksApp = needsApk,
         )
         var checked = emptyList<RecordedFile>()
         if (plan.toCheck.isNotEmpty()) {
             checked = checkInPlace(game, plan.toCheck)
-            plan = currentPlan(game, checked)
+            planned = planNow(game, checked)
+            plan = planned.plan
         }
         // Anything that changed while it was being checked is downloaded again.
         val files = plan.download + plan.toCheck
-        if (files.isNotEmpty() && stepsOf[game.id]?.contains(JobStep.Download) == false) {
-            stepsOf[game.id] = jobSteps(checksData = true, downloads = true, checksApp = needsApk)
+        val toFetch = files.filterNot { isComplete(dir, it) }
+        if (toFetch.isNotEmpty() && stepsOf[game.id]?.contains(JobStep.Download) == false) {
+            stepsOf[game.id] = jobSteps(checksData = JobStep.CheckData in stepsOf[game.id].orEmpty(), downloads = true, checksApp = needsApk)
         }
         val sizesKnown = files.all { it.size > 0 }
-        val total = if (sizesKnown) files.sumOf { it.size } else -1L
+        val prepared = Prepared(plan, files, toFetch, if (sizesKnown) files.sumOf { it.size } else -1L, checked)
+        checkSpace(game, dir, prepared)
+        return prepared
+    }
 
-        withContext(Dispatchers.IO) {
-            val onDisk = files.sumOf { FileDownloader.bytesOnDisk(fileIn(dir, it)) }
-            val needed = plan.freeSpaceNeeded(onDisk)
-            if (needed != null) {
-                val free = dir.usableSpace
-                if (free < needed) {
-                    throw NotEnoughSpaceException(
-                        "Not enough storage: ${formatBytes(needed)} must be free, ${formatBytes(free)} is",
-                    )
-                }
-            }
+    /** Throws a [TaskState.Failed] of kind [FailureKind.NotEnoughSpace] if the job does not fit in the free space. */
+    private suspend fun checkSpace(game: Game, dir: File, prepared: Prepared) = withContext(Dispatchers.IO) {
+        val onDisk = prepared.files.sumOf { onDiskAtMostSize(fileIn(dir, it), it) }
+        val needed = prepared.plan.freeSpaceNeeded(onDisk) ?: return@withContext
+        val free = dir.usableSpace
+        if (free < needed) {
+            throw JobFailedException(TaskState.Failed(notEnoughSpaceText(game.title, needed, free), kind = FailureKind.NotEnoughSpace))
         }
+    }
 
+    /**
+     * Downloads what [prepared] lists, one file at a time, with retries; complete files are only
+     * counted. Room is checked again first: another download may have used it meanwhile.
+     */
+    private suspend fun downloadAll(game: Game, dir: File, prepared: Prepared) {
+        checkSpace(game, dir, prepared)
+        val files = prepared.files
+        val total = prepared.total
         var finishedBytes = 0L
         // The last amount shown, so a failed attempt does not make the bar jump back.
         var shown = 0L
         val meter = SpeedMeter()
-        for (file in files) {
+        for ((index, file) in files.withIndex()) {
             val dest = fileIn(dir, file)
             var failures = 0
+            // The furthest any attempt got. Only getting further than that counts as progress, so a
+            // server that starts over every time (or always breaks off at the same point) runs out of
+            // retries instead of looping forever. Within one attempt the reported amount can also
+            // start again from 0 (the downloader restarted the file); the attempt counts with the
+            // furthest it reached.
+            var furthest = withContext(Dispatchers.IO) { onDiskAtMostSize(dest, file) }
             while (true) {
-                var startedAt = -1L
+                var latest = -1L
                 var reached = -1L
                 try {
                     coroutineScope {
@@ -702,18 +963,30 @@ class GameTaskManager(
                             }
                         }
                         try {
-                            downloader.download(
+                            fetch(
                                 file,
                                 dest,
                                 headersFor(file.url),
-                                onVerify = { done, size ->
+                                { done, size ->
                                     lastByteAt.set(System.nanoTime())
-                                    setState(game, TaskState.Verifying(done, size, file.fileName))
+                                    setState(
+                                        game,
+                                        TaskState.Verifying(
+                                            doneBytes = done,
+                                            totalBytes = size,
+                                            fileName = file.fileName,
+                                            file = index + 1,
+                                            files = files.size,
+                                            // The whole download stays where it is while this file is read.
+                                            jobDoneBytes = finishedBytes + size,
+                                            jobTotalBytes = total,
+                                        ),
+                                    )
                                 },
                             ) { done, _ ->
-                                if (startedAt < 0) startedAt = done
-                                if (done > reached) lastByteAt.set(System.nanoTime())
-                                reached = done
+                                if (done > latest) lastByteAt.set(System.nanoTime())
+                                latest = done
+                                reached = maxOf(reached, done)
                                 shown = finishedBytes + done
                                 meter.sample(finishedBytes + done)?.let { speed ->
                                     setState(game, TaskState.Downloading(finishedBytes + done, total, speed))
@@ -725,16 +998,18 @@ class GameTaskManager(
                     }
                     break
                 } catch (e: FatalDownloadException) {
-                    throw e
+                    throw JobFailedException(downloadFailure(game.title, file.fileName, e))
                 } catch (e: IOException) {
                     // A dropped connection: wait a little and continue from where it stopped. Only an
-                    // attempt that received bytes starts the count again; one that failed before its
-                    // first byte (server off, refused, answering 5xx) counts towards giving up.
-                    if (startedAt >= 0 && reached > startedAt) failures = 0
-                    failures++
-                    if (failures > MAX_RETRIES) {
-                        throw IOException("The download kept failing: ${e.message}", e)
+                    // attempt that got further than any before starts the count again; one that failed
+                    // before its first byte (server off, refused, answering 5xx) or did not get past
+                    // the furthest point counts towards giving up.
+                    if (reached > furthest) {
+                        furthest = reached
+                        failures = 0
                     }
+                    failures++
+                    if (failures > MAX_RETRIES) throw JobFailedException(downloadFailure(game.title, file.fileName, e))
                     val wait = retryDelayMs * failures
                     setState(game, TaskState.Downloading(shown, total, 0, retry = Retry(failures, MAX_RETRIES, clock() + wait)))
                     delay(wait)
@@ -744,7 +1019,6 @@ class GameTaskManager(
             shown = finishedBytes
             setState(game, TaskState.Downloading(finishedBytes, total, 0))
         }
-        return checked
     }
 
     /** No byte arrived for a while: the download is shown as waiting for the server, without an old speed. */
@@ -756,44 +1030,52 @@ class GameTaskManager(
 
     /**
      * Hashes game data that is already in place but whose checksum is not known yet, once, and
-     * records the result so it is not hashed again. Returns what was found.
+     * records each result as soon as it is known, so a pause (or QuestShelf closing) keeps what was
+     * already hashed. Returns what was found.
      */
     private suspend fun checkInPlace(game: Game, files: List<RemoteFile>): List<RecordedFile> {
         val total = files.sumOf { it.size.coerceAtLeast(0) }
         var before = 0L
         val meter = SpeedMeter()
         val results = mutableListOf<RecordedFile>()
-        setState(game, TaskState.Checking(0, total, CheckKind.GameData))
-        for (file in files) {
+        setState(game, TaskState.Checking(0, total, CheckKind.GameData, file = 1, files = files.size))
+        for ((index, file) in files.withIndex()) {
             val found = withContext(Dispatchers.IO) {
                 val target = obbInstaller.fileFor(game.packageName, file.fileName)
                 val size = target.length()
                 val modifiedAt = target.lastModified()
                 val sha = hash(target) { done ->
                     ensureActive()
-                    meter.sample(before + done)?.let { setState(game, TaskState.Checking(before + done, total, CheckKind.GameData)) }
+                    meter.sample(before + done)?.let {
+                        setState(game, TaskState.Checking(before + done, total, CheckKind.GameData, file = index + 1, files = files.size))
+                    }
                 }
                 RecordedFile(file.fileName, size, sha, modifiedAt)
             }
             results += found
             before += found.size
-        }
-        saveRecord(game) { record ->
-            val names = results.map { it.name.lowercase() }.toSet()
-            record.copy(checked = record.checked.filterNot { it.name.lowercase() in names } + results)
+            // Saved even if the job is stopped right now: the hash is right whatever happens next.
+            withContext(NonCancellable) {
+                saveRecord(game) { record ->
+                    record.copy(checked = record.checked.filterNot { it.name.equals(found.name, ignoreCase = true) } + found)
+                }
+            }
         }
         return results
     }
 
     /**
-     * Installs what [downloadAll] fetched. The order keeps a working game at every step:
+     * Installs what was downloaded. The order keeps a working game at every step:
      * 1. game-data files with names the installed version does not have are placed (update only;
      *    the old files stay, so a cancelled update leaves the game as it was);
      * 2. the APK is handed to the system;
      * 3. game-data files replacing one of the same name are swapped in (for a first install, all of them);
-     * 4. game data the new version no longer uses is removed (a failure is a notice, not a failed update);
-     * 5. the install record is saved, the download folder deleted, and the task is Done once
-     *    Android's list of installed apps shows the new version.
+     * 4. the install record is saved (before anything else, so it survives QuestShelf being closed);
+     * 5. game data the new version no longer uses is removed (a failure is a notice, not a failed update);
+     * 6. the download folder is deleted, and the task is Done once Android's list of installed apps
+     *    shows the new version.
+     * From the moment Android has installed the app (or, with no APK to install, from the first file
+     * placed after it), the job is past its point of no return ([gate]): nothing cuts steps 3 to 6 short.
      */
     private suspend fun installAll(
         game: Game,
@@ -801,20 +1083,31 @@ class GameTaskManager(
         needsApk: Boolean,
         apkVersion: Long?,
         checked: List<RecordedFile>,
+        gate: JobGate,
     ) {
         // The download may have taken long; decide the order and the clean-up on a scan made now.
         installedApps.refreshNow()
         cleanUpPending(game.packageName, exceptTask = game.id, scan = false, title = null) { item ->
             item.entry == DownloadFolderRecord.recordFor(game)
         }
-        val plan = currentPlan(game, checked)
+        val planned = planNow(game, checked)
+        val plan = planned.plan
         if (plan.toCheck.isNotEmpty()) {
             throw IOException("The game data of ${game.title} on the headset changed while it downloaded. Try again.")
         }
-        val installedBefore = installedKnowledge(game.packageName).version
+        planned.refusal?.let {
+            setState(game, TaskState.Failed(it, blocked = true))
+            return
+        }
+        val installedBefore = planned.installed.version
+        val newVersion = apkVersion ?: game.versionCode.takeIf { it > 0 }
         val placed = mutableListOf<RemoteFile>()
 
-        val newNamesFirst = needsApk && plan.isUpdate
+        // New-named game data goes in before the app only when the version code can later tell
+        // whether the update went in (PendingUpdate.installedVersion): the new version is known and
+        // higher. Otherwise (an APK with the installed version code, or no version known) it is
+        // placed after the app, as the installed app's, like a first install's.
+        val newNamesFirst = needsApk && plan.isUpdate && installedBefore != null && newVersion != null && newVersion > installedBefore
         if (newNamesFirst && plan.placeBeforeApk.isNotEmpty()) {
             // Recorded as pending, not as the installed version's: until the update finishes they
             // are not used by what is installed, and they are removed if the update is abandoned.
@@ -834,17 +1127,26 @@ class GameTaskManager(
                 override fun promptShown() {
                     replaceState(game, { it is TaskState.HandingOver }) { TaskState.Installing }
                 }
+
+                override fun mayCommit(): Boolean = gate.commit()
+
+                override fun committed(abandon: () -> Unit) = gate.onAbandon(abandon)
             }
-            when (val result = apkInstaller.install(game.packageName, apks, progress)) {
-                InstallResult.Success -> Unit
+            val result = apkInstaller.install(game.packageName, apks, progress)
+            gate.answered()
+            when (result) {
+                InstallResult.Success -> gate.installed()
                 InstallResult.Cancelled -> {
+                    // A stop came first (before the commit, or Android dropped the session as asked):
+                    // the stop says what the task is now. Otherwise the user closed the prompt.
+                    if (gate.isStopRequested) throw CancellationException("The install was stopped")
                     setState(game, TaskState.ReadyToInstall(ReadyWhy.PromptClosed))
                     return
                 }
                 is InstallResult.Failure -> {
                     val facts = InstallFacts(
                         installedVersion = installedBefore,
-                        newVersion = apkVersion ?: game.versionCode.takeIf { it > 0 },
+                        newVersion = newVersion,
                         archivedVersion = archivedVersion(game.packageName),
                     )
                     setState(
@@ -854,35 +1156,80 @@ class GameTaskManager(
                     return
                 }
             }
+        } else if (!gate.commit()) {
+            // Stopped before anything was put in place for the installed game.
+            throw CancellationException("The install was stopped")
         }
-        val rest = if (newNamesFirst) plan.placeAfterApk else plan.placeBeforeApk + plan.placeAfterApk
-        if (rest.isNotEmpty()) {
-            placeObbs(game, dir, rest, placed)
+        // From here the game is installed (or its data goes into the installed game): nothing may
+        // cut this short before the record is saved and the task says Done. A Pause or Delete is
+        // refused now, and a stop that raced it waits for this.
+        withContext(NonCancellable) {
+            // Data placed for this update is the installed app's now, whatever happens next (also
+            // when the version code cannot tell, and if QuestShelf is closed before the end).
+            if (needsApk) adoptPending(game, newVersion)
+            val rest = if (newNamesFirst) plan.placeAfterApk else plan.placeBeforeApk + plan.placeAfterApk
+            if (rest.isNotEmpty()) placeObbs(game, dir, rest, placed)
+            finish(game, dir, needsApk, newVersion, plan.superfluous, placed)
         }
-        // From here on the game is installed: nothing may cut this short before the record is saved
-        // and the task says Done (a Pause or Delete pressed now waits for it).
-        withContext(NonCancellable) { finish(game, dir, needsApk, apkVersion, plan.superfluous, placed) }
     }
 
-    /** Removes old game data, deletes the download, waits for Android's list, saves the record, then Done. */
+    /**
+     * Android accepted [game]'s APK: the game data placed for this entry's update
+     * ([InstallRecord.pending]) belongs to the installed app now and becomes [InstallRecord.placed],
+     * and the record says QuestShelf installed [versionCode] (kept as it was when that is not known).
+     */
+    private suspend fun adoptPending(game: Game, versionCode: Long?) {
+        val entry = DownloadFolderRecord.recordFor(game)
+        saveRecord(game) { record ->
+            val mine = record.pending.filter { it.entry == entry && it.folder == game.safeId }
+            val files = mine.flatMap { it.files }
+            val names = files.map { it.name.lowercase() }.toSet()
+            record.copy(
+                versionCode = versionCode ?: record.versionCode,
+                placed = record.placed.filterNot { it.name.lowercase() in names } + files,
+                checked = record.checked.filterNot { it.name.lowercase() in names },
+                pending = record.pending - mine.toSet(),
+            )
+        }
+    }
+
+    /**
+     * Saves the install record, removes old game data, deletes the download, waits for Android's
+     * list, then Done. [expected] is the version the APK installs (null if there was no APK step, or
+     * it is not known).
+     */
     private suspend fun finish(
         game: Game,
         dir: File,
         needsApk: Boolean,
-        apkVersion: Long?,
+        expected: Long?,
         superfluous: List<String>,
         placed: List<RemoteFile>,
     ) {
         setState(game, TaskState.Finishing(FinishStep.RemovingOldData))
+        // The record first: if QuestShelf is closed from here on, the next update still knows what
+        // was installed and placed. Without an APK step QuestShelf installed nothing now, so the
+        // version it says it installed stays as it was.
+        val versionNow = if (needsApk) expected ?: installedKnowledge(game.packageName).version else null
+        saveInstallRecord(game, placed, versionNow)
         val notRemoved = removeSuperfluous(game.packageName, superfluous)
+        val removed = superfluous.filterNot { name -> notRemoved.any { it.equals(name, ignoreCase = true) } }
+        if (removed.isNotEmpty()) {
+            saveRecord(game) { record ->
+                record.copy(placed = record.placed.filterNot { file -> removed.any { it.equals(file.name, ignoreCase = true) } })
+            }
+        }
 
         setState(game, TaskState.Finishing(FinishStep.CleaningUp))
         val cleanedUp = withContext(Dispatchers.IO) { deleteTree(dir) }
-        val expected = if (needsApk) apkVersion ?: game.versionCode.takeIf { it > 0 } else null
         setState(game, TaskState.Finishing(FinishStep.ConfirmingInstall))
         val listed = awaitInstalled(game.packageName, expected, waitForIt = needsApk)
-        val versionCode = installedApps.versions.value[game.packageName] ?: expected ?: game.versionCode
-        saveInstallRecord(game, placed, versionCode)
+        val listedVersion = installedApps.versions.value[game.packageName]
+        if (needsApk && listed && listedVersion != null && listedVersion != versionNow) {
+            // The list knows better than the catalog or an unreadable APK.
+            saveRecord(game) { it.copy(versionCode = listedVersion) }
+        }
+        (listedVersion ?: versionNow)?.let { doneVersions[game.id] = it }
 
         // Told before Done is shown, so the message is there when the user looks.
         if (notRemoved.isNotEmpty()) {
@@ -910,7 +1257,8 @@ class GameTaskManager(
     /**
      * Moves each of [files] into Android/obb and records it, one at a time: as placed by QuestShelf,
      * or, with [pendingSince] (the version installed now), as pending for [game]'s entry: placed for
-     * an update that has not finished (see [PendingUpdate]).
+     * an update that has not finished (see [PendingUpdate]). A file and its record go together: a
+     * stop takes effect between files, never between moving one and recording it.
      */
     private suspend fun placeObbs(
         game: Game,
@@ -924,33 +1272,80 @@ class GameTaskManager(
         var before = 0L
         val throttle = Throttle()
         for ((index, file) in files.withIndex()) {
+            currentCoroutineContext().ensureActive()
             setState(game, TaskState.PlacingData(index + 1, files.size, before, total))
-            withContext(Dispatchers.IO) {
-                obbInstaller.install(game.packageName, listOf(file to fileIn(dir, file))) { _, done ->
-                    if (throttle.ready(force = false)) {
-                        setState(game, TaskState.PlacingData(index + 1, files.size, (before + done).coerceAtMost(total), total))
-                    }
-                }
-            }
+            withContext(NonCancellable) { placeOne(game, dir, file, entry, pendingSince, index, files.size, before, total, throttle) }
             before += file.size.coerceAtLeast(0)
             placed += file
-            val onDisk = withContext(Dispatchers.IO) {
-                obbInstaller.listFiles(game.packageName).firstOrNull { it.name.equals(file.fileName, ignoreCase = true) }
-            } ?: continue
-            saveRecord(game) { record ->
-                val recorded = RecordedFile(onDisk.name, onDisk.size, normalizeSha256(file.sha256), onDisk.modifiedAt)
-                fun List<RecordedFile>.without() = filterNot { it.name.equals(file.fileName, ignoreCase = true) }
-                if (pendingSince == null) {
-                    record.copy(placed = record.placed.without() + recorded, checked = record.checked.without())
-                } else {
-                    val item = record.pending.firstOrNull { it.entry == entry && it.folder == game.safeId }
-                        ?: PendingUpdate(entry, game.safeId, pendingSince)
-                    record.copy(
-                        checked = record.checked.without(),
-                        pending = record.pending.filterNot { it.entry == entry && it.folder == game.safeId } +
-                            item.copy(files = item.files.without() + recorded),
-                    )
+        }
+    }
+
+    /**
+     * Moves [file] into Android/obb and records it (see [placeObbs]). Game data placed for an
+     * unfinished update ([pendingSince]) is recorded as pending first, and placed only if that
+     * record was saved: a file placed but not recorded could never be cleaned up if the update is
+     * abandoned. (Recorded with no modified time until it is in place, which never authorises a
+     * delete: `resolveAbandoned` deletes only files exactly as placed.)
+     */
+    private suspend fun placeOne(
+        game: Game,
+        dir: File,
+        file: RemoteFile,
+        entry: FolderRecord,
+        pendingSince: Long?,
+        index: Int,
+        count: Int,
+        before: Long,
+        total: Long,
+        throttle: Throttle,
+    ) {
+        if (pendingSince != null) {
+            try {
+                withContext(Dispatchers.IO) {
+                    installRecords.update(game.packageName) { record ->
+                        val item = record.pending.firstOrNull { it.entry == entry && it.folder == game.safeId }
+                            ?: PendingUpdate(entry, game.safeId, pendingSince)
+                        val planned = RecordedFile(file.fileName, file.size.coerceAtLeast(0), normalizeSha256(file.sha256), 0)
+                        record.copy(
+                            pending = record.pending.filterNot { it.entry == entry && it.folder == game.safeId } +
+                                item.copy(files = item.files.filterNot { it.name.equals(file.fileName, ignoreCase = true) } + planned),
+                        )
+                    }
                 }
+            } catch (e: IOException) {
+                throw JobFailedException(
+                    TaskState.Failed(
+                        "QuestShelf did not put the new game data of ${game.title} in place, because it could not save " +
+                            "its list of installed game files. Without that list it could not remove the data again if " +
+                            "the update does not finish. The installed game was not changed. Try again. The reason " +
+                            "given: ${e.message ?: "unknown"}",
+                    ),
+                )
+            }
+        }
+        withContext(Dispatchers.IO) {
+            obbInstaller.install(game.packageName, listOf(file to fileIn(dir, file))) { _, done ->
+                if (throttle.ready(force = false)) {
+                    setState(game, TaskState.PlacingData(index + 1, count, (before + done).coerceAtMost(total), total))
+                }
+            }
+        }
+        val onDisk = withContext(Dispatchers.IO) {
+            obbInstaller.listFiles(game.packageName).firstOrNull { it.name.equals(file.fileName, ignoreCase = true) }
+        } ?: return
+        saveRecord(game) { record ->
+            val recorded = RecordedFile(onDisk.name, onDisk.size, normalizeSha256(file.sha256), onDisk.modifiedAt)
+            fun List<RecordedFile>.without() = filterNot { it.name.equals(file.fileName, ignoreCase = true) }
+            if (pendingSince == null) {
+                record.copy(placed = record.placed.without() + recorded, checked = record.checked.without())
+            } else {
+                val item = record.pending.firstOrNull { it.entry == entry && it.folder == game.safeId }
+                    ?: PendingUpdate(entry, game.safeId, pendingSince)
+                record.copy(
+                    checked = record.checked.without(),
+                    pending = record.pending.filterNot { it.entry == entry && it.folder == game.safeId } +
+                        item.copy(files = item.files.without() + recorded),
+                )
             }
         }
     }
@@ -988,9 +1383,11 @@ class GameTaskManager(
      * [resolveAbandoned]'s rule: deleted only when a scan of this run shows the update never went
      * in, and only the very files placed; the installed game's own data is never touched. Nothing
      * happens while another job of the package runs ([exceptTask] is the caller's own task). With
-     * [scan] the installed apps are scanned first. [title] names the game in a notice when the
-     * user asked for this (null: quietly; a later attempt tries again). Never throws but for a
-     * cancellation.
+     * [scan] the installed apps are scanned first. Nothing happens either while Android still holds
+     * an install of the package that QuestShelf handed over and never heard back about (QuestShelf
+     * was closed while its prompt was open, or that cannot be told): it may still go in, and then
+     * these files are its data. [title] names the game in a notice when the user asked for this
+     * (null: quietly; a later attempt tries again). Never throws but for a cancellation.
      */
     private suspend fun cleanUpPending(
         packageName: String,
@@ -1002,6 +1399,17 @@ class GameTaskManager(
         if (_tasks.value.values.any { it.game.packageName == packageName && it.game.id != exceptTask && it.state.isBusy }) return
         val record = withContext(Dispatchers.IO) { installRecords.find(packageName) } ?: return
         if (record.pending.all { keep(it) || isLive(packageName, it, exceptTask) }) return
+        val openInstall = withContext(Dispatchers.IO) { apkInstaller.hasOpenInstall(packageName) }
+        if (openInstall != false) {
+            if (title != null) {
+                notices.show(
+                    "Android may still be installing an update of $title that QuestShelf handed over earlier (its system " +
+                        "prompt may still be open), so the game data placed for that update stays in Android/obb/$packageName " +
+                        "for now. It is removed later, once that install has ended. The installed game was not touched.",
+                )
+            }
+            return
+        }
         if (scan) installedApps.refreshNow()
         val installed = installedKnowledge(packageName)
         val disk = try {
@@ -1057,14 +1465,15 @@ class GameTaskManager(
     }
 
     /**
-     * Records what QuestShelf installed: [versionCode] and the game-data files of the entry now in
+     * Records what QuestShelf installed: [versionCode] (null: QuestShelf installed no app now, so the
+     * version it last installed stays as recorded) and the game-data files of the entry now in
      * place, split into those QuestShelf placed (now or earlier) and those it only checked. Files it
      * placed earlier that are still there although the entry no longer lists them (removal failed,
      * or the entry lists no game data) stay in the record, so a later update can still remove them.
      * Files placed for this entry while its update was unfinished ([PendingUpdate]) are now the
      * installed version's: they count as placed, and the pending entry is closed.
      */
-    private suspend fun saveInstallRecord(game: Game, placedNow: List<RemoteFile>, versionCode: Long) {
+    private suspend fun saveInstallRecord(game: Game, placedNow: List<RemoteFile>, versionCode: Long?) {
         val disk = withContext(Dispatchers.IO) { obbInstaller.listFiles(game.packageName) }.associateBy { it.name.lowercase() }
         val entry = DownloadFolderRecord.recordFor(game)
         saveRecord(game) { previous ->
@@ -1094,7 +1503,7 @@ class GameTaskManager(
                     it.name.lowercase() == key && it.size == file.size && (it.modifiedAt == 0L || it.modifiedAt == file.modifiedAt)
                 }
             }
-            InstallRecord(game.packageName, versionCode, placed, checked, pending = previous.pending - finished.toSet())
+            InstallRecord(game.packageName, versionCode ?: previous.versionCode, placed, checked, pending = previous.pending - finished.toSet())
         }
     }
 

@@ -61,19 +61,27 @@ class UpdateCenter(
 
     private fun compute(catalog: CatalogState, ledger: InstalledLedger): UpdatesState {
         val installed = ledger.entries.associateBy { it.packageName }
-        val items = availableUpdates(catalog.catalog?.games.orEmpty(), ledger.versions).map { game ->
+        val items = mutableListOf<AvailableUpdate>()
+        val notOffered = mutableListOf<NotOfferedUpdate>()
+        for (game in availableUpdates(catalog.catalog?.games.orEmpty(), ledger.versions)) {
             val entry = installed.getValue(game.packageName)
+            val record = records.find(game.packageName)
+            // Game data without an app file, for a game QuestShelf did not install: the job would refuse it.
+            dataOnlyRefusal(game, entry.versionCode, record)?.let { reason ->
+                notOffered += NotOfferedUpdate(game, reason)
+                continue
+            }
             val folder = try {
                 obbInstaller.listFiles(game.packageName)
             } catch (e: IOException) {
                 // Only an estimate for the page: an unreadable folder counts as empty (everything downloaded).
                 emptyList()
             }
-            AvailableUpdate(
+            items += AvailableUpdate(
                 game = game,
                 installedVersionCode = entry.versionCode,
                 installedVersionName = entry.versionName,
-                plan = planUpdate(game, entry.versionCode, records.find(game.packageName), folder),
+                plan = planUpdate(game, entry.versionCode, record, folder),
                 installedByAnotherApp = packageFacts.installerOf(game.packageName) != ownPackage,
             )
         }
@@ -82,6 +90,7 @@ class UpdateCenter(
             checking = catalog.loading,
             lastCheckedAt = catalog.checkedAt,
             error = catalog.error,
+            notOffered = notOffered,
         )
     }
 }

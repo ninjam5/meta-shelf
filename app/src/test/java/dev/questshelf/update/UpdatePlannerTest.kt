@@ -267,6 +267,56 @@ class UpdatePlannerTest {
         assertTrue(plan.superfluous.isEmpty())
     }
 
+    // ---- an entry with game data and no app file ----
+
+    private fun dataOnly(vararg obbs: RemoteFile) =
+        Game(id = "beat", title = "Beat", packageName = pkg, versionCode = 11, obbs = obbs.toList())
+
+    @Test
+    fun anEntryWithoutAnAppFileRemovesNothingFromAGameQuestShelfDidNotInstall() {
+        // Nothing would check that the entry belongs to the installed game: no APK, so no signature check.
+        val plan = planUpdate(dataOnly(obb(main11)), 10, null, listOf(disk(main10)))
+        assertTrue(plan.superfluous.isEmpty())
+        // A record of files only (QuestShelf checked them, never installed the app) is not enough either.
+        val checkedOnly = InstallRecord(pkg, 0, checked = listOf(recorded(main10)))
+        assertTrue(planUpdate(dataOnly(obb(main11)), 10, checkedOnly, listOf(disk(main10))).superfluous.isEmpty())
+        // Nor is a record of another version than the one installed now.
+        val olderInstall = InstallRecord(pkg, 9, placed = listOf(recorded(main10)))
+        assertTrue(planUpdate(dataOnly(obb(main11)), 10, olderInstall, listOf(disk(main10))).superfluous.isEmpty())
+    }
+
+    @Test
+    fun anEntryWithoutAnAppFileMayReplaceDataOfTheVersionQuestShelfInstalled() {
+        val record = InstallRecord(pkg, 10, placed = listOf(recorded(main10)))
+        assertEquals(listOf(main10), planUpdate(dataOnly(obb(main11)), 10, record, listOf(disk(main10))).superfluous)
+    }
+
+    @Test
+    fun theAppStepIsNeededUnlessThisVersionIsInstalled() {
+        assertTrue(needsApkStep(game(), installedVersion = null))
+        assertTrue(needsApkStep(game(), installedVersion = 10))
+        assertFalse(needsApkStep(game(), installedVersion = 11))
+        // Without a catalog version it cannot be told, so the app is installed.
+        assertTrue(needsApkStep(game(version = 0), installedVersion = 0))
+        assertFalse(needsApkStep(dataOnly(obb(main11)), installedVersion = 10))
+    }
+
+    @Test
+    fun gameDataWithoutAnAppFileIsRefusedUnlessQuestShelfInstalledTheGame() {
+        val entry = dataOnly(obb(main11))
+        assertTrue(dataOnlyRefusal(entry, installedVersion = 10, record = null)!!.contains("did not install"))
+        assertTrue(dataOnlyRefusal(entry, installedVersion = null, record = null) != null)
+        assertTrue(dataOnlyRefusal(entry, installedVersion = 10, record = InstallRecord(pkg, 9)) != null)
+        assertTrue(dataOnlyRefusal(entry, installedVersion = 10, record = InstallRecord(pkg, 0)) != null)
+        assertNull(dataOnlyRefusal(entry, installedVersion = 10, record = InstallRecord(pkg, 10)))
+        // An entry with an app file is checked by the pre-install check and by Android instead.
+        assertNull(dataOnlyRefusal(game(obb(main11)), installedVersion = 10, record = null))
+        // Rule 13: the reason never suggests uninstalling.
+        val text = dataOnlyRefusal(entry, 10, null)!!
+        assertFalse(text, text.contains("uninstall", ignoreCase = true))
+        assertTrue(text, text.contains("nothing was changed"))
+    }
+
     // ---- the deletion rule against hostile and look-alike names ----
 
     @Test

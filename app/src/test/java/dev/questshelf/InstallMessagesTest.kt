@@ -96,6 +96,20 @@ class InstallMessagesTest {
     }
 
     @Test
+    fun aRefusalNeverClaimsNothingChangedOnTheHeadset() {
+        // Game data with new names may already have been placed for the update when Android refuses the app.
+        val texts = listOf(
+            installStatusMessage(PackageInstaller.STATUS_FAILURE_CONFLICT, null),
+            installStatusMessage(PackageInstaller.STATUS_FAILURE_INVALID, "INSTALL_FAILED_VERSION_DOWNGRADE"),
+            installFailureMessage(InstallResult.Failure("x", isConflict = true), "Echo Caverns", installed),
+        )
+        for (text in texts) {
+            assertFalse(text, text.contains("nothing was changed", ignoreCase = true))
+            assertTrue(text, text.contains("not changed") || text.contains("untouched"))
+        }
+    }
+
+    @Test
     fun aDowngradeReportedAsInvalidIsExplainedAsADowngradeWhenTheFactsSaySo() {
         val invalid = InstallResult.Failure(
             message = installStatusMessage(PackageInstaller.STATUS_FAILURE_INVALID, null),

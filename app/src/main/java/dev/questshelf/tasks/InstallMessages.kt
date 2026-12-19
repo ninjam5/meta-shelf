@@ -49,10 +49,10 @@ fun installFailureMessage(failure: InstallResult.Failure, title: String, facts: 
             "untouched.$because"
     }
     if (failure.isConflict) {
+        // Not "nothing was changed": game data for the update may already be in place next to the old.
         return "Android refused this version of $title because it does not fit the installed copy, most likely " +
-            "because it is signed by a different publisher$because. Nothing was changed: the installed game and its " +
-            "saves are untouched. The only way to install this file would be to remove the installed game first, " +
-            "which deletes its saves."
+            "because it is signed by a different publisher$because. The installed game and its saves are untouched. " +
+            "The only way to install this file would be to remove the installed game first, which deletes its saves."
     }
     return failure.message
 }
