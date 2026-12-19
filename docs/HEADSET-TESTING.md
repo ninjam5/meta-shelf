@@ -1,9 +1,19 @@
 # Headset testing checklist
 
-**Nothing in this checklist has been done yet.** QuestShelf has never been run on a Meta Quest or an
-emulator. Everything it is known to do, it is known to do only on a PC (it compiles, and its unit tests
-and screenshot tests pass against fakes). Every step below is a claim that still has to be checked on
-the real device.
+**Almost nothing in this checklist has been done yet.** The only things observed on a device are these,
+read over `adb` from the owner's Quest 3 (Android 14, SDK 34) on the build of commit `02dc1cb`: QuestShelf
+(`dev.questshelf`, installed with `adb install -r`) was started by the owner and its process was running;
+Android's package manager shows two of the demo catalog's apps, `org.fossify.clock` 1.6.0 (versionCode 10)
+and `org.fossify.notes` 1.7.0 (versionCode 13), installed with `installerPackageName=dev.questshelf` (each
+with `firstInstallTime` equal to `lastUpdateTime`), and both apps' activities were opened afterwards, while
+the adb-installed `dev.questshelf` itself shows `installerPackageName=null`. So a download and install through
+QuestShelf's PackageInstaller session went through to an installed app at least twice, and Android names
+QuestShelf as the installer of what it installs. **Not observed:** what QuestShelf's own screens showed
+(whether the task ended as "Installed", any text, bar, notice or the system prompt), updates, archive,
+Storage deletes, `Android/obb` placement (the demo apps have no game data), resume, the foreground
+service, or anything on the build of `528cb8f`. Everything else it is known to do, it is known to do only
+on a PC (it compiles, and its unit tests and screenshot tests pass against fakes). Every step below is
+still a claim to be checked on the real device; write down what the app showed, which nobody has yet.
 
 How to use it: go in order, and do A2d (do Android's install answers reach the job?) before any other step that installs. Part A covers the app's older, unverified parts; Part B covers archive
 mode and depends on Part A step 1; Part C covers the installed-apps ledger, the updater and the rules
@@ -49,7 +59,7 @@ Paths are relative to `app/src/main/java/dev/questshelf/`.
   opened was usable in the headset's panel and let you allow QuestShelf.
 - **Code:** `openSystemScreen` and `systemScreenProblem` in `ui/Common.kt:235-267` (every failure except a
   cancellation becomes the notice); the intents are `ACTION_MANAGE_UNKNOWN_APP_SOURCES`
-  (`install/ApkInstaller.kt:127`) and `ACTION_USAGE_ACCESS_SETTINGS` (`storage/StorageRepository.kt:125`).
+  (`install/ApkInstaller.kt:127`) and `ACTION_USAGE_ACCESS_SETTINGS` (`storage/StorageRepository.kt:130`).
 
 ### A2c. The `adb` alternative for "Install unknown apps"
 - **Do:** with the permission not yet allowed, on the PC run
@@ -59,10 +69,14 @@ Paths are relative to `app/src/main/java/dev/questshelf/`.
 - **Code:** `install/ApkInstaller.kt:123` (`canRequestPackageInstalls`), `ui/Common.kt:235-239` (this command
   is what the app tells the user when the screen cannot be opened). Nobody has run it.
 
-### A2d. First check of all: do Android's install answers reach the job?
-Do this before anything else that installs. It is the first thing to confirm, because the receiver hands an
-answer only to the request that owns it, and an install request owns only answers that carry its own
-**session id**.
+### A2d. First check of all: what do Android's install answers carry, and does the job hear them?
+Do this before anything else that installs. The receiver hands an answer only to the request it belongs to:
+an answer with a session id goes only to the install bound to that session, an answer without one goes to
+the request whose package it names (or any, if it names none), and an uninstall rejects any answer that
+carries a session id. A build that required the session id (`02dc1cb`) completed two installs on the Quest 3
+(see the top of this file), which is *consistent with* the intents carrying it; nobody read them. A missing
+session id no longer means no install completes. The point of this step is to **observe** what the intents
+carry and what the app shows.
 - **Do:** run A3 up to the system prompt and confirm it. Then uninstall that game from its Storage row and
   confirm the system prompt.
 - **Expect:** after you confirm the install the task leaves "Confirm the install in the system prompt",
@@ -70,14 +84,16 @@ answer only to the request that owns it, and an install request owns only answer
   confirm the uninstall the row says "Uninstalling", then a notice "<name> is uninstalled." appears
   and the row shows "Uninstalled" until the list is scanned again. **If the game installs but the task
   stays at "Confirm the install in the system prompt" or "Handed to Android. Waiting for its answer"
-  for good, the status intents carry no `EXTRA_SESSION_ID` (or QuestShelf did not match them) and no
-  install would ever complete through QuestShelf.** If the uninstall is done but the row stays at
-  "Uninstalling" until a rescan and no notice comes, uninstall answers carry a session id or another
-  package than expected. Write down which of the two happened, for both the prompt and the final answer.
-- **Code:** `install/ApkInstaller.kt:280-376` (`InstallStatusReceiver.onReceive`, `ownerOf`),
+  for good, QuestShelf did not match Android's answer to the job: write down what the intents carry.** If
+  the uninstall is done but the row stays at "Uninstalling" until a rescan and no notice comes, the
+  uninstall answer was not matched (it carries a session id, or names another package than expected).
+  To read the intents themselves: `adb logcat` while you confirm (look for `INSTALL_STATUS` and
+  `EXTRA_SESSION_ID`), or `adb shell dumpsys package <package>` for the installer afterwards. Write down,
+  for both the prompt and the final answer, whether a session id was there.
+- **Code:** `install/ApkInstaller.kt:283-388` (`InstallStatusReceiver.onReceive`, `ownerOf`),
   `:227` (`bindSession`), `:341` (`newUninstallRequest`), `ui/StorageScreen.kt:558-583`. **Assumptions:**
   Android's status intents carry `PackageInstaller.EXTRA_SESSION_ID` for both `STATUS_PENDING_USER_ACTION`
-  and the final result of an install, and none for an uninstall.
+  and the final result of an install, and none for an uninstall; the receiver also works if they do not.
 
 ### A3. Download and install an APK (the system prompt flow)
 - **Do:** with QuestShelf in front, open "Fossify File Manager" and press Download.
@@ -86,7 +102,7 @@ answer only to the request that owns it, and an install request owns only answer
   "Handing the game to Android" with a bar, then the system's install confirmation over QuestShelf and
   the text "Confirm the install in the system prompt"; after you confirm, "Finishing" and then
   "Installed"; the buttons become Open and Uninstall.
-- **Code:** `tasks/GameTaskManager.kt:860-930,1225-1328`, `install/ApkInstaller.kt:137-174,206-264` (session and commit) and
+- **Code:** `tasks/GameTaskManager.kt:906-976,1285-1388`, `install/ApkInstaller.kt:137-174,206-264` (session and commit) and
   `:280-318` (`InstallStatusReceiver` starting the confirmation), `download/DownloadService.kt`.
 - **Why it matters:** the confirmation being launched from a broadcast receiver is the riskiest unverified
   part of the install flow. If the prompt never appears, the task will show "Could not open the system
@@ -101,14 +117,14 @@ answer only to the request that owns it, and an install request owns only answer
   to install" (with the reason: QuestShelf was not on screen) and waits (no prompt can be shown from the
   background); on coming back a notice says it finished while QuestShelf was away, with an Open Downloads
   button; pressing Install installs it.
-- **Code:** `tasks/GameTaskManager.kt:913-930,1294-1299,1728-1744`, `QuestShelfApp.kt:52` (`AppForeground`),
+- **Code:** `tasks/GameTaskManager.kt:959-976,1354-1359,1805-1821`, `QuestShelfApp.kt:52` (`AppForeground`),
   `download/DownloadService.kt` (foreground service, wake and Wi-Fi locks).
 
 ### A5. Resume after the app is killed
 - **Do:** start a larger download, force-stop QuestShelf from the system app settings halfway, reopen it.
 - **Expect:** the task is back as "Stopped when QuestShelf closed" with the bytes already downloaded and
   "Press Resume"; Resume continues from there (not from zero).
-- **Code:** `tasks/GameTaskManager.kt:444-503` (`restore`, `restoreFromDisk`), `download/FileDownloader.kt:106-112`
+- **Code:** `tasks/GameTaskManager.kt:489-548` (`restore`, `restoreFromDisk`), `download/FileDownloader.kt:106-112`
   (Range request).
 
 ### A6. Game data (OBB) placement
@@ -134,7 +150,7 @@ answer only to the request that owns it, and an install request owns only answer
   such notice and the row goes back to its buttons. With several apps selected it says "Uninstalling 2 of
   5: <app>", and one notice at the end names the apps that went.
 - **Code:** `storage/StorageRepository.kt`, `ui/StorageScreen.kt:516-701` (confirmations, `:558-583` the
-  uninstall run), `ui/Common.kt:546-580`, `ui/StorageText.kt:146-165` (`UninstallMark`, the notice text),
+  uninstall run), `ui/Common.kt:546-580`, `ui/StorageText.kt:146-162` (`UninstallMark`, the notice text),
   `Notices.kt`.
 
 ### A8. Exact sizes (usage access)
@@ -142,7 +158,7 @@ answer only to the request that owns it, and an install request owns only answer
 - **Expect:** the Storage banner "Sizes are estimates" disappears; app sizes lose the word "about" and
   show "Saves and data". If the system's usage-access screen does not exist on the headset, Allow does
   nothing visible except the notice; the adb command is then the way.
-- **Code:** `storage/StorageRepository.kt:114-125`, `ui/SettingsScreen.kt:130-135`,
+- **Code:** `storage/StorageRepository.kt:119-130`, `ui/SettingsScreen.kt:130-135`,
   `ui/Common.kt:240-244` (the notice text if the system screen is missing).
 
 ## Part B: archive mode
@@ -206,7 +222,7 @@ Every step here is unverified. The Android facts the code relies on are marked *
   saves kept" shows date, size and its icon. On the PC: `adb shell pm list packages -u <package>` still lists
   it; `/sdcard/Android/data/<package>` still exists; `/sdcard/Android/obb/<package>` is gone. See D8 for the
   placeholder row.
-- **Code:** `archive/ArchiveManager.kt:226-357`, `privileged/ShellCommand.kt`, `archive/ArchiveStore.kt`,
+- **Code:** `archive/ArchiveManager.kt:244-375`, `privileged/ShellCommand.kt`, `archive/ArchiveStore.kt`,
   `ui/StorageScreen.kt:353-387`. **Assumptions:** `pm uninstall -k --user <id> <package>` run as the
   shell user succeeds and prints `Success`; `pm list packages -u` lists a kept package.
 
@@ -226,21 +242,21 @@ Every step here is unverified. The Android facts the code relies on are marked *
   saves are back and the game can write new saves; the archived row disappears within moments (record
   removed); the done notice (if you were elsewhere) says "installed again" with no joke.
 - **Code:** `ui/Common.kt:506`, `ui/StorageScreen.kt:958-1030`, `tasks/GameTaskManager.kt`,
-  `archive/ArchiveManager.kt:196-210` (`forgetReinstalled`). **Assumption:** Android re-attaches kept data
+  `archive/ArchiveManager.kt:206-229` (`forgetReinstalled`). **Assumption:** Android re-attaches kept data
   when the same package is installed again with the same signer and the same or newer version.
 
 ### B10. Catalog has an older version
 - **Do:** with a catalog listing the archived package at a lower version code than the archived build, look
   at the Library card, the detail page and the Storage row.
 - **Expect:** no Restore button; the text "Your library has build N, older than the archived build M ...".
-- **Code:** `ui/Common.kt:152-165`, `archive/ArchiveText.kt:140-170` (`restoreOption`, `olderCatalogText`).
+- **Code:** `ui/Common.kt:152-165`, `archive/ArchiveText.kt:184-210` (`restoreOption`, `olderCatalogText`).
 
 ### B11. Sideloaded app, not in any catalog
 - **Do:** archive an app that is not in your catalog (sideloaded). Then reinstall it another way
   (`adb install`).
 - **Expect:** while archived, its row says it is not in your library and cannot be reinstalled by
   QuestShelf; after the other install, the archived row disappears.
-- **Code:** `archive/ArchiveText.kt:87-96`, `archive/ArchiveManager.kt:196-210`.
+- **Code:** `archive/ArchiveText.kt:128-139`, `archive/ArchiveManager.kt:206-229`.
 
 ### B12. Delete kept data (both endings)
 - **Do:** on an archived row press Delete kept data, confirm. Do it for two different archived apps if you
@@ -249,7 +265,7 @@ Every step here is unverified. The Android facts the code relies on are marked *
   data of <name> is deleted." and the row goes; or "The files of <name> on shared storage are deleted, but
   Android still holds some of its data ..." and the row stays with a note. Then reinstall the app: its saves
   should be gone (fresh start). Report which ending happened and whether saves were really gone.
-- **Code:** `archive/ArchiveManager.kt:388-443`, `archive/ArchiveText.kt:23-35`. **Assumption:** a full
+- **Code:** `archive/ArchiveManager.kt:406-461`, `archive/ArchiveText.kt:51-65`. **Assumption:** a full
   `pm uninstall` clears Android's kept data.
 
 ### B13. Force-stop during an archive
@@ -258,24 +274,24 @@ Every step here is unverified. The Android facts the code relies on are marked *
 - **Expect:** the archive record is settled at start: if the app is still installed, no archived row; if it
   is gone, a row in the separate group "Removed, saves not confirmed" with the note "QuestShelf could not
   confirm that its saves were kept."
-- **Code:** `archive/ArchiveManager.kt:168-195` (`start`, reconcile), `:362-383` (`settle`).
+- **Code:** `archive/ArchiveManager.kt:168-205` (`start`, reconcile), `:362-383` (`settle`).
 
 ### B14. A game with internal saves only
 - **Do:** archive a game that has no `Android/data/<package>` folder, then restore it.
 - **Expect:** no "Android/data folder" warning on its row; after restore its saves are back.
-- **Code:** `archive/ArchiveText.kt:23-35`, `archive/ArchiveManager.kt:238-275,293-321`.
+- **Code:** `archive/ArchiveText.kt:51-65`, `archive/ArchiveManager.kt:256-293,311-339`.
 
 ### B15. A very large game
 - **Do:** archive a game with a multi-gigabyte OBB folder.
 - **Expect:** it finishes; the OBB removal fits inside the 120 s command limit. If not, the result says the
   archive "stopped part way", and the record is settled by what Android reports. Note how long step 7 takes.
-- **Code:** `privileged/DadbLinkOpener.kt:19` (`socketTimeoutMs`), `archive/ArchiveManager.kt:322-332,349-357`.
+- **Code:** `privileged/DadbLinkOpener.kt:19` (`socketTimeoutMs`), `archive/ArchiveManager.kt:340-350,367-375`.
 
 ### B16. Archive without the helper
 - **Do:** press Disconnect on the helper card, then Archive on any app.
 - **Expect:** a dialog "Archiving needs the archive helper" with a button to Settings; nothing is changed.
   The same for Delete kept data.
-- **Code:** `ui/StorageScreen.kt:686-699,1061-1064`, `archive/ArchiveManager.kt:236`.
+- **Code:** `ui/StorageScreen.kt:686-699,1061-1064`, `archive/ArchiveManager.kt:254`.
 
 ### B17. A game whose `Android/data` folder disappears
 - **Do:** archive a throwaway game that has an `Android/data/<package>` folder (B7). Afterwards check
@@ -285,10 +301,12 @@ Every step here is unverified. The Android facts the code relies on are marked *
   "<name> is archived. Its saves are kept on the headset." but with a problem notice: "<name> was removed,
   and Android lists its data as kept. But its folder Android/data/<package>, which was there before
   archiving, is not there now, so saves the game kept in that folder may be lost." The archived row
-  carries the note "Its Android/data folder was gone after archiving, so saves the game kept there may be
-  lost." Restore it and write down whether its saves are there.
-- **Code:** `archive/ArchiveText.kt:23-36,103-125` (`archivedNotes`, `dataFolderLost`, `archivedResultText`),
-  `archive/ArchiveManager.kt:345-352` (`ArchivedDataFolderGone`), `ui/StorageText.kt:25-37`
+  sits under its own heading "Removed, some saves may be lost" (not under "Archived, saves kept"), says
+  "Removed <date>", and carries the note "Android lists its data as kept, but its Android/data folder was
+  gone after archiving (it was there before), so saves the game kept there may be lost." Restore it and
+  write down whether its saves are there.
+- **Code:** `archive/ArchiveText.kt:51-66,146-165` (`archivedNotes`, `dataFolderLost`, `archivedResultText`),
+  `archive/ArchiveManager.kt:363-370` (`ArchivedDataFolderGone`), `ui/StorageText.kt:25-37`
   (`archiveNoticeKind`: a problem, never a success).
 
 ## Part C: the installed-apps ledger and the updater
@@ -348,7 +366,7 @@ Updates tab is `ui/UpdatesScreen.kt`; the job is `tasks/GameTaskManager.kt`.
   version shows; Open starts the new version and the save is there. Record whether the prompt appears every
   time or is skipped for updates QuestShelf installed itself (if it is skipped, the "Confirm" text is shown
   only briefly or not at all).
-- **Code:** `tasks/GameTaskManager.kt:860-930,1225-1411`, `install/ApkInstaller.kt:206-264`
+- **Code:** `tasks/GameTaskManager.kt:906-976,1285-1475`, `install/ApkInstaller.kt:206-264`
   (`USER_ACTION_NOT_REQUIRED`, `:218`). **Assumption:** installing over the installed package through
   `PackageInstaller` keeps app data and `Android/data`.
 
@@ -360,7 +378,7 @@ Updates tab is `ui/UpdatesScreen.kt`; the job is `tasks/GameTaskManager.kt`.
   headset" with progress while the file is read once (note how long it takes per gigabyte); a later update
   of the same file does not hash it again (the result is remembered). Without a `sha256`, name and size
   decide and no hashing happens.
-- **Code:** `update/UpdatePlanner.kt:106-150`, `tasks/GameTaskManager.kt:1050-1210` (`downloadAll`,
+- **Code:** `update/UpdatePlanner.kt:107-157`, `tasks/GameTaskManager.kt:1096-1270` (`downloadAll`,
   `checkInPlace`), `update/InstallRecordStore.kt`.
 
 ### C7. Renamed game data: placed first, old removed last
@@ -370,8 +388,8 @@ Updates tab is `ui/UpdatesScreen.kt`; the job is `tasks/GameTaskManager.kt`.
 - **Expect:** at the prompt both files are there; after `Done` only the new one. After declining, both are
   still there, the task says "You closed the install prompt. Nothing changed.", and the installed (old)
   game still starts.
-- **Code:** `tasks/GameTaskManager.kt:1225-1328,1356-1411,1509-1517` (`installAll`, `finish`, `removeSuperfluous`),
-  `update/UpdatePlanner.kt:244-260`, `install/ObbInstaller.kt:54-59` (`deleteFile`).
+- **Code:** `tasks/GameTaskManager.kt:1285-1388,1420-1475,1579-1587` (`installAll`, `finish`, `removeSuperfluous`),
+  `update/UpdatePlanner.kt:257-273`, `install/ObbInstaller.kt:54-59` (`deleteFile`).
 
 ### C8. A wrong file is blocked before the prompt
 - **Do:** (a) put an APK of the same package signed with a **different key** in the catalog with a higher
@@ -382,7 +400,7 @@ Updates tab is `ui/UpdatesScreen.kt`; the job is `tasks/GameTaskManager.kt`.
   installed game and its saves untouched. None of the texts tells you to uninstall. The row shows "Check
   again" (not "Try again") and "Update all" leaves it out with a notice.
 - **Code:** `update/ApkCheck.kt:61-105`, `install/AndroidPackageFacts.kt:26-40,62-82`,
-  `tasks/GameTaskManager.kt:894-912`, `update/Updates.kt:37-53`. **Assumptions:** `getPackageArchiveInfo`
+  `tasks/GameTaskManager.kt:940-958`, `update/Updates.kt:37-53`. **Assumptions:** `getPackageArchiveInfo`
   with `GET_SIGNING_CERTIFICATES` verifies and reads the signer of a downloaded file on this headset.
 
 ### C9. How long reading a large APK takes
@@ -391,7 +409,7 @@ Updates tab is `ui/UpdatesScreen.kt`; the job is `tasks/GameTaskManager.kt`.
 - **Expect:** it finishes; write down how long. Reading and verifying the whole file may take a while on a
   big APK, and Pause during it must stop it. Do the same for the "Handing the game to Android" step: its bar
   should move with the copied bytes.
-- **Code:** `install/AndroidPackageFacts.kt:26-40`, `tasks/GameTaskManager.kt:896-903` (`runInterruptible`),
+- **Code:** `install/AndroidPackageFacts.kt:26-40`, `tasks/GameTaskManager.kt:942-949` (`runInterruptible`),
   `install/ApkInstaller.kt:205-262`.
 
 ### C10. A game installed by another app
@@ -407,7 +425,7 @@ Updates tab is `ui/UpdatesScreen.kt`; the job is `tasks/GameTaskManager.kt`.
 - **Expect:** a message that your library lists a different version, the earlier download is deleted, and
   Storage no longer lists its folder; downloading again starts clean. A restart with a leftover folder
   from before the update feature existed also deletes it with a message.
-- **Code:** `tasks/GameTaskManager.kt:444-590,703-726`, `update/DownloadFolderRecord.kt:66-67`.
+- **Code:** `tasks/GameTaskManager.kt:489-636,745-768`, `update/DownloadFolderRecord.kt:66-67`.
 
 ### C12. If Android itself refuses
 - **Do:** if any update ends with a failure text that came from the system after the prompt, copy it.
@@ -431,7 +449,7 @@ Updates tab is `ui/UpdatesScreen.kt`; the job is `tasks/GameTaskManager.kt`.
   decline, Delete download removes the new file only if Android's `lastUpdateTime` of the package is
   earlier than the file's modified time (C21 checks that it moves); if the APK did go in, the file is
   kept as the game's.
-- **Code:** `update/PendingGameData.kt:83-140` (`resolveAbandoned`), `tasks/GameTaskManager.kt:1547-1650`
+- **Code:** `update/PendingGameData.kt:83-137` (`resolveAbandoned`), `tasks/GameTaskManager.kt:1617-1720`
   (`cleanUpPending`, `installedUpdatedAt`, `sweepPending`; `cancel` and `abandonUpdate`), `install/ObbInstaller.kt:54-59`.
   **Assumption:** a file written into `Android/obb` keeps its size and modified time as recorded (the code
   deletes only a file exactly as placed); `lastModified` on that file system is stable.
@@ -450,7 +468,7 @@ Updates tab is `ui/UpdatesScreen.kt`; the job is `tasks/GameTaskManager.kt`.
   Stop while waiting for another install did not touch the other game. (f): the button says "Stopping…"
   and the detail covers both cases: "Stopping. If Android already has the app, QuestShelf asks it to drop
   the install and waits for its answer: the install may still finish." (c): the status line becomes
-  "Stopping: waiting for Android's answer", the button "Waiting for Android…", and the detail
+  "Stopping: waiting for Android's answer" (the library card and the rail say "Waiting for Android's answer"), the button "Waiting for Android…", and the detail
   "QuestShelf asks Android to drop the install and waits for its answer. The install may still finish:
   if the system prompt is still open, confirming it installs the game." QuestShelf **waits for Android's
   real answer**; it does not decide for Android. Write down: whether the system prompt closes (unknown),
@@ -462,8 +480,8 @@ Updates tab is `ui/UpdatesScreen.kt`; the job is `tasks/GameTaskManager.kt`.
   stopped", not "You closed the install prompt". While it says "Stopping…" or "Waiting for Android…"
   the Delete button is not offered and nothing is deleted. Pause during a download or while the downloaded
   app is checked says "Pausing…" and "Pausing. What is downloaded is kept."
-- **Code:** `tasks/GameTaskManager.kt:343-378` (`pause`), `:80-143` (`JobGate`), `:309-313` (`stopJob`),
-  `:1286-1312` (what the install does with Android's answer), `ui/TaskText.kt:128-155` (`STOP_PROMPT_LINE`,
+- **Code:** `tasks/GameTaskManager.kt:364-399` (`pause`), `:80-143` (`JobGate`), `:309-313` (`stopJob`),
+  `:1286-1312` (what the install does with Android's answer), `ui/TaskText.kt:131-157` (`STOP_PROMPT_LINE`,
   `stoppingDetail`, `stopButtonLabel`), `tasks/TaskState.kt:191-201` (`canStop`, `stopsBeforeInstall`),
   `install/ApkInstaller.kt:137-174,206-264` (`commit`, the abandon request: what `abandonSession` does to
   a committed install and to an open prompt is **unknown**; a PC test faked it).
@@ -522,9 +540,9 @@ Updates tab is `ui/UpdatesScreen.kt`; the job is `tasks/GameTaskManager.kt`.
   game right now (or has just finished), so its game data is in use and nothing was deleted; after the
   next scan lists the game it is installed anyway.
 - **Code:** `tasks/JobMessages.kt:110-160` (`DeleteRefusal`, `deleteRefusal`, `deleteRefusedReason`,
-  `deleteRefusedText`), `GameTaskManager.cancel` and `deleteDownloadFolder`, `GameTaskManager.kt:1547-1566`
+  `deleteRefusedText`), `GameTaskManager.cancel` and `deleteDownloadFolder`, `GameTaskManager.kt:1617-1636`
   (`cleanUpPending` and `hasOpenInstall`), `:424` (`isUsingGameData`), `install/ApkInstaller.kt:176-182`,
-  `storage/StorageRepository.kt:150-175`, `ui/StorageText.kt:62-103` (`folderOffer`),
+  `storage/StorageRepository.kt:155-180`, `ui/StorageText.kt:62-103` (`folderOffer`),
   `ui/StorageScreen.kt:516-546`, `ui/Common.kt:420-421,522-545`.
 
 ### C18. A file on the server whose size is not the catalog's size
@@ -545,7 +563,7 @@ Updates tab is `ui/UpdatesScreen.kt`; the job is `tasks/GameTaskManager.kt`.
   <title> points to the right address ...", and 401 or 403 "The server would not send <file> ..."; both
   fail at once. Fix the catalog's `size` and the download works.
 - **Code:** `download/FileDownloader.kt:93-96,256-330,364` (`receive`, `mismatch`), `:216-249` (`fetch`),
-  `tasks/JobMessages.kt:36` (`downloadFailure`), `tasks/GameTaskManager.kt:1127-1157`.
+  `tasks/JobMessages.kt:36` (`downloadFailure`), `tasks/GameTaskManager.kt:1110-1217`.
   **Assumption:** the server sends `Content-Length` or chunked answers the way the PC tests simulate.
 
 ### C19. A newer entry that would put game data into a game installed another way
@@ -561,14 +579,14 @@ Updates tab is `ui/UpdatesScreen.kt`; the job is `tasks/GameTaskManager.kt`.
   the game's page shows the reason. Pressing the button on the page ends at once as Failed, with the
   reason, "Check again" and nothing downloaded; `adb shell ls -l /sdcard/Android/obb/<package>` is the same
   before and after; no text tells you to uninstall. (b): a job whose APK is the build already installed (so no APK is handed to Android) ends
-  the same way: refused, with a reason that says that build is installed and QuestShelf did not install
-  it, nothing changed. The Updates tab shows nothing for it (the entry is not newer). (c): the entry is offered, the data is downloaded
+  the same way: refused, with a reason that says that build is already installed and that QuestShelf has no record that it
+  installed that build, nothing changed. The Updates tab shows nothing for it (the entry is not newer). (c): the entry is offered, the data is downloaded
   and placed, and the task says Done; note whether the Updates tab still offers it afterwards (the
   installed app's version code does not change when only data is placed). Also check what a headset
   names as the installer for each way of installing (see C21): a game QuestShelf installed but that Android
   reports as installed by another package is refused as if it came from elsewhere.
-- **Code:** `update/UpdatePlanner.kt:166-230` (`installedByAnother`, `installedByQuestShelf`,
-  `gameDataRefusal`), `update/UpdateCenter.kt:62-92`, `tasks/GameTaskManager.kt:766-800,1007-1010,1253-1256`,
+- **Code:** `update/UpdatePlanner.kt:168-245` (`installedByAnother`, `installedByQuestShelf`,
+  `gameDataRefusal`), `update/UpdateCenter.kt:62-92`, `tasks/GameTaskManager.kt:809-844,1053-1056,1313-1316`,
   `ui/UpdatesScreen.kt:191-228`, `ui/ScreenText.kt:176-205`, `ui/Common.kt:152-190`.
   **Assumption:** the install record's version code equals what `getInstalledPackages` reports for a
   game QuestShelf installed.
@@ -602,18 +620,20 @@ Updates tab is `ui/UpdatesScreen.kt`; the job is `tasks/GameTaskManager.kt`.
   a PC (`adb install -r`), and check `adb shell dumpsys package <package> | findstr lastUpdateTime`
   before and after. (c) Put game data in `Android/obb` by moving a file and check that its modified time
   (`adb shell ls -l`) is the same as before the move (a rename or a copy that keeps the time).
-- **Expect:** (a) QuestShelf's own installs name `dev.questshelf`, store and PC installs name something
-  else or nothing (no installer named is **not** counted as another installer; a named other package is).
-  Write down exactly what each way reports; `installedByAnother` and the "installed elsewhere" note
+- **Expect:** (a) QuestShelf's own installs name `dev.questshelf` (seen on the Quest 3 for `org.fossify.clock`
+  and `org.fossify.notes`, on the `02dc1cb` build) and an adb-installed package names nothing (seen:
+  `installerPackageName=null` for `dev.questshelf`); a store install is not seen yet and is expected to name
+  something else (no installer named is **not** counted as another installer; a named other package is).
+  Write down exactly what a store install and a PC/SideQuest install report; `installedByAnother` and the "installed elsewhere" note
   depend on it. (b) `lastUpdateTime` changes when the same version is installed over itself, and it
   is later than the modified time of any game data placed before. (c) a moved OBB keeps the modified time
   it was written with; if it changes, "exactly as placed" never matches again and an abandoned update's
   data is simply left alone (safe, but never cleaned).
-- **Code:** `update/UpdatePlanner.kt:166-190` (`installedByAnother`, `installedByQuestShelf`),
-  `install/AndroidPackageFacts.kt:41-70` (`installed`, `installerOf`), `update/PendingGameData.kt:83-140`
-  (`resolveAbandoned`), `tasks/GameTaskManager.kt:1616-1631` (`installedUpdatedAt`),
+- **Code:** `update/UpdatePlanner.kt:168-198` (`installedByAnother`, `installedByQuestShelf`),
+  `install/AndroidPackageFacts.kt:41-70` (`installed`, `installerOf`), `update/PendingGameData.kt:83-137`
+  (`resolveAbandoned`), `tasks/GameTaskManager.kt:1686-1701` (`installedUpdatedAt`),
   `install/ObbInstaller.kt:79-137`. **Assumptions:** `getInstallSourceInfo` names the installer as above;
-  `lastUpdateTime` moves on an accepted same-version install; a rename or a copy keeps the modified time.
+  `lastUpdateTime` moves on an accepted same-version install (the record's `installedAt` is compared with it, so also a reinstall from elsewhere after QuestShelf's install is noticed); a rename or a copy keeps the modified time.
 
 ## Part D: the interface that says what is happening
 
@@ -638,8 +658,8 @@ Every step here is unverified, and most can only be judged on the headset. The p
   do not start over when you change page and come back. Note whether the prompt ever appears **behind**
   the QuestShelf panel, how long the state stays after you confirm (there is no signal for the confirm),
   and whether Stop install closes the prompt or leaves it open (see C14).
-- **Code:** `ui/TaskText.kt:318-340` (`HandingOver`, `Installing`), `:63-80` (`PROMPT_HINT_AFTER_MS` and the two details),
-  `install/ApkInstaller.kt:280-318`, `tasks/GameTaskManager.kt:1273-1291`.
+- **Code:** `ui/TaskText.kt:321-343` (`HandingOver`, `Installing`), `:63-80` (`PROMPT_HINT_AFTER_MS` and the two details),
+  `install/ApkInstaller.kt:283-321`, `tasks/GameTaskManager.kt:1333-1351`.
 
 ### D3. Legibility at arm's length
 - **Do:** read the Library, Downloads, Updates and Storage pages at normal distance with the headset on.
@@ -665,8 +685,8 @@ Every step here is unverified, and most can only be judged on the headset. The p
   While a finished file is checked the bar stays on the whole download (it does not drop back to 0 for each
   file) and the words follow the file being read.
   Note any step whose bar stays still (the bar is only as good as the byte count reaching it).
-- **Code:** `download/FileDownloader.kt:133-153`, `tasks/GameTaskManager.kt:1093-1108,1175-1210,1273-1291,1418-1506`,
-  `install/ApkInstaller.kt:137-174,206-264`, `install/ObbInstaller.kt:79-137`, `ui/TaskText.kt:92-93,400-408`.
+- **Code:** `download/FileDownloader.kt:133-153`, `tasks/GameTaskManager.kt:1143-1158,1235-1270,1333-1351,1488-1576`,
+  `install/ApkInstaller.kt:137-174,206-264`, `install/ObbInstaller.kt:79-137`, `ui/TaskText.kt:92-93,411-419`.
 
 ### D6. The stall threshold and the retry countdown on real Wi-Fi
 - **Do:** start a download and switch the PC server or the Wi-Fi off for 10 seconds, then on; later for a
@@ -677,7 +697,7 @@ Every step here is unverified, and most can only be judged on the headset. The p
   with no byte, or five attempts that do not get further than the furthest point reached before, it fails
   with a plain sentence about the server or the connection, not a raw error (it must not retry for ever). Note whether 5 s is too eager or too
   slow on your Wi-Fi.
-- **Code:** `tasks/GameTaskManager.kt:1058-1175` (`STALL_AFTER_MS` `:1785`), `ui/TaskText.kt:238-268`.
+- **Code:** `tasks/GameTaskManager.kt:1104-1235` (`STALL_AFTER_MS` `:1785`), `ui/TaskText.kt:241-271`.
 
 ### D7. The notice bar and the waiting-downloads notice
 - **Do:** make several notices appear (finish a download while on another tab; fail an uninstall; press
@@ -691,7 +711,7 @@ Every step here is unverified, and most can only be judged on the headset. The p
   finish. <first sentence of the reason>. The Downloads page has the details." (no second colon; with an
   Open Downloads button, and an Open Storage button when the reason is lack of space). A delete, an
   uninstall, an archive and a failure never get a playful line.
-- **Code:** `ui/AppRoot.kt:106-134,324-364`, `tasks/GameTaskManager.kt:1728-1744`, `ui/TaskText.kt:479-524`.
+- **Code:** `ui/AppRoot.kt:106-134,324-364`, `tasks/GameTaskManager.kt:1805-1821`, `ui/TaskText.kt:490-535`.
 
 ### D8. Does the app drop out of the list mid-archive, and does the placeholder row appear?
 - **Do:** archive a game (B7) and watch the Storage page from the start of the archive.
@@ -700,7 +720,7 @@ Every step here is unverified, and most can only be judged on the headset. The p
   the activity indicator shows the step on every page. If the row never leaves the list, the same text
   shows on the app's own row. Note which happened.
 - **Code:** `ui/StorageScreen.kt:202-204,353-357,871-880`, `archive/ArchiveManager.kt:153-156`,
-  `archive/ArchiveText.kt:176-207`. **Assumption:** `pm uninstall -k` sends the package-removed broadcast
+  `archive/ArchiveText.kt:223-251`. **Assumption:** `pm uninstall -k` sends the package-removed broadcast
   (unknown); the audit could not judge it.
 
 ### D9. The playful lines and the switch
@@ -747,6 +767,9 @@ Write down what you see for each; they decide whether the corresponding text or 
   Downloads badge, the count in the Downloads page's header ("1 to confirm, 1 downloading, 1 failed") and
   the indicator's "N jobs" agree (paused downloads and failed ones are counted; finished ones are not).
   The header's "left" and time estimate count only running and waiting downloads. Pressing the indicator
-  opens Downloads. After you answer the prompt it goes back to "Working".
-- **Code:** `ui/TaskText.kt:527-600` (`Activity`, `activitySummary`), `ui/TaskCounts.kt:40-124`
-  (`taskGroup`, `taskCounts`, `downloadsHeader`), `ui/AppRoot.kt:89-91,235-318`.
+  opens Downloads. After you answer the prompt it goes back to "Working". With the prompt open, press Stop install:
+  the game is then no longer one to confirm: the indicator does not say "Needs you" for it, the card and
+  the indicator say "Waiting for Android's answer", it is counted with the installs in the header, and the
+  Downloads page sorts it with the running ones, not at the top.
+- **Code:** `ui/TaskText.kt:538-611` (`Activity`, `activitySummary`), `ui/TaskCounts.kt:40-135`
+  (`taskGroup`, `stopWaitsForAndroid`, `taskCounts`, `downloadsHeader`), `ui/TaskText.kt:128,378`, `ui/DownloadsScreen.kt:50`, `ui/AppRoot.kt:89-91,235-318`.
