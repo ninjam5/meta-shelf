@@ -103,8 +103,7 @@ class QuipsTest {
         assertEquals(QuipSituation.CheckingApp, quipFor(TaskState.Checking(0, -1, CheckKind.App)))
         assertEquals(QuipSituation.Downloading, quipFor(TaskState.Downloading(1, 2, 5L * 1024 * 1024)))
         assertEquals(QuipSituation.SlowDownload, quipFor(TaskState.Downloading(1, 2, 1000)))
-        assertEquals(QuipSituation.SlowDownload, quipFor(TaskState.Downloading(1, 2, 0, stalled = true)))
-        assertEquals(QuipSituation.Retrying, quipFor(TaskState.Downloading(1, 2, 0, retry = Retry(1, 5, 0))))
+        assertEquals(QuipSituation.GettingReady, quipFor(TaskState.Preparing(PrepStep.Planning)))
         assertEquals(QuipSituation.Verifying, quipFor(TaskState.Verifying(1, 2, "a")))
         assertEquals(QuipSituation.HandingOver, quipFor(TaskState.HandingOver(1, 2)))
         assertEquals(QuipSituation.WaitingForInstall, quipFor(TaskState.WaitingForInstall("x")))
@@ -125,5 +124,99 @@ class QuipsTest {
         val board = dev.questshelf.NoticeBoard()
         board.post("Could not delete", NoticeKind.Problem, cheer = Cheer.Freed)
         assertNull(board.pending.value.single().cheer)
+    }
+
+    // ---- F19: job kind, deleting steps, retries and delete notices stay plain ----
+
+    /** One state of every kind a job passes through while it works. */
+    private val workingStates = listOf(
+        TaskState.Preparing(PrepStep.CheckingInstalled),
+        TaskState.Preparing(PrepStep.Planning),
+        TaskState.WaitingForDownload("x", 1),
+        TaskState.Checking(1, 2, CheckKind.GameData),
+        TaskState.Checking(0, -1, CheckKind.App),
+        TaskState.Downloading(1, 2, 5L * 1024 * 1024),
+        TaskState.Downloading(1, 2, 1000),
+        TaskState.Verifying(1, 2, "a"),
+        TaskState.WaitingForInstall("x"),
+        TaskState.HandingOver(1, 2),
+        TaskState.PlacingData(1, 1, 1, 2),
+        TaskState.Finishing(FinishStep.ConfirmingInstall),
+    )
+
+    @Test
+    fun aRestoreOfAnArchivedGameIsPlainInEveryState() {
+        for (state in workingStates) {
+            val task = GameTask(game, state, job = dev.questshelf.tasks.JobKind.Restore)
+            assertNull("restore in $state", quipSituationFor(task))
+        }
+    }
+
+    @Test
+    fun aGameWithAnArchiveRecordIsPlainWhateverItsJobSays() {
+        // Before the job has scanned, its kind is not known and says Install: the record decides.
+        for (job in dev.questshelf.tasks.JobKind.entries) {
+            for (state in workingStates) {
+                assertNull("$job in $state", quipSituationFor(GameTask(game, state, job = job), archived = true))
+            }
+        }
+        // The same states without a record and as an install do get their lines (the list above is not all plain).
+        assertTrue(workingStates.count { quipFor(it) != null } >= 10)
+    }
+
+    @Test
+    fun deletingStepsAreNeverJokedAbout() {
+        // Deleting the downloaded files, and deleting an old download of another version.
+        assertNull(quipFor(TaskState.Finishing(FinishStep.CleaningUp)))
+        assertNull(quipFor(TaskState.Preparing(PrepStep.ClearingOldDownload)))
+    }
+
+    @Test
+    fun aDroppedConnectionOrAStalledServerIsAProblemAndStaysPlain() {
+        assertNull(quipFor(TaskState.Downloading(1, 2, 0, retry = Retry(1, 5, 0))))
+        assertNull(quipFor(TaskState.Downloading(1, 2, 0, stalled = true)))
+    }
+
+    @Test
+    fun aNoticeAboutADeleteNeverCarriesAPlayfulLineWhateverTheCallerPasses() {
+        // The Storage page posts "Deleted the download of X" as good news with the Freed cheer.
+        assertNull(noticeQuip(Notice(1, "Deleted the download of Echo Caverns: 1.2 GB freed.", NoticeKind.Success, cheer = Cheer.Freed)))
+        val board = dev.questshelf.NoticeBoard()
+        board.post("Deleted the download of Echo Caverns: 1.2 GB freed.", NoticeKind.Success, cheer = Cheer.Freed)
+        assertNull(noticeQuip(board.pending.value.single()))
+    }
+
+    // ---- F28: the rotation carries on, and a speed change waits for it ----
+
+    @Test
+    fun theRotationSlotComesFromTheClockSoOpeningAPageAgainCarriesOn() {
+        assertEquals(0L, quipSlot(123_456, 0))
+        assertEquals(15L, quipSlot(15 * 8_000 + 10, 8_000))
+        assertEquals(16L, quipSlot(16 * 8_000, 8_000))
+    }
+
+    @Test
+    fun aSwitchBetweenNormalAndSlowDownloadLinesWaitsForTheNextSlot() {
+        val down = QuipSituation.Downloading
+        val slow = QuipSituation.SlowDownload
+        assertEquals(down, quipSituationToShow(shown = down, shownSlot = 4, wanted = slow, slot = 4))
+        assertEquals(slow, quipSituationToShow(shown = down, shownSlot = 4, wanted = slow, slot = 5))
+        // Any other change shows at once, and the end of a wait ends the line at once.
+        assertEquals(QuipSituation.Verifying, quipSituationToShow(shown = down, shownSlot = 4, wanted = QuipSituation.Verifying, slot = 4))
+        assertNull(quipSituationToShow(shown = down, shownSlot = 4, wanted = null, slot = 4))
+        assertEquals(down, quipSituationToShow(shown = null, shownSlot = 0, wanted = down, slot = 4))
+    }
+
+    @Test
+    fun noLineContradictsThePlainLineAboveIt() {
+        // "(2nd in line)" above "Next up"; several waiting installs above "next in the install line";
+        // "making sure Android lists the new version" above tidying up boxes; a demo or web catalog
+        // above "Your PC".
+        assertTrue(QuipSituation.WaitingForDownload.lines.none { it.contains("Next up", ignoreCase = true) })
+        assertTrue(QuipSituation.WaitingForInstall.lines.none { it.contains("next in", ignoreCase = true) })
+        assertTrue(QuipSituation.Finishing.lines.none { it.contains("Tidying") || it.contains("recycling") })
+        assertTrue(QuipSituation.LoadingLibrary.lines.none { it.contains("PC") })
+        // Getting ready also covers clearing an old download: no line about making room.
+        assertTrue(QuipSituation.GettingReady.lines.none { it.contains("room", ignoreCase = true) || it.contains("Clearing", ignoreCase = true) })
     }
 }

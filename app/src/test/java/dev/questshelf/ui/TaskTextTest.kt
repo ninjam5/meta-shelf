@@ -1,9 +1,11 @@
 package dev.questshelf.ui
 
+import dev.questshelf.NoticeAction
 import dev.questshelf.archive.ArchiveProgress
 import dev.questshelf.archive.ArchiveWork
 import dev.questshelf.data.Game
 import dev.questshelf.tasks.CheckKind
+import dev.questshelf.tasks.FailureKind
 import dev.questshelf.tasks.FinishStep
 import dev.questshelf.tasks.GameTask
 import dev.questshelf.tasks.JobKind
@@ -113,10 +115,10 @@ class TaskTextTest {
     fun thePromptIsPlainAndAfterAWhileSaysHowToFindIt() {
         val early = taskStatus(task(TaskState.Installing), now = 0, inStateMs = 2_000)
         assertEquals("Confirm the install in the system prompt", early.line)
-        assertNull(early.detail)
+        assertNull(early.quip)
         val late = taskStatus(task(TaskState.Installing), now = 0, inStateMs = PROMPT_HINT_AFTER_MS)
-        assertTrue(late.detail!!.contains("Can't see it?"))
-        assertTrue(late.detail!!.contains("the download is kept"))
+        assertTrue(late.detail!!.contains("No prompt in view?"))
+        assertNull(late.quip)
     }
 
     @Test
@@ -145,9 +147,36 @@ class TaskTextTest {
 
     @Test
     fun doneSaysWhatHappened() {
-        assertEquals("Installed", taskStatus(task(TaskState.Done), 0).line)
-        assertEquals("Updated to 2.1", taskStatus(task(TaskState.Done, job = JobKind.Update), 0).line)
-        assertEquals(Tone.Good, taskStatus(task(TaskState.Done), 0).tone)
+        val installed = 210L
+        val echo = game.copy(versionCode = installed)
+        fun done(job: JobKind) = GameTask(echo, TaskState.Done, job = job)
+        assertEquals("Installed", taskStatus(done(JobKind.Install), 0, installedVersion = installed).line)
+        assertEquals("Installed", taskStatus(done(JobKind.Restore), 0, installedVersion = installed).line)
+        assertEquals("Updated to 2.1", taskStatus(done(JobKind.Update), 0, installedVersion = installed).line)
+        assertEquals(Tone.Good, taskStatus(done(JobKind.Install), 0, installedVersion = installed).tone)
+    }
+
+    // ---- F5: a finished task never claims what the installed list does not show ----
+
+    @Test
+    fun aFinishedTaskSaysInstalledOnlyWhileTheListShowsThatVersion() {
+        val echo = game.copy(versionCode = 210)
+        for (job in JobKind.entries) {
+            val done = GameTask(echo, TaskState.Done, job = job)
+            val gone = taskStatus(done, 0, installedVersion = null)
+            assertEquals("Finished earlier. Not installed now", gone.line)
+            assertEquals(Tone.Muted, gone.tone)
+            val other = taskStatus(done, 0, installedVersion = 200)
+            assertEquals("Finished earlier. Another version is installed now", other.line)
+            for (status in listOf(gone, other)) {
+                assertFalse(status.line, status.line.contains("Installed") || status.line.contains("Updated"))
+            }
+        }
+        // Without a version code in the catalog, being listed is what counts.
+        assertTrue(finishStillTrue(game.copy(versionCode = 0), 5))
+        assertFalse(finishStillTrue(game.copy(versionCode = 0), null))
+        assertTrue(finishStillTrue(echo, 210))
+        assertFalse(finishStillTrue(echo, 211))
     }
 
     // ---- paused, ready ----
@@ -182,11 +211,14 @@ class TaskTextTest {
     fun aJobSaysWhichStepItIsOn() {
         val steps = listOf(JobStep.CheckData, JobStep.Download, JobStep.CheckApp, JobStep.Install, JobStep.Finish)
         val status = taskStatus(task(TaskState.Downloading(1, 2, 0), steps), 0)
-        assertTrue(status.detail!!, status.detail!!.startsWith("Step 2 of 5: downloading"))
-        assertTrue(taskStatus(task(TaskState.Installing, steps), 0).detail!!.startsWith("Step 4 of 5: installing"))
+        assertEquals("Step 2 of 5: downloading", status.step)
+        val prompt = taskStatus(task(TaskState.Installing, steps), 0)
+        assertEquals("Step 4 of 5: installing", prompt.step)
+        // The step is its own line: the details stay as they are.
+        assertEquals(PROMPT_DETAIL, prompt.detail)
         // Before the steps are known, or outside them, nothing is claimed.
-        assertNull(taskStatus(task(TaskState.Downloading(1, 2, 0)), 0).detail)
-        assertNull(taskStatus(task(TaskState.Preparing(PrepStep.Planning), steps), 0).detail)
+        assertNull(taskStatus(task(TaskState.Downloading(1, 2, 0)), 0).step)
+        assertNull(taskStatus(task(TaskState.Preparing(PrepStep.Planning), steps), 0).step)
     }
 
     @Test
@@ -251,7 +283,9 @@ class TaskTextTest {
         val failed = outcomeNotice(task(TaskState.Failed("The download kept failing: refused. Try later")), busy, false)!!
         assertFalse(failed.success)
         assertNull(failed.cheer)
-        assertTrue(failed.message, failed.message.startsWith("Echo Caverns did not finish: The download kept failing: refused."))
+        assertEquals(dev.questshelf.NoticeAction.OpenDownloads, failed.action)
+        assertEquals("Echo Caverns did not finish. The download kept failing: refused. The Downloads page has the details.", failed.message)
+        assertNull(installed.action)
         // A restore is about an archived game's saves: plain, no playful line (rule 10).
         val restored = outcomeNotice(task(TaskState.Done, job = JobKind.Restore), busy, false)!!
         assertEquals("Echo Caverns is installed again.", restored.message)
@@ -282,8 +316,10 @@ class TaskTextTest {
 
         val both = activitySummary(listOf(running, failed), emptyList())!!
         assertEquals("Working", both.headline)
+        assertEquals("2 jobs", both.jobsText)
         assertEquals("1 failed", both.failedText)
         assertTrue(both.failed)
+        assertNull(work.jobsText)
 
         val onlyFailed = activitySummary(listOf(failed), emptyList())!!
         assertEquals("1 failed", onlyFailed.headline)
@@ -298,8 +334,198 @@ class TaskTextTest {
         val other = Game(id = "orbit", title = "Orbit Golf", packageName = "com.tinyplanet.orbit")
         val summary = activitySummary(listOf(GameTask(other, TaskState.Downloading(1, 2, 3)), GameTask(game, TaskState.Installing)), emptyList())!!
         assertEquals("Echo Caverns", summary.title)
-        assertEquals("Confirm install", summary.status)
-        assertEquals("2 jobs", summary.headline)
+        assertEquals("Confirm the install", summary.status)
+        assertEquals("Needs you", summary.headline)
+        assertEquals("2 jobs", summary.jobsText)
+        assertTrue(summary.needsYou)
+    }
+
+    // ---- F7: the prompt's wording does not outlive the prompt or push Stop ----
+
+    @Test
+    fun thePromptSaysWhatHappensOnceConfirmedAndNeverPushesStop() {
+        val early = taskStatus(task(TaskState.Installing), now = 0, inStateMs = 2_000)
+        assertTrue(early.detail!!, early.detail!!.contains("Once you confirm, Android installs it"))
+        val late = taskStatus(task(TaskState.Installing), now = 0, inStateMs = PROMPT_HINT_AFTER_MS)
+        assertTrue(late.detail!!, late.detail!!.contains("behind this window"))
+        assertTrue(late.detail!!, late.detail!!.contains("large games take a while"))
+        for (status in listOf(early, late)) assertFalse(status.detail!!, status.detail!!.contains("Stop"))
+    }
+
+    // ---- F20: the failure notice wraps the message once, plainly ----
+
+    @Test
+    fun aFailureNoticeHasNoSecondColonAndNoCapitalAfterAColon() {
+        val busy = TaskState.Downloading(1, 2, 0)
+        // The wrapper adds a sentence of its own, never a colon: the message's own words follow a full stop.
+        val plain = outcomeNotice(task(TaskState.Failed("Can't reach 192.168.1.20. Is the PC server running?")), busy, false)!!
+        assertEquals("Echo Caverns did not finish. Can't reach 192.168.1.20. The Downloads page has the details.", plain.message)
+        assertFalse(plain.message, plain.message.contains(":"))
+        // A message with a colon of its own keeps exactly that one.
+        val raw = "The download kept failing: The server answered 503 for notes.apk"
+        val notice = outcomeNotice(task(TaskState.Failed(raw)), busy, false)!!
+        assertEquals(
+            "Echo Caverns did not finish. The download kept failing: The server answered 503 for notes.apk. " +
+                "The Downloads page has the details.",
+            notice.message,
+        )
+        assertEquals(1, notice.message.count { it == ':' })
+        // A message that ends with a full stop does not get a second one.
+        val space = outcomeNotice(task(TaskState.Failed("Not enough storage.")), busy, false)!!
+        assertFalse(space.message, space.message.contains(".."))
+    }
+
+    // ---- F22: the indicator says when the user is needed ----
+
+    @Test
+    fun theActivityIndicatorSaysNeedsYouForThePromptAndForAReadyDownload() {
+        val prompt = activitySummary(listOf(GameTask(game, TaskState.Installing)), emptyList())!!
+        assertEquals("Needs you", prompt.headline)
+        assertFalse("no spinner while the user is needed", prompt.working)
+        val ready = activitySummary(listOf(GameTask(game, TaskState.ReadyToInstall())), emptyList())!!
+        assertEquals("Needs you", ready.headline)
+        assertFalse(ready.working)
+    }
+
+    @Test
+    fun aFailureForLackOfSpacePointsToStorage() {
+        val busy = TaskState.Downloading(1, 2, 0)
+        val notice = outcomeNotice(task(TaskState.Failed("Not enough space. Free 1.3 GB.", kind = FailureKind.NotEnoughSpace)), busy, false)!!
+        assertEquals(NoticeAction.OpenStorage, notice.action)
+        assertEquals("Echo Caverns did not finish. Not enough space. The Storage page shows what uses the space.", notice.message)
+    }
+
+    @Test
+    fun aLongReasonIsCutAtAWord() {
+        val long = "The server " + "kept saying something very long ".repeat(8)
+        val text = failureNoticeText("Echo Caverns", TaskState.Failed(long))
+        val reason = text.removePrefix("Echo Caverns did not finish. ").removeSuffix(" The Downloads page has the details.")
+        assertTrue(reason, reason.endsWith("…"))
+        assertTrue(reason, reason.length <= 121)
+        assertFalse(reason, reason.endsWith(" …"))
+        // An empty message still gives a sentence that says where to look.
+        assertEquals("Echo Caverns did not finish. The Downloads page has the details.", failureNoticeText("Echo Caverns", TaskState.Failed("")))
+    }
+
+    // ---- F8: one count, one header ----
+
+    private fun other(id: String, size: Long = 0) = Game(id = id, title = id, packageName = "com.example.$id", apks = listOf(dev.questshelf.data.RemoteFile(url = "http://h/$id.apk", name = "$id.apk", size = size)))
+
+    @Test
+    fun everyTaskButAFinishedOneIsCountedOnce() {
+        val tasks = listOf(
+            GameTask(other("a"), TaskState.Installing),
+            GameTask(other("b"), TaskState.Downloading(1, 2, 3)),
+            GameTask(other("c"), TaskState.Verifying(1, 2, "x")),
+            GameTask(other("d"), TaskState.WaitingForDownload("b", 1)),
+            GameTask(other("e"), TaskState.PlacingData(1, 1, 1, 2)),
+            GameTask(other("f"), TaskState.ReadyToInstall()),
+            GameTask(other("g"), TaskState.Failed("x")),
+            GameTask(other("h"), TaskState.Paused(1, 2)),
+            GameTask(other("i"), TaskState.Done),
+        )
+        val counts = taskCounts(tasks)
+        assertEquals(8, counts.total)
+        assertEquals(1, counts.failed)
+        assertEquals(
+            "1 to confirm, 2 downloading, 1 in line, 1 installing, 1 ready to install, 1 failed, 1 paused",
+            countsText(counts),
+        )
+        assertNull(countsText(taskCounts(listOf(GameTask(other("i"), TaskState.Done)))))
+        // The indicator counts the same jobs, plus archive work.
+        assertEquals("9 jobs", activitySummary(tasks, listOf(ArchiveProgress(ArchiveWork.Archiving, "Puzzle Rift", 2, 8)))!!.jobsText)
+        // Every state belongs to exactly one group.
+        for (state in tasks.map { it.state }) taskGroup(state)
+    }
+
+    @Test
+    fun timeLeftCoversOnlyRunningAndWaitingDownloads() {
+        val tasks = listOf(
+            GameTask(other("a"), TaskState.Downloading(100 * mb, 400 * mb, 10 * mb)),
+            GameTask(other("b"), TaskState.Paused(0, 200 * mb)),
+            GameTask(other("c"), TaskState.Done),
+        )
+        assertEquals("1 downloading, 1 paused  ·  300 MB left  ·  about 30 s", downloadsHeader(tasks, emptyMap()))
+        // A new download waiting its turn counts at its full size, as an upper bound.
+        val waiting = tasks + GameTask(other("d", size = 300 * mb), TaskState.WaitingForDownload("a", 1))
+        assertEquals("1 downloading, 1 in line, 1 paused  ·  up to 600 MB left  ·  up to about 1 min", downloadsHeader(waiting, emptyMap()))
+        // A waiting update downloads only what changed, which is not known yet: no amount is claimed.
+        val update = tasks + GameTask(other("e", size = 300 * mb), TaskState.WaitingForDownload("a", 1), job = JobKind.Update)
+        assertEquals("1 downloading, 1 in line, 1 paused", downloadsHeader(update, emptyMap()))
+        // Before its job has said so, an installed game waiting to download is an update too.
+        val installed = tasks + GameTask(other("f", size = 300 * mb), TaskState.Preparing(PrepStep.CheckingInstalled))
+        assertEquals("2 downloading, 1 paused", downloadsHeader(installed, mapOf("com.example.f" to 1L)))
+        assertNull(downloadsHeader(listOf(GameTask(other("c"), TaskState.Done)), emptyMap()))
+    }
+
+    // ---- F17, F25: the delete dialog ----
+
+    @Test
+    fun deleteIsOfferedOnlyBeforeTheInstallStarts() {
+        val allowed = listOf(
+            TaskState.Preparing(PrepStep.Planning), TaskState.WaitingForDownload("x", 1), TaskState.Downloading(1, 2, 3),
+            TaskState.Verifying(1, 2, "a"), TaskState.Checking(0, -1, CheckKind.App), TaskState.Paused(1, 2),
+            TaskState.ReadyToInstall(), TaskState.Failed("x"),
+        )
+        val refused = listOf(
+            TaskState.WaitingForInstall("x"), TaskState.HandingOver(1, 2), TaskState.Installing,
+            TaskState.PlacingData(1, 1, 1, 2), TaskState.Finishing(FinishStep.CleaningUp), TaskState.Done, null,
+        )
+        for (state in allowed) assertTrue("$state", deleteDownloadAllowed(state))
+        for (state in refused) assertFalse("$state", deleteDownloadAllowed(state))
+    }
+
+    @Test
+    fun theDeleteDialogsSafeButtonSaysWhatItKeepsDoing() {
+        assertEquals("Keep downloading", deleteDownloadKeepLabel(TaskState.Downloading(1, 2, 3)))
+        assertEquals("Keep downloading", deleteDownloadKeepLabel(TaskState.WaitingForDownload("x", 1)))
+        assertEquals("Keep downloading", deleteDownloadKeepLabel(TaskState.Verifying(1, 2, "a")))
+        assertEquals("Keep", deleteDownloadKeepLabel(TaskState.Paused(1, 2)))
+        assertEquals("Keep", deleteDownloadKeepLabel(TaskState.ReadyToInstall()))
+        assertEquals("Keep", deleteDownloadKeepLabel(TaskState.Failed("x")))
+    }
+
+    // ---- F24: when the end of a job is on screen ----
+
+    @Test
+    fun aFinishedUpdateIsAnnouncedOnTheUpdatesPage() {
+        val ids = setOf("echo")
+        assertFalse(outcomeOnScreen("echo", TaskState.Done, null, Tab.Updates, ids))
+        // A failed update keeps its row there.
+        assertTrue(outcomeOnScreen("echo", TaskState.Failed("x"), null, Tab.Updates, ids))
+        assertTrue(outcomeOnScreen("echo", TaskState.Done, null, Tab.Downloads, ids))
+        assertTrue(outcomeOnScreen("echo", TaskState.Done, "echo", null, ids))
+        assertFalse(outcomeOnScreen("echo", TaskState.Done, "other", null, ids))
+        assertFalse(outcomeOnScreen("echo", TaskState.Failed("x"), null, Tab.Library, ids))
+    }
+
+    // ---- the prompt hint's timer ----
+
+    @Test
+    fun theTimeAStateWasEnteredIsKeptUntilTheKindOfStateChanges() {
+        val times = TaskStateTimes()
+        assertEquals(1_000L, times.enteredAt("a", TaskState.Installing, 1_000))
+        assertEquals(1_000L, times.enteredAt("a", TaskState.Installing, 9_000))
+        assertEquals(2_000L, times.enteredAt("a", TaskState.Downloading(1, 2, 3), 2_000))
+        assertEquals(2_000L, times.enteredAt("a", TaskState.Downloading(5, 6, 7), 3_000))
+        times.keepOnly(emptySet())
+        assertEquals(4_000L, times.enteredAt("a", TaskState.Downloading(5, 6, 7), 4_000))
+    }
+
+    @Test
+    fun aPausedDownloadIsShownWhenNothingElseIs() {
+        val paused = activitySummary(listOf(GameTask(game, TaskState.Paused(1, 2, byUser = false))), emptyList())!!
+        assertEquals("Paused", paused.headline)
+        assertEquals("Stopped. Press Resume", paused.status)
+        assertFalse(paused.working)
+        assertNull(paused.jobsText)
+    }
+
+    // ---- one state, one word ----
+
+    @Test
+    fun theShortLabelUsesTheRowsWordForHandingOver() {
+        assertEquals("Handing over 25%", shortTaskLabel(TaskState.HandingOver(1, 4)))
     }
 
     @Test
@@ -307,7 +533,8 @@ class TaskTextTest {
         val summary = activitySummary(emptyList(), listOf(ArchiveProgress(ArchiveWork.Archiving, "Puzzle Rift", 6, 8)))!!
         assertEquals("Archiving", summary.headline)
         assertEquals("Step 6 of 8", summary.status)
-        assertEquals(0.75f, summary.fraction!!, 0.001f)
+        // Step 6 is running, not done: five of eight steps are finished.
+        assertEquals(5f / 8, summary.fraction!!, 0.001f)
         assertTrue(summary.opensStorage)
     }
 }

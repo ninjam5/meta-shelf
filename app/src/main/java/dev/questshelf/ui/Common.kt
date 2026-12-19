@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -22,6 +23,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -45,10 +47,13 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import dev.questshelf.AppServices
+import dev.questshelf.NoticeKind
 import dev.questshelf.archive.ArchivedApp
 import dev.questshelf.data.Game
+import dev.questshelf.install.InstallResult
 import dev.questshelf.launchReporting
 import dev.questshelf.uninstallProblem
+import dev.questshelf.uninstalledText
 import dev.questshelf.tasks.FailureKind
 import dev.questshelf.tasks.GameTask
 import dev.questshelf.tasks.JobKind
@@ -61,6 +66,7 @@ import androidx.compose.ui.platform.testTag
 import dev.questshelf.util.formatBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /** What the screens read and call. [dev.questshelf.AppContainer] in the app; prepared state in screenshot tests. */
@@ -328,17 +334,26 @@ fun AppIcon(packageName: String, modifier: Modifier = Modifier) {
     }
 }
 
-/** Progress bar, plain status, details and (optionally) a playful line for [task]. Nothing for null. */
+/**
+ * Progress bar, plain status, the job's step, details and (optionally) a playful line for [task].
+ * Nothing for null. What it says rests on the installed list on screen (a finished job says
+ * "Installed" only while the list shows it) and on the archive records (a game with one is never
+ * joked about, whoever shows its task): both are read here, so no caller can leave them out.
+ */
 @Composable
 fun TaskProgress(task: GameTask?, modifier: Modifier = Modifier) {
     if (task == null) return
     val clock = LocalClock.current
     val state = task.state
-    // How long the task has been in this kind of state, for the hint under the system prompt.
-    val since = remember(task.game.id, state::class) { clock() }
+    // How long the task has been in this kind of state, for the hint under the system prompt. Kept by
+    // AppRoot for every task, so it does not start over when this page is opened again.
+    val shownSince = remember(task.game.id, state::class) { clock() }
+    val since = LocalTaskStateTimes.current?.enteredAt(task.game.id, state, shownSince) ?: shownSince
     val ticking = state == TaskState.Installing || (state is TaskState.Downloading && state.retry != null)
     val now = rememberNow(if (ticking) 1_000 else 30_000)
-    val status = taskStatus(task, now, now - since)
+    val installedVersion = rememberInstalledVersions()[task.game.packageName]
+    val archived = task.game.packageName in rememberArchivedRecords()
+    val status = taskStatus(task, now, now - since, installedVersion, archived)
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val toneColor = when (status.tone) {
         Tone.Normal -> MaterialTheme.colorScheme.onSurface
@@ -358,6 +373,9 @@ fun TaskProgress(task: GameTask?, modifier: Modifier = Modifier) {
         }
         if (status.bar != Bar.None) Spacer(Modifier.height(8.dp))
         Text(status.line, style = MaterialTheme.typography.bodyLarge, color = toneColor)
+        // The step is information: in the plain line's colour, a little stronger than the muted details
+        // and unlike the italic playful line under them.
+        status.step?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface) }
         status.detail?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = muted) }
         Quip(status.quip, key = task.game.id)
     }
@@ -378,6 +396,25 @@ fun GameActions(game: Game, modifier: Modifier = Modifier) {
     var askDelete by remember { mutableStateOf(false) }
     var askUninstall by remember { mutableStateOf(false) }
     var askArchive by remember { mutableStateOf(false) }
+    var uninstall by remember(game.packageName) { mutableStateOf<UninstallStage?>(null) }
+
+    // A Delete dialog opened earlier closes once the task gets where deleting is not possible (the install).
+    val deleteAllowed = deleteDownloadAllowed(state)
+    LaunchedEffect(deleteAllowed) { if (!deleteAllowed) askDelete = false }
+
+    // After Android uninstalled it, the row says so until the installed list catches up (it is scanned
+    // again at once), and for a while at most if that scan does not come.
+    val listed = versions.containsKey(game.packageName)
+    LaunchedEffect(uninstall, listed) {
+        if (uninstall == UninstallStage.Removed) {
+            if (!listed) {
+                uninstall = null
+            } else {
+                delay(UNINSTALL_LIST_WAIT_MS)
+                uninstall = null
+            }
+        }
+    }
 
     val start = { container.tasks.start(game) }
     val deleteButton = @Composable {
@@ -423,6 +460,12 @@ fun GameActions(game: Game, modifier: Modifier = Modifier) {
                 }
                 deleteButton()
             }
+            // From the confirm until the installed list no longer shows it: no live buttons.
+            uninstall != null -> TonalButton(onClick = {}, enabled = false) {
+                Spinner(Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Uninstalling…")
+            }
             else -> when (statusOf(game, versions, archived)) {
                 InstallStatus.NotInstalled -> PrimaryButton(onClick = start) {
                     Text(if (game.totalBytes > 0) "Download  ·  ${formatBytes(game.totalBytes)}" else "Download")
@@ -455,7 +498,7 @@ fun GameActions(game: Game, modifier: Modifier = Modifier) {
         }
     }
 
-    if (askDelete && task != null) {
+    if (askDelete && task != null && deleteAllowed) {
         val snapshot by container.storage.snapshot.collectAsStateWithLifecycle()
         val bytes = downloadedBytes(task.state) ?: snapshot?.downloads?.firstOrNull { it.name == game.safeId }?.bytes
         DeleteDownloadDialog(
@@ -465,8 +508,14 @@ fun GameActions(game: Game, modifier: Modifier = Modifier) {
             onDismiss = { askDelete = false },
             onConfirm = {
                 askDelete = false
-                container.tasks.cancel(game.id)
+                // Checked again: the task may have moved on since this frame was drawn.
+                if (deleteDownloadAllowed(container.tasks.tasks.value[game.id]?.state)) {
+                    container.tasks.cancel(game.id)
+                } else {
+                    container.notices.show(deleteRefusedText(game.title))
+                }
             },
+            keepLabel = deleteDownloadKeepLabel(task.state),
         )
     }
     if (askUninstall) {
@@ -482,9 +531,23 @@ fun GameActions(game: Game, modifier: Modifier = Modifier) {
                 askUninstall = false
                 // The latest scan may have failed while the dialog was open.
                 whenListChecked(container, "uninstall ${game.title}") {
+                    uninstall = UninstallStage.Asking
                     container.scope.launchReporting(container.notices, "Could not uninstall ${game.title}") {
-                        val result = container.apkInstaller.uninstall(game.packageName)
-                        uninstallProblem(game.title, result)?.let(container.notices::show)
+                        var removed = false
+                        try {
+                            val result = container.apkInstaller.uninstall(game.packageName)
+                            if (result == InstallResult.Success) {
+                                removed = true
+                                uninstall = UninstallStage.Removed
+                                container.notices.post(uninstalledText(game.title), NoticeKind.Info)
+                                // The row's buttons follow the installed list: scan it now.
+                                container.installedApps.refresh()
+                            } else {
+                                uninstallProblem(game.title, result)?.let(container.notices::show)
+                            }
+                        } finally {
+                            if (!removed) uninstall = null
+                        }
                     }
                 }
             },
@@ -505,12 +568,26 @@ fun GameActions(game: Game, modifier: Modifier = Modifier) {
     }
 }
 
+/** Where an uninstall started from a game's page is: the system prompt, or done and waiting for the list. */
+private enum class UninstallStage { Asking, Removed }
+
+/** How long a game's page says "Uninstalling…" after Android confirmed it, if the installed list is not scanned again. */
+private const val UNINSTALL_LIST_WAIT_MS = 30_000L
+
 /**
- * Asks before deleting a download. "Keep" closes it; [onPause], when given, stops the download
- * but keeps it, which is usually what someone pressing a stop-like button means.
+ * Asks before deleting a download. [keepLabel] closes it ("Keep", or "Keep downloading" while it
+ * downloads: [deleteDownloadKeepLabel]); [onPause], when given, stops the download but keeps it,
+ * which is usually what someone pressing a stop-like button means.
  */
 @Composable
-fun DeleteDownloadDialog(title: String, text: String, onPause: (() -> Unit)?, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+fun DeleteDownloadDialog(
+    title: String,
+    text: String,
+    onPause: (() -> Unit)?,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+    keepLabel: String = "Keep",
+) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Delete the download of $title?") },
@@ -518,7 +595,7 @@ fun DeleteDownloadDialog(title: String, text: String, onPause: (() -> Unit)?, on
         confirmButton = { DangerConfirmButton(onClick = onConfirm) { Text("Delete download") } },
         dismissButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                QuietButton(onClick = onDismiss) { Text("Keep") }
+                QuietButton(onClick = onDismiss) { Text(keepLabel) }
                 if (onPause != null) TonalButton(onClick = onPause) { Text("Pause instead") }
                 Spacer(Modifier.width(DangerGap - 8.dp))
             }

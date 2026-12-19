@@ -40,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -83,9 +84,13 @@ fun AppRoot() {
     val updates by container.updates.state.collectAsStateWithLifecycle()
     val archiveProgress by container.archive.progress.collectAsStateWithLifecycle()
     val playful by container.settings.playfulMessages.collectAsStateWithLifecycle()
-    // Active work and failures both count, so a failure never makes the number go down as if it finished.
-    val downloadsCount = tasks.values.count { it.state.isActive || it.state is TaskState.Failed }
-    val anyFailed = tasks.values.any { it.state is TaskState.Failed }
+    // Every unfinished task counts, the same as the Downloads header and the activity indicator; a
+    // failure stays counted, so it never makes the number go down as if it finished.
+    val counts = taskCounts(tasks.values)
+    val downloadsCount = counts.total
+    val anyFailed = counts.failed > 0
+    val clock = LocalClock.current
+    val stateTimes = remember { TaskStateTimes() }
     // A task's game may have left the catalog (another catalog, an entry dropped): its page still opens.
     val detail = detailId?.let { id -> catalog.catalog?.games?.firstOrNull { it.id == id } ?: tasks[id]?.game }
     // A page that cannot be shown is forgotten, so it never pops up later by itself.
@@ -103,15 +108,19 @@ fun AppRoot() {
     val onScreenDetail by rememberUpdatedState(detail?.id)
     val previous = remember { mutableMapOf<String, TaskState>() }
     LaunchedEffect(tasks) {
+        // When each task entered its state, so the prompt's hint does not start over on another page.
+        val now = clock()
+        tasks.forEach { (id, task) -> stateTimes.enteredAt(id, task.state, now) }
+        stateTimes.keepOnly(tasks.keys)
+
         val updateIds = container.updates.state.value.items.map { it.game.id }.toSet()
         for ((id, task) in tasks) {
-            val onScreen = onScreenDetail == id || onScreenTab == Tab.Downloads ||
-                (onScreenTab == Tab.Updates && id in updateIds)
+            val onScreen = outcomeOnScreen(id, task.state, onScreenDetail, onScreenTab, updateIds)
             outcomeNotice(task, previous[id], onScreen)?.let { notice ->
                 container.notices.post(
                     notice.message,
                     if (notice.success) NoticeKind.Success else NoticeKind.Problem,
-                    action = if (notice.success) null else NoticeAction.OpenDownloads,
+                    action = notice.action,
                     cheer = when (notice.cheer) {
                         QuipSituation.Installed -> Cheer.Installed
                         QuipSituation.Updated -> Cheer.Updated
@@ -124,7 +133,7 @@ fun AppRoot() {
         tasks.forEach { (id, task) -> previous[id] = task.state }
     }
 
-    CompositionLocalProvider(LocalOpenTab provides openTab, LocalPlayful provides playful) {
+    CompositionLocalProvider(LocalOpenTab provides openTab, LocalPlayful provides playful, LocalTaskStateTimes provides stateTimes) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Row(Modifier.fillMaxSize()) {
                 NavigationRail(
@@ -200,6 +209,18 @@ fun AppRoot() {
 }
 
 /**
+ * Whether the end of task [id] (now in [state]) is in front of the user, so no notice is needed:
+ * its game's page is open ([detailId]), or the Downloads page is, or the Updates page while the
+ * update's row stays there. A finished update leaves the Updates list (which is worked out again in
+ * the background, so it may still list it for a moment): its end is always announced there.
+ */
+internal fun outcomeOnScreen(id: String, state: TaskState, detailId: String?, tab: Tab?, updateIds: Set<String>): Boolean =
+    detailId == id || tab == Tab.Downloads || (tab == Tab.Updates && id in updateIds && state != TaskState.Done)
+
+/** When each task entered its state ([TaskStateTimes]); provided by [AppRoot], null outside it. */
+val LocalTaskStateTimes = staticCompositionLocalOf<TaskStateTimes?> { null }
+
+/**
  * How far a rail badge is moved right of Material's spot, so it sits beside the icon, not on it.
  * The Updates icon reaches 21 of its 24 units to the right, further than the Downloads arrow.
  */
@@ -207,14 +228,19 @@ private val BadgeShift = 13.dp
 
 /**
  * Always visible under the tabs: what is running in the background, from any page. Pressing it
- * opens the page that shows it. A failure is drawn in the error colour.
+ * opens the page that shows it. A failure is drawn in the error colour; a task that waits for the
+ * user says "Needs you" with an attention mark instead of a spinner.
  */
 @Composable
 private fun ActivityIndicator(activity: Activity?, onOpen: (opensStorage: Boolean) -> Unit) {
     if (activity == null) return
     val error = MaterialTheme.colorScheme.error
     // The headline is in the error colour only when a failure is all there is.
-    val accent = if (activity.failed && !activity.working) error else MaterialTheme.colorScheme.primary
+    val accent = when {
+        activity.needsYou -> MaterialTheme.colorScheme.tertiary
+        activity.failed && !activity.working -> error
+        else -> MaterialTheme.colorScheme.primary
+    }
     Column(
         Modifier
             .padding(horizontal = 8.dp)
@@ -222,11 +248,13 @@ private fun ActivityIndicator(activity: Activity?, onOpen: (opensStorage: Boolea
             .clip(RoundedCornerShape(12.dp))
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .clickable { onOpen(activity.opensStorage) }
-            .padding(horizontal = 10.dp, vertical = 10.dp)
+            // 8 dp at the sides: "Needs you" with its mark fits on one line in the 128 dp rail.
+            .padding(horizontal = 8.dp, vertical = 10.dp)
             .testTag("activity-indicator")
             // One node for the whole summary: its title must not be mistaken for the game's own row.
             .clearAndSetSemantics {
-                contentDescription = listOfNotNull(activity.headline, activity.failedText, activity.title, activity.status).joinToString(", ")
+                contentDescription = listOfNotNull(activity.headline, activity.jobsText, activity.failedText, activity.title, activity.status)
+                    .joinToString(", ")
                 role = Role.Button
                 onClick(label = if (activity.opensStorage) "Open Storage" else "Open Downloads") {
                     onOpen(activity.opensStorage)
@@ -236,20 +264,31 @@ private fun ActivityIndicator(activity: Activity?, onOpen: (opensStorage: Boolea
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            if (activity.working) {
-                Spinner(Modifier.size(14.dp), color = accent)
-                Spacer(Modifier.width(6.dp))
-            } else if (activity.failed) {
-                Icon(Icons.Filled.Warning, contentDescription = null, tint = error, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
+            when {
+                activity.needsYou -> {
+                    Icon(Icons.Filled.Info, contentDescription = null, tint = accent, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                }
+                activity.working -> {
+                    Spinner(Modifier.size(14.dp), color = accent)
+                    Spacer(Modifier.width(6.dp))
+                }
+                activity.failed -> {
+                    Icon(Icons.Filled.Warning, contentDescription = null, tint = error, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                }
             }
+            // Wraps rather than cuts a word if a larger font makes it too wide.
             Text(
                 activity.headline,
                 style = MaterialTheme.typography.labelMedium,
                 color = accent,
                 fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
+                maxLines = 2,
             )
+        }
+        activity.jobsText?.let {
+            Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
         }
         activity.failedText?.let { failed ->
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -324,13 +363,16 @@ private fun NoticeBar(onAction: (NoticeAction) -> Unit) {
     }
 }
 
-/** The playful-line situation of a notice: only good news has one. */
+/**
+ * The playful-line situation of a notice: only good news about an install or an update has one.
+ * A problem, information, and anything about a delete ([Cheer.Freed]) stay plain, whatever the
+ * caller passed (rule 18).
+ */
 internal fun noticeQuip(notice: Notice): QuipSituation? {
     if (notice.kind != NoticeKind.Success) return null
     return when (notice.cheer) {
         Cheer.Installed -> QuipSituation.Installed
         Cheer.Updated -> QuipSituation.Updated
-        Cheer.Freed -> QuipSituation.Freed
-        null -> null
+        Cheer.Freed, null -> null
     }
 }
