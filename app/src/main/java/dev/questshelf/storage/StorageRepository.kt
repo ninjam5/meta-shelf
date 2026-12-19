@@ -1,0 +1,199 @@
+package dev.questshelf.storage
+
+import android.app.AppOpsManager
+import android.app.usage.StorageStatsManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Environment
+import android.os.Process
+import android.os.StatFs
+import android.os.storage.StorageManager
+import android.provider.Settings
+import dev.questshelf.AppInventory
+import dev.questshelf.StorageController
+import dev.questshelf.install.ObbInstaller
+import dev.questshelf.util.SafePaths
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
+
+/**
+ * How much space one installed app takes.
+ *
+ * With usage access the system reports exact numbers ([exact] is true) and [dataBytes]
+ * covers saves and cache. Without it only the APK and the Android/obb folder can be
+ * measured, so save data is not counted.
+ */
+data class AppSize(
+    val appBytes: Long,
+    val dataBytes: Long,
+    val obbBytes: Long,
+    val exact: Boolean,
+) {
+    val totalBytes: Long get() = appBytes + dataBytes + obbBytes
+}
+
+/** A folder of downloaded files that has not been installed (or cleaned up) yet. */
+data class DownloadFolder(val name: String, val bytes: Long)
+
+/** Game data left in Android/obb by an app that is no longer installed. */
+data class LeftoverData(val packageName: String, val bytes: Long)
+
+data class StorageSnapshot(
+    val totalBytes: Long,
+    val freeBytes: Long,
+    val appSizes: Map<String, AppSize>,
+    val downloads: List<DownloadFolder>,
+    val leftovers: List<LeftoverData>,
+    val exactSizes: Boolean,
+) {
+    val usedBytes: Long get() = (totalBytes - freeBytes).coerceAtLeast(0)
+    val appsBytes: Long get() = appSizes.values.sumOf { it.totalBytes }
+    val downloadsBytes: Long get() = downloads.sumOf { it.bytes }
+    val otherBytes: Long get() = (usedBytes - appsBytes - downloadsBytes).coerceAtLeast(0)
+}
+
+/** Measures what is using the headset's storage and deletes the parts this app may delete. */
+class StorageRepository(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val installedApps: AppInventory,
+    private val obbInstaller: ObbInstaller,
+    private val downloadRoot: () -> File,
+    /** Deletes a folder and everything in it; false if anything is left. Replaced in tests. */
+    private val deleteTree: (File) -> Boolean = { it.deleteRecursively() },
+) : StorageController {
+    private val _snapshot = MutableStateFlow<StorageSnapshot?>(null)
+    override val snapshot: StateFlow<StorageSnapshot?> = _snapshot.asStateFlow()
+
+    private val measuring = Mutex()
+
+    private val obbRoot: File get() = obbInstaller.root
+
+    /** True if the user granted "usage access", which unlocks exact per-app sizes. */
+    override fun hasUsageAccess(): Boolean {
+        val ops = context.getSystemService(AppOpsManager::class.java)
+        val mode = ops.unsafeCheckOpNoThrow(
+            AppOpsManager.OPSTR_GET_USAGE_STATS,
+            Process.myUid(),
+            context.packageName,
+        )
+        return mode == AppOpsManager.MODE_ALLOWED
+    }
+
+    override fun usageAccessIntent(): Intent =
+        Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    override fun refresh() {
+        scope.launch(Dispatchers.IO) {
+            measuring.withLock { _snapshot.value = measure() }
+        }
+    }
+
+    /**
+     * Deletes `Android/obb/<packageName>`. Only ever a direct child of Android/obb, and only once
+     * the installed-app list has loaded and does not contain [packageName]. Anything else is
+     * refused with an [IOException] whose message tells the user why nothing (or not
+     * everything) was deleted; it is written to follow "Could not delete ...: ". The storage
+     * figures are measured again either way.
+     */
+    override suspend fun deleteLeftover(packageName: String) = withContext(Dispatchers.IO) {
+        try {
+            val dir = SafePaths.childOf(obbRoot, packageName)
+            val installed = installedApps.versions.value
+            // Empty means the package scan has not finished or failed (InstalledApps turns a
+            // failure into an empty list). Then any game could still be installed.
+            if (installed.isEmpty()) {
+                throw IOException(
+                    "the list of installed apps could not be read yet, so nothing was deleted. Try again in a moment.",
+                )
+            }
+            if (installed.containsKey(packageName)) {
+                throw IOException("$packageName is installed, so its game data is in use and nothing was deleted.")
+            }
+            if (!deleteTree(dir)) {
+                throw IOException("some files in Android/obb/$packageName could not be deleted. Try again.")
+            }
+        } finally {
+            measuring.withLock { _snapshot.value = measure() }
+        }
+    }
+
+    private fun measure(): StorageSnapshot {
+        val (total, free) = deviceSpace()
+        val exact = hasUsageAccess()
+        val stats = context.getSystemService(StorageStatsManager::class.java)
+        val pm = context.packageManager
+
+        val sizes = installedApps.apps.value.associate { app ->
+            app.packageName to sizeOf(app.packageName, exact, stats, pm)
+        }
+
+        val downloads = downloadRoot().listFiles().orEmpty()
+            .filter { it.isDirectory }
+            .map { DownloadFolder(it.name, folderSize(it)) }
+            .filter { it.bytes > 0 }
+            .sortedByDescending { it.bytes }
+
+        // Only trust "not installed" once the package list has actually loaded.
+        val installed = installedApps.versions.value
+        val leftovers = if (installed.isEmpty()) emptyList() else obbRoot.listFiles().orEmpty()
+            .filter { it.isDirectory && it.name !in installed }
+            .map { LeftoverData(it.name, folderSize(it)) }
+            .filter { it.bytes > 0 }
+            .sortedByDescending { it.bytes }
+
+        return StorageSnapshot(
+            totalBytes = total,
+            freeBytes = free,
+            appSizes = sizes,
+            downloads = downloads,
+            leftovers = leftovers,
+            exactSizes = exact && sizes.values.all { it.exact },
+        )
+    }
+
+    private fun deviceSpace(): Pair<Long, Long> = try {
+        val stats = context.getSystemService(StorageStatsManager::class.java)
+        stats.getTotalBytes(StorageManager.UUID_DEFAULT) to stats.getFreeBytes(StorageManager.UUID_DEFAULT)
+    } catch (e: Exception) {
+        val fs = StatFs(Environment.getDataDirectory().path)
+        fs.totalBytes to fs.availableBytes
+    }
+
+    private fun sizeOf(packageName: String, exact: Boolean, stats: StorageStatsManager, pm: PackageManager): AppSize {
+        if (exact) {
+            try {
+                // The system's figure for the app already includes its Android/obb files.
+                val s = stats.queryStatsForPackage(StorageManager.UUID_DEFAULT, packageName, Process.myUserHandle())
+                return AppSize(appBytes = s.appBytes, dataBytes = s.dataBytes, obbBytes = 0, exact = true)
+            } catch (e: Exception) {
+                // Fall through to the estimate.
+            }
+        }
+        val apkBytes = try {
+            val info = pm.getApplicationInfo(packageName, 0)
+            File(info.sourceDir).length() + info.splitSourceDirs.orEmpty().sumOf { File(it).length() }
+        } catch (e: Exception) {
+            0L
+        }
+        return AppSize(
+            appBytes = apkBytes,
+            dataBytes = 0,
+            obbBytes = folderSize(obbInstaller.dirFor(packageName)),
+            exact = false,
+        )
+    }
+
+    private fun folderSize(dir: File): Long =
+        runCatching { dir.walkBottomUp().filter { it.isFile }.sumOf { it.length() } }.getOrDefault(0L)
+}

@@ -1,0 +1,185 @@
+package dev.questshelf.archive
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.io.IOException
+
+class ArchiveStoreTest {
+
+    @get:Rule
+    val temp = TemporaryFolder()
+
+    private val file get() = File(temp.root, "archive/archived.json")
+
+    private fun record(pkg: String = "com.deepwell.echocaverns", finished: Boolean = true) = ArchivedApp(
+        packageName = pkg,
+        label = "Echo Caverns",
+        versionCode = 42,
+        versionName = "1.4.2",
+        archivedAt = 1_766_000_000_000,
+        freedBytes = 4_400_000_000,
+        hasIcon = true,
+        finished = finished,
+        keptConfirmed = true,
+        dataFolderBefore = Check.Yes,
+        dataFolder = Check.Yes,
+        obbRemoved = true,
+    )
+
+    @Test
+    fun recordsSurviveARoundTrip() {
+        val store = ArchiveStore(file)
+        assertNull(store.load())
+        store.put(record())
+        store.put(record("com.tinyplanet.orbitgolf", finished = false))
+
+        val again = ArchiveStore(file)
+        assertNull(again.load())
+        assertEquals(listOf(record(), record("com.tinyplanet.orbitgolf", finished = false)), again.records.value)
+    }
+
+    @Test
+    fun putReplacesTheRecordOfTheSamePackage() {
+        val store = ArchiveStore(file)
+        store.put(record(finished = false))
+        store.put(record(finished = true))
+        assertEquals(listOf(record(finished = true)), store.records.value)
+    }
+
+    @Test
+    fun removeDropsTheRecordAndItsIcon() {
+        val store = ArchiveStore(file)
+        store.put(record())
+        val icon = store.iconFile("com.deepwell.echocaverns")!!.apply {
+            parentFile!!.mkdirs()
+            writeText("png")
+        }
+        store.remove("com.deepwell.echocaverns")
+        assertEquals(emptyList<ArchivedApp>(), store.records.value)
+        assertFalse(icon.exists())
+
+        val again = ArchiveStore(file)
+        again.load()
+        assertEquals(emptyList<ArchivedApp>(), again.records.value)
+    }
+
+    @Test
+    fun aMissingFileIsAnEmptyList() {
+        val store = ArchiveStore(file)
+        assertNull(store.load())
+        assertEquals(emptyList<ArchivedApp>(), store.records.value)
+    }
+
+    @Test
+    fun aCorruptFileIsReportedAndKeptAside() {
+        file.parentFile!!.mkdirs()
+        file.writeText("{\"apps\": [ {\"packageName\": ")
+        val store = ArchiveStore(file)
+        val problem = store.load()
+
+        assertTrue(problem.orEmpty(), problem.orEmpty().contains("could not be read"))
+        assertEquals(emptyList<ArchivedApp>(), store.records.value)
+        val aside = File(file.parentFile, "archived.json.unreadable")
+        assertTrue("the unreadable file was not kept", aside.isFile)
+        assertEquals("{\"apps\": [ {\"packageName\": ", aside.readText())
+
+        // The store keeps working.
+        store.put(record())
+        val again = ArchiveStore(file)
+        assertNull(again.load())
+        assertEquals(listOf(record()), again.records.value)
+    }
+
+    private val withOneInvalidName = """{"version":1,"apps":[
+        {"packageName":"com.ok.game","label":"Ok","versionCode":1,"archivedAt":1,"finished":true},
+        {"packageName":"com.bad; rm -rf /sdcard","label":"Bad","versionCode":1,"archivedAt":1,"finished":true}
+    ]}"""
+
+    @Test
+    fun aRecordWithAnInvalidPackageNameIsDropped() {
+        file.parentFile!!.mkdirs()
+        file.writeText(withOneInvalidName)
+        val store = ArchiveStore(file)
+        store.load()
+        // The name never reaches a command, a path or the list.
+        assertEquals(listOf("com.ok.game"), store.records.value.map { it.packageName })
+        assertNull(store.iconFile("com.bad; rm -rf /sdcard"))
+    }
+
+    @Test
+    fun aDroppedRecordIsReportedOnceAndTheFileIsKeptAside() {
+        file.parentFile!!.mkdirs()
+        file.writeText(withOneInvalidName)
+
+        val problem = ArchiveStore(file).load()
+        assertTrue(problem.orEmpty(), problem.orEmpty().contains("One archived game could not be read"))
+        assertTrue(problem.orEmpty(), problem.orEmpty().contains("archived.json.unreadable"))
+        val aside = File(file.parentFile, "archived.json.unreadable")
+        assertEquals("the original was not kept", withOneInvalidName, aside.readText())
+
+        // Told once: the next start reads a clean list and has nothing to say.
+        val again = ArchiveStore(file)
+        assertNull(again.load())
+        assertEquals(listOf("com.ok.game"), again.records.value.map { it.packageName })
+        assertFalse(file.readText().contains("com.bad"))
+    }
+
+    @Test
+    fun severalDroppedRecordsAreCounted() {
+        file.parentFile!!.mkdirs()
+        file.writeText(
+            """{"version":1,"apps":[
+                {"packageName":"../evil","label":"A","versionCode":1,"archivedAt":1,"finished":true},
+                {"packageName":"com.bad`id`","label":"B","versionCode":1,"archivedAt":1,"finished":true}
+            ]}""",
+        )
+        val problem = ArchiveStore(file).load()
+        assertTrue(problem.orEmpty(), problem.orEmpty().contains("2 archived games could not be read"))
+    }
+
+    @Test
+    fun unknownFieldsFromANewerVersionAreIgnored() {
+        file.parentFile!!.mkdirs()
+        file.writeText("""{"version":2,"apps":[{"packageName":"com.ok.game","label":"Ok","versionCode":3,"archivedAt":5,"somethingNew":true}]}""")
+        val store = ArchiveStore(file)
+        assertNull(store.load())
+        assertEquals(3L, store.records.value.single().versionCode)
+    }
+
+    @Test
+    fun theWriteIsAtomic() {
+        val store = ArchiveStore(file)
+        store.put(record())
+        // Only the finished file is left; the temporary name is moved over it.
+        assertEquals(setOf("archived.json"), file.parentFile!!.list()!!.toSet())
+
+        // A write that cannot finish leaves the old file whole and the list unchanged.
+        val blocker = File(file.parentFile, "archived.json.tmp").apply { mkdirs() }
+        try {
+            store.put(record("com.tinyplanet.orbitgolf"))
+            fail("a write that could not happen was not reported")
+        } catch (e: IOException) {
+            // Expected.
+        }
+        blocker.delete()
+        assertEquals(listOf(record()), store.records.value)
+        val again = ArchiveStore(file)
+        assertNull(again.load())
+        assertEquals(listOf(record()), again.records.value)
+    }
+
+    @Test
+    fun iconFilesOnlyForValidNames() {
+        val store = ArchiveStore(file)
+        assertEquals(File(file.parentFile, "icons/com.ok.game.png"), store.iconFile("com.ok.game"))
+        assertNull(store.iconFile("../../evil"))
+        assertNull(store.iconFile("com.ok/../../x"))
+    }
+}

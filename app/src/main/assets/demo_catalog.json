@@ -1,0 +1,75 @@
+{
+  "name": "Demo catalog (open-source apps from F-Droid)",
+  "games": [
+    {
+      "id": "fossify-gallery",
+      "title": "Fossify Gallery",
+      "packageName": "org.fossify.gallery",
+      "versionCode": 50,
+      "versionName": "1.14.3",
+      "developer": "Fossify",
+      "description": "An open-source photo and video gallery. Included here only so the download and install flow can be tried end to end.",
+      "genres": ["Media"],
+      "tags": ["photos", "videos", "open source"],
+      "apks": [
+        { "url": "https://f-droid.org/repo/org.fossify.gallery_50.apk", "size": 38543199 }
+      ]
+    },
+    {
+      "id": "fossify-file-manager",
+      "title": "Fossify File Manager",
+      "packageName": "org.fossify.filemanager",
+      "versionCode": 17,
+      "versionName": "1.6.5",
+      "developer": "Fossify",
+      "description": "An open-source file browser. Handy on a headset for checking what ended up in Android/obb.",
+      "genres": ["Utilities"],
+      "tags": ["files", "storage", "open source"],
+      "apks": [
+        { "url": "https://f-droid.org/repo/org.fossify.filemanager_17.apk", "size": 10033818 }
+      ]
+    },
+    {
+      "id": "fossify-music-player",
+      "title": "Fossify Music Player",
+      "packageName": "org.fossify.musicplayer",
+      "versionCode": 19,
+      "versionName": "1.8.6",
+      "developer": "Fossify",
+      "description": "An open-source player for music stored on the device.",
+      "genres": ["Media"],
+      "tags": ["music", "audio", "open source"],
+      "apks": [
+        { "url": "https://f-droid.org/repo/org.fossify.musicplayer_19.apk", "size": 11115855 }
+      ]
+    },
+    {
+      "id": "fossify-notes",
+      "title": "Fossify Notes",
+      "packageName": "org.fossify.notes",
+      "versionCode": 13,
+      "versionName": "1.7.0",
+      "developer": "Fossify",
+      "description": "An open-source notes and checklist app.",
+      "genres": ["Utilities"],
+      "tags": ["notes", "text", "open source"],
+      "apks": [
+        { "url": "https://f-droid.org/repo/org.fossify.notes_13.apk", "size": 9528948 }
+      ]
+    },
+    {
+      "id": "fossify-clock",
+      "title": "Fossify Clock",
+      "packageName": "org.fossify.clock",
+      "versionCode": 10,
+      "versionName": "1.6.0",
+      "developer": "Fossify",
+      "description": "An open-source clock with alarms, a timer and a stopwatch.",
+      "genres": ["Utilities"],
+      "tags": ["alarm", "timer", "open source"],
+      "apks": [
+        { "url": "https://f-droid.org/repo/org.fossify.clock_10.apk", "size": 9110265 }
+      ]
+    }
+  ]
+}
