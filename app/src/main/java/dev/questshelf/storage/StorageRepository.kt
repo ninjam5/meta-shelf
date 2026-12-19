@@ -58,6 +58,11 @@ data class StorageSnapshot(
     val downloads: List<DownloadFolder>,
     val leftovers: List<LeftoverData>,
     val exactSizes: Boolean,
+    /**
+     * Leftover game data was looked for in this measurement: it was made with the installed list of
+     * a scan of this run. False: [leftovers] is empty because nobody looked, not because there are none.
+     */
+    val leftoversLookedFor: Boolean = false,
 ) {
     val usedBytes: Long get() = (totalBytes - freeBytes).coerceAtLeast(0)
     val appsBytes: Long get() = appSizes.values.sumOf { it.totalBytes }
@@ -206,6 +211,7 @@ class StorageRepository(
             downloads = downloads,
             leftovers = leftovers,
             exactSizes = exact && sizes.values.all { it.exact },
+            leftoversLookedFor = installed.isNotEmpty(),
         )
     }
 

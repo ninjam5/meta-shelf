@@ -302,13 +302,13 @@ class UpdatePlannerTest {
     }
 
     /** [gameDataRefusal] as the job and the Updates list ask it: does the job install the APK, as [needsApkStep] says. */
-    private fun refusal(entry: Game, installedVersion: Long?, record: InstallRecord?, otherInstaller: Boolean = false) =
-        gameDataRefusal(entry, installedVersion, needsApkStep(entry, installedVersion), record, otherInstaller)
+    private fun refusal(entry: Game, installedVersion: Long?, record: InstallRecord?, otherInstaller: Boolean = false, installedUpdatedAt: Long? = null) =
+        gameDataRefusal(entry, installedVersion, needsApkStep(entry, installedVersion), record, otherInstaller, installedUpdatedAt)
 
     @Test
     fun gameDataWithoutAnAppFileIsRefusedUnlessQuestShelfInstalledTheGame() {
         val entry = dataOnly(obb(main11))
-        assertTrue(refusal(entry, installedVersion = 10, record = null)!!.contains("did not install"))
+        assertTrue(refusal(entry, installedVersion = 10, record = null)!!.contains("has no record that it installed the Beat that is on the headset now"))
         assertTrue(refusal(entry, installedVersion = null, record = null) != null)
         assertTrue(refusal(entry, installedVersion = 10, record = InstallRecord(pkg, 9)) != null)
         assertTrue(refusal(entry, installedVersion = 10, record = InstallRecord(pkg, 0)) != null)
@@ -332,7 +332,7 @@ class UpdatePlannerTest {
         // Build 10 is installed (by the store, say); the entry's APK is build 10 too, so it is not installed again.
         val entry = game(obb(main10), version = 10)
         val text = refusal(entry, installedVersion = 10, record = null)!!
-        assertTrue(text, text.startsWith("Beat build 10 is already installed, and QuestShelf did not install it, so nothing was changed."))
+        assertTrue(text, text.startsWith("Beat build 10 is already installed, and QuestShelf has no record that it installed that build, so nothing was changed."))
         assertTrue(text, text.contains("saves are untouched"))
         assertFalse(text, text.contains("uninstall", ignoreCase = true))
         assertFalse(text, text.contains("remov", ignoreCase = true))
@@ -344,7 +344,21 @@ class UpdatePlannerTest {
         // An entry without game data has nothing to put there.
         assertNull(refusal(game(version = 10), 10, null))
         // The job decides with what it does, not with a value worked out again: one that installs the APK passes.
-        assertNull(gameDataRefusal(entry, 10, installsApk = true, record = null, otherInstaller = false))
+        assertNull(gameDataRefusal(entry, 10, installsApk = true, record = null, otherInstaller = false, installedUpdatedAt = null))
+    }
+
+    @Test
+    fun aRefusalSaysOnlyWhatIsKnownAboutWhoInstalledTheGame() {
+        // The same refusal follows when QuestShelf did install the game but could not save its record,
+        // or when Android names another installer for a later reinstall: "did not install" may be false.
+        val texts = listOf(dataOnlyRefusedText("Beat", installed = true), dataOnlyRefusedText("Beat", installed = false), sameVersionDataRefusedText("Beat", 10))
+        for (text in texts) {
+            assertFalse(text, text.contains("did not install"))
+            assertTrue(text, text.contains("nothing was changed"))
+            assertFalse(text, text.contains("uninstall", ignoreCase = true))
+        }
+        assertTrue(texts[1], texts[1].startsWith("The library entry for Beat has game data but no app file, and Beat is not installed, so nothing was changed."))
+        assertFalse(texts[1], texts[1].contains("saves"))
     }
 
     // ---- S4: a record does not count for a copy Android says someone else installed ----
@@ -352,11 +366,36 @@ class UpdatePlannerTest {
     @Test
     fun aRecordDoesNotCountWhenAndroidNamesAnotherInstaller() {
         val record = InstallRecord(pkg, 10, placed = listOf(recorded(main10)))
-        assertTrue(installedByQuestShelf(record, 10, otherInstaller = false))
-        assertFalse(installedByQuestShelf(record, 10, otherInstaller = true))
+        assertTrue(installedByQuestShelf(record, 10, otherInstaller = false, installedUpdatedAt = null))
+        assertFalse(installedByQuestShelf(record, 10, otherInstaller = true, installedUpdatedAt = null))
         assertTrue(refusal(dataOnly(obb(main11)), 10, record, otherInstaller = true) != null)
         assertTrue(refusal(game(obb(main10), version = 10), 10, record, otherInstaller = true) != null)
         assertTrue(planUpdate(dataOnly(obb(main11)), 10, record, listOf(disk(main10)), otherInstaller = true).superfluous.isEmpty())
+    }
+
+    // ---- R3: a reinstall of the same version through adb or SideQuest names no installer ----
+
+    @Test
+    fun aRecordDoesNotCountWhenAndroidSaysThePackageWasInstalledAgainAfterQuestShelfsInstall() {
+        val record = InstallRecord(pkg, 10, installedAt = 1_000)
+        // Installed again later, and Android names no installer (adb, SideQuest).
+        assertFalse(installedByQuestShelf(record, 10, otherInstaller = false, installedUpdatedAt = 5_000))
+        assertTrue(refusal(dataOnly(obb(main11)), 10, record, installedUpdatedAt = 5_000) != null)
+        assertTrue(planUpdate(dataOnly(obb(main11)), 10, record.copy(placed = listOf(recorded(main10))), listOf(disk(main10)), installedUpdatedAt = 5_000).superfluous.isEmpty())
+        // QuestShelf's own install: Android's time is the one recorded (or earlier).
+        assertTrue(installedByQuestShelf(record, 10, otherInstaller = false, installedUpdatedAt = 1_000))
+        assertTrue(installedByQuestShelf(record, 10, otherInstaller = false, installedUpdatedAt = 900))
+        assertNull(refusal(dataOnly(obb(main11)), 10, record, installedUpdatedAt = 1_000))
+    }
+
+    @Test
+    fun withoutATimeOnEitherSideTheOtherChecksDecide() {
+        // An older record, written before the time was kept.
+        assertTrue(installedByQuestShelf(InstallRecord(pkg, 10), 10, otherInstaller = false, installedUpdatedAt = 5_000))
+        // Android did not say when.
+        assertTrue(installedByQuestShelf(InstallRecord(pkg, 10, installedAt = 1_000), 10, otherInstaller = false, installedUpdatedAt = null))
+        // The other checks still apply.
+        assertFalse(installedByQuestShelf(InstallRecord(pkg, 9, installedAt = 1_000), 10, otherInstaller = false, installedUpdatedAt = 1_000))
     }
 
     @Test

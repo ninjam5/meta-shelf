@@ -205,21 +205,21 @@ class StorageTextTest {
     fun nothingToCleanUpIsOnlySaidWhenLeftoversWereLookedFor() {
         assertEquals(
             CleanupEmpty("No unfinished downloads or leftover game data to clean up.", mayJoke = true),
-            cleanupEmpty(LedgerSource.Fresh, measuring = false, measuredWithList = true),
+            cleanupEmpty(LedgerSource.Fresh, measuring = false, leftoversLookedFor = true),
         )
         for (source in LedgerSource.entries) {
             for (measuring in listOf(false, true)) {
-                for (measuredWithList in listOf(false, true)) {
-                    val empty = cleanupEmpty(source, measuring, measuredWithList)
-                    val known = source == LedgerSource.Fresh && !measuring && measuredWithList
+                for (lookedFor in listOf(false, true)) {
+                    val empty = cleanupEmpty(source, measuring, lookedFor)
+                    val known = source == LedgerSource.Fresh && !measuring && lookedFor
                     // Only a finished measurement made with this run's list of installed apps may say there are none.
-                    assertEquals("$source $measuring $measuredWithList", known, empty.text.contains("leftover game data to clean up"))
+                    assertEquals("$source $measuring $lookedFor", known, empty.text.contains("leftover game data to clean up"))
                     assertEquals(known, empty.mayJoke)
                     assertTrue(empty.text, empty.text.startsWith("No unfinished downloads"))
                 }
             }
         }
-        assertTrue(cleanupEmpty(LedgerSource.Fresh, measuring = true, measuredWithList = true).text.contains("being looked for now"))
+        assertTrue(cleanupEmpty(LedgerSource.Fresh, measuring = true, leftoversLookedFor = true).text.contains("being looked for now"))
     }
 
     // ---- uninstalling (F30) ----

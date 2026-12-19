@@ -423,6 +423,7 @@ class ScreenshotTest {
                 downloads = emptyList(),
                 leftovers = emptyList(),
                 exactSizes = false,
+                leftoversLookedFor = true,
             ),
         )
         show(world)
@@ -708,6 +709,7 @@ class ScreenshotTest {
                     DownloadFolder(gallery.safeId, 15_400_000),
                 ),
                 leftovers = listOf(LeftoverData("com.lumenstudio.puzzlerift", (1.6 * GB).toLong())),
+                leftoversLookedFor = true,
                 exactSizes = false,
             ),
         )

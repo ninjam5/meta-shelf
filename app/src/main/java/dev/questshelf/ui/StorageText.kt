@@ -115,16 +115,16 @@ internal fun missingSizeText(measuring: Boolean, scanning: Boolean, source: Ledg
  * The line shown when the page lists no download and no leftover game data. Leftovers are only
  * looked for by a measurement made while the installed apps of this run's scan are known, so the
  * page says there are none only when [source] is fresh, no measurement is running ([measuring]),
- * and the one shown was made with that list ([measuredWithList]: it has the sizes of the scanned
- * apps, which a measurement gets only from a scan of this run). [mayJoke]: the playful line may
- * follow (only when all is known).
+ * and the one shown looked for leftovers with that list ([leftoversLookedFor]: the snapshot's own
+ * `StorageSnapshot.leftoversLookedFor`, not inferred from its app sizes, which a scan listing only
+ * system apps leaves empty). [mayJoke]: the playful line may follow (only when all is known).
  */
 internal data class CleanupEmpty(val text: String, val mayJoke: Boolean)
 
-internal fun cleanupEmpty(source: LedgerSource, measuring: Boolean, measuredWithList: Boolean): CleanupEmpty = when (source) {
+internal fun cleanupEmpty(source: LedgerSource, measuring: Boolean, leftoversLookedFor: Boolean): CleanupEmpty = when (source) {
     LedgerSource.Fresh -> when {
         measuring -> CleanupEmpty("No unfinished downloads. Leftover game data is being looked for now.", mayJoke = false)
-        measuredWithList -> CleanupEmpty("No unfinished downloads or leftover game data to clean up.", mayJoke = true)
+        leftoversLookedFor -> CleanupEmpty("No unfinished downloads or leftover game data to clean up.", mayJoke = true)
         else -> CleanupEmpty(
             "No unfinished downloads. Leftover game data is not listed yet: storage has not been measured with the " +
                 "latest check of installed apps.",

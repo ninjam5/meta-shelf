@@ -276,8 +276,9 @@ class GameTaskManager(
     }
 
     private fun startLocked(game: Game) {
-        // Its folder is being deleted because the catalog lists another version: the task goes with it.
-        if (game.id in retiring) return
+        // Its folder is being deleted (the catalog lists another version, or Delete was pressed): the
+        // task goes with it.
+        if (game.id in retiring || game.safeId in deletingFolders) return
         if (_tasks.value[game.id]?.state?.isBusy == true) return
         announced -= game.id
         stepsOf.remove(game.id)
@@ -313,22 +314,42 @@ class GameTaskManager(
     }
 
     /**
-     * Whether [task]'s download cannot be deleted now: null if it can; otherwise true while Android
-     * holds the APK (its prompt may still be confirmed), false while game data is put in place or
-     * the job finishes. Deleting then could leave an installed game without its data, or remove
-     * the data of an install that is still going in. See [deleteRefusedReason].
+     * Why [task]'s download cannot be deleted now, or null if it can: the one rule
+     * ([deleteRefusal] in JobMessages, the pages' rule too), with whether its job is past its point
+     * of no return. A job whose task already shows how it ended (failed, ready, paused) does nothing
+     * more, even in the moment before its coroutine has finished, so it does not count as committed.
      */
-    private fun deleteRefusal(task: GameTask): Boolean? {
+    private fun deleteRefusalNow(task: GameTask): DeleteRefusal? {
         val running = jobs[task.game.id]
-        // A job whose task already shows how it ended (failed, ready, paused) does nothing more,
-        // even in the moment before its coroutine has finished.
         val committed = running != null && running.job.isActive && running.gate.isCommitted && task.state.isBusy
-        val withAndroid = task.state is TaskState.HandingOver || task.state == TaskState.Installing
-        return when {
-            committed && withAndroid -> true
-            committed || (task.state.isBusy && !task.state.canStop) -> false
-            else -> null
+        return deleteRefusal(task.state, committed)
+    }
+
+    /**
+     * Before [task]'s download is deleted: decides whether it may be and stops its job, in one step
+     * with the job's gate ([JobGate.stopIfNotCommitted]), so a job that reaches its point of no
+     * return meanwhile is refused, never waited for. Returns null once no job of the task runs any
+     * more; otherwise why the delete is refused (nothing was stopped then).
+     */
+    private suspend fun stopForDelete(task: GameTask): DeleteRefusal? {
+        val id = task.game.id
+        val current = _tasks.value[id] ?: task
+        deleteRefusalNow(current)?.let { return it }
+        val running = jobs[id] ?: return null
+        if (running.job.isActive) {
+            if (current.state.isBusy) {
+                if (!running.gate.stopIfNotCommitted()) {
+                    // It reached its point of no return since it was looked at.
+                    return deleteRefusal(_tasks.value[id]?.state ?: current.state, committed = true)
+                }
+                running.job.cancelAndJoin()
+            } else {
+                // Its task already shows how it ended; only its coroutine is still finishing.
+                running.job.join()
+            }
         }
+        jobs.remove(id, running)
+        return null
     }
 
     /**
@@ -374,31 +395,55 @@ class GameTaskManager(
      * Stops the job and deletes its downloaded files. If they cannot all be deleted, the task
      * stays, as [TaskState.Failed] with the reason, so the user sees it and can try again.
      * The update is abandoned, so game data it already placed in Android/obb is cleaned up
-     * ([abandonUpdate]). Refused, with a notice saying why ([deleteRefusal]), once the job is past
-     * its point of no return.
+     * ([abandonUpdate]). Refused, with a notice saying why ([deleteRefusal]), while the game waits in
+     * line for another install, while its app is with Android, or once the job is past its point of
+     * no return; decided again in one step with stopping the job ([stopForDelete]), so a job that
+     * reaches that point meanwhile is refused too, never waited for.
      */
     override fun cancel(id: String) {
         val task = _tasks.value[id] ?: return
-        deleteRefusal(task)?.let { withAndroid ->
-            notices.show(deleteRefusedText(task.game.title, withAndroid))
+        deleteRefusalNow(task)?.let { refusal ->
+            notices.show(deleteRefusedText(task.game.title, refusal))
             return
         }
         scope.launch {
-            stopJob(id)
-            // Android installed it while the job was being stopped: the job finished, and its download went with it.
-            if (_tasks.value[id]?.state == TaskState.Done && task.state != TaskState.Done) return@launch
-            val problem = try {
-                val deleted = withContext(Dispatchers.IO) { deleteTree(dirFor(task.game)) }
-                if (deleted) null else "Could not delete all downloaded files of ${task.game.title}. Try again."
-            } catch (e: IOException) {
-                "Could not delete the downloaded files of ${task.game.title}: ${e.message}"
+            // No job of this game starts while its folder is being deleted.
+            withFolderClaimed(task.game.safeId) {
+                val problem = folderLock.withLock {
+                    stopForDelete(task)?.let { refusal ->
+                        notices.show(deleteRefusedText(task.game.title, refusal))
+                        return@withFolderClaimed
+                    }
+                    try {
+                        val deleted = withContext(Dispatchers.IO) { deleteTree(dirFor(task.game)) }
+                        if (deleted) null else "Could not delete all downloaded files of ${task.game.title}. Try again."
+                    } catch (e: IOException) {
+                        "Could not delete the downloaded files of ${task.game.title}: ${e.message}"
+                    }
+                }
+                if (problem == null) {
+                    abandonUpdate(task.game)
+                    _tasks.update { it - id }
+                } else {
+                    setState(task.game, TaskState.Failed(problem))
+                }
             }
-            if (problem == null) {
-                abandonUpdate(task.game)
-                _tasks.update { it - id }
-            } else {
-                setState(task.game, TaskState.Failed(problem))
-            }
+        }
+    }
+
+    /** Download folders being deleted by [cancel] or [deleteDownloadFolder]; no job starts on one meanwhile. Guarded by [startLock]. */
+    private val deletingFolders = mutableSetOf<String>()
+
+    /**
+     * Runs [block] while no job can start on download [folder] ([start] ignores a game whose folder
+     * this is). A job that started before is not affected: [block] stops it itself ([stopForDelete]).
+     */
+    private suspend fun <T> withFolderClaimed(folder: String, block: suspend () -> T): T {
+        val mine = synchronized(startLock) { deletingFolders.add(folder) }
+        try {
+            return block()
+        } finally {
+            if (mine) synchronized(startLock) { deletingFolders -= folder }
         }
     }
 
@@ -584,42 +629,39 @@ class GameTaskManager(
      * folder is deleted: whether the job may still be stopped is decided in one step with stopping
      * it ([JobGate.stopIfNotCommitted]), so a job that reached its point of no return just before is
      * refused too, never waited for (it could otherwise finish installing while this waited, and
-     * this would return as if it had deleted). A notice about game data of an unfinished update
+     * this would return as if it had deleted). No job can start on [folder] while it runs, whether it
+     * had a task or not ([withFolderClaimed]). A notice about game data of an unfinished update
      * names the game by its catalog title where the catalog knows it ([titleFor]).
      */
     override suspend fun deleteDownloadFolder(folder: String) {
         val dir = SafePaths.childOf(downloadRoot, folder)
-        val task = _tasks.value.values.firstOrNull { it.game.safeId == folder }
-        if (task != null) {
-            deleteRefusal(task)?.let { withAndroid -> throw IOException(deleteRefusedReason(withAndroid)) }
-            val id = task.game.id
-            val running = jobs[id]
-            if (running != null && running.job.isActive) {
-                if ((_tasks.value[id] ?: task).state.isBusy) {
-                    if (!running.gate.stopIfNotCommitted()) {
-                        // It reached its point of no return since it was looked at.
-                        val withAndroid = deleteRefusal(_tasks.value[id] ?: task) ?: true
-                        throw IOException(deleteRefusedReason(withAndroid))
-                    }
-                    running.job.cancelAndJoin()
-                } else {
-                    // Its task already shows how it ended; only its coroutine is still finishing.
-                    running.job.join()
+        withFolderClaimed(folder) { deleteClaimedFolder(folder, dir) }
+    }
+
+    /** [deleteDownloadFolder] once no job can start on [folder] any more. */
+    private suspend fun deleteClaimedFolder(folder: String, dir: File) {
+        // Under folderLock, like every other check of a folder against its entry and every other
+        // delete of one: a catalog publish (restore) cannot bring a task back for this folder while
+        // it goes, and nothing else deletes or prepares it meanwhile.
+        val (task, record) = folderLock.withLock {
+            // Looked up only now: a job started just before the claim has its task by now.
+            val task = _tasks.value.values.firstOrNull { it.game.safeId == folder }
+            if (task != null) {
+                stopForDelete(task)?.let { refusal -> throw IOException(deleteRefusedReason(refusal)) }
+                _tasks.update { it - task.game.id }
+            }
+            // Which entry the folder was for, read before it goes (there may be no task, after a restart).
+            val record = withContext(Dispatchers.IO) {
+                try {
+                    readFolderRecord(dir)
+                } catch (e: IOException) {
+                    null
                 }
-                jobs.remove(id, running)
             }
-            _tasks.update { it - id }
+            val deleted = withContext(Dispatchers.IO) { deleteTree(dir) }
+            if (!deleted) throw IOException("some files in $folder could not be deleted. Try again.")
+            task to record
         }
-        // Which entry the folder was for, read before it goes (there may be no task, after a restart).
-        val record = withContext(Dispatchers.IO) {
-            try {
-                readFolderRecord(dir)
-            } catch (e: IOException) {
-                null
-            }
-        }
-        val deleted = withContext(Dispatchers.IO) { deleteTree(dir) }
-        if (!deleted) throw IOException("some files in $folder could not be deleted. Try again.")
         // The update of that entry is abandoned: game data it placed in Android/obb is cleaned up.
         if (task != null) {
             abandonUpdate(task.game)
@@ -761,7 +803,8 @@ class GameTaskManager(
 
     /**
      * A plan and what it was made from: the installed version, whether the job installs the APK
-     * ([installsApk]), QuestShelf's record of the package, and whether Android names another installer.
+     * ([installsApk]), QuestShelf's record of the package, whether Android names another installer,
+     * and when Android says it last installed the package ([updatedAt]).
      */
     private class Planned(
         val plan: UpdatePlan,
@@ -769,13 +812,14 @@ class GameTaskManager(
         val installsApk: Boolean,
         val record: InstallRecord?,
         val otherInstaller: Boolean,
+        val updatedAt: Long?,
     ) {
         /**
          * Why this job may not put its game data on the headset ([gameDataRefusal]: it installs no
-         * APK, and QuestShelf did not install the game on the headset); null if it may.
+         * APK, and QuestShelf has no record that it installed the game on the headset); null if it may.
          */
         val refusal: String?
-            get() = gameDataRefusal(plan.game, installed.version, installsApk, record, otherInstaller)
+            get() = gameDataRefusal(plan.game, installed.version, installsApk, record, otherInstaller, updatedAt)
     }
 
     /**
@@ -786,6 +830,7 @@ class GameTaskManager(
     private suspend fun planNow(game: Game, extra: List<RecordedFile> = emptyList(), installsApk: Boolean? = null): Planned {
         val installed = installedKnowledge(game.packageName)
         val apkStep = installsApk ?: needsApkStep(game, installed.version)
+        val updatedAt = installedUpdatedAt(game.packageName, installed.now)
         return withContext(Dispatchers.IO) {
             val saved = installRecords.find(game.packageName)
             val record = saved ?: InstallRecord(game.packageName)
@@ -798,8 +843,9 @@ class GameTaskManager(
                 installedVersionConfirmed = installed.fresh,
                 installsApk = apkStep,
                 otherInstaller = otherInstaller,
+                installedUpdatedAt = updatedAt,
             )
-            Planned(plan, installed, apkStep, saved, otherInstaller)
+            Planned(plan, installed, apkStep, saved, otherInstaller, updatedAt)
         }
     }
 
@@ -1062,11 +1108,15 @@ class GameTaskManager(
             // further than that counts as progress, so a server that always breaks off at the same
             // point runs out of retries instead of looping forever.
             var furthest = withContext(Dispatchers.IO) { onDiskAtMostSize(dest, file) }
-            // Attempts that started the file over (the server's file changed, or it ignored the
-            // resume). From then on the bytes before are gone: the furthest point is where the new
-            // content got to. Such an attempt never counts as progress, and they are limited on their
-            // own, so a server that starts over every time (or now and then) cannot loop forever.
+            // An attempt that started the file over (the server's file changed, or it ignored the
+            // resume, like a plain home PC server) counts with how far it got since then: further
+            // than every attempt before is progress. One that did not get further counts as a failure,
+            // and from then on the bytes before are gone, so the furthest point is where the new
+            // content got to. Such start-overs are limited on their own, so a server that starts over
+            // now and then (letting the next attempt look like progress) cannot loop forever.
             var startOvers = 0
+            // Some attempt started the file over: the server does not continue where it stopped.
+            var sawStartOver = false
             while (true) {
                 var latest = -1L
                 var reached = -1L
@@ -1134,20 +1184,30 @@ class GameTaskManager(
                     throw JobFailedException(if (e is FileSizeMismatchException) failure.copy(blocked = true) else failure)
                 } catch (e: IOException) {
                     // A dropped connection: wait a little and continue from where it stopped. Only an
-                    // attempt that got further than any before into the same content starts the count
-                    // again; one that failed before its first byte (server off, refused, answering
-                    // 5xx), did not get past the furthest point, or started the file over counts
-                    // towards giving up.
-                    if (startedOver) {
-                        startOvers++
-                        furthest = sinceStart
-                    } else if (reached > furthest) {
-                        furthest = reached
+                    // attempt that got further than any before into the content now being downloaded
+                    // (whether or not it started the file over) starts the count again; one that failed
+                    // before its first byte (server off, refused, answering 5xx) or did not get past the
+                    // furthest point counts towards giving up.
+                    val point = if (startedOver) sinceStart else reached
+                    if (startedOver) sawStartOver = true
+                    if (point > furthest) {
+                        furthest = point
                         failures = 0
+                    } else if (startedOver) {
+                        startOvers++
+                        furthest = point
                     }
                     failures++
                     if (failures > MAX_RETRIES || startOvers > MAX_RETRIES) {
-                        throw JobFailedException(downloadFailure(game.title, file.fileName, e))
+                        throw JobFailedException(
+                            // The last try broke off part way (not a refusal before any byte), and tries
+                            // were started from the beginning again: say so.
+                            if (sawStartOver && reached >= 0) {
+                                startedOverFailure(game.title, file.fileName)
+                            } else {
+                                downloadFailure(game.title, file.fileName, e)
+                            }
+                        )
                     }
                     val wait = retryDelayMs * failures
                     setState(game, TaskState.Downloading(shown, total, 0, retry = Retry(failures, MAX_RETRIES, clock() + wait)))
@@ -1235,7 +1295,7 @@ class GameTaskManager(
         installedApps.refreshNow()
         val installedNow = installedKnowledge(game.packageName).now
         if (installedNow != decidedOn) {
-            setState(game, TaskState.Failed(installedChangedText(game.title, decidedOn, installedNow)))
+            setState(game, TaskState.Failed(installedNotAsDecidedText(game.title, decidedOn, installedNow)))
             return
         }
         cleanUpPending(game.packageName, exceptTask = game.id, scan = false, title = null) { item ->
@@ -1243,7 +1303,7 @@ class GameTaskManager(
         }
         val planned = planNow(game, checked, installsApk = needsApk)
         if (planned.installed.now != decidedOn) {
-            setState(game, TaskState.Failed(installedChangedText(game.title, decidedOn, planned.installed.now)))
+            setState(game, TaskState.Failed(installedNotAsDecidedText(game.title, decidedOn, planned.installed.now)))
             return
         }
         val plan = planned.plan
@@ -1335,12 +1395,16 @@ class GameTaskManager(
      */
     private suspend fun adoptPending(game: Game, versionCode: Long?) {
         val entry = DownloadFolderRecord.recordFor(game)
+        // When Android says it installed it: a later time means it was installed again since (by
+        // something else). Not known: 0, so only the other checks decide (installedByQuestShelf).
+        val acceptedAt = installedUpdatedAt(game.packageName, versionCode?.let { InstalledNow.Version(it) } ?: InstalledNow.Unknown)
         saveRecord(game) { record ->
             val mine = record.pending.filter { it.entry == entry && it.folder == game.safeId }
             val files = mine.flatMap { it.files }
             val names = files.map { it.name.lowercase() }.toSet()
             record.copy(
                 versionCode = versionCode ?: record.versionCode,
+                installedAt = acceptedAt ?: 0,
                 placed = record.placed.filterNot { it.name.lowercase() in names } + files,
                 checked = record.checked.filterNot { it.name.lowercase() in names },
                 pending = record.pending - mine.toSet(),
@@ -1383,6 +1447,12 @@ class GameTaskManager(
         if (needsApk && listed && listedVersion != null && listedVersion != versionNow) {
             // The list knows better than the catalog or an unreadable APK.
             saveRecord(game) { it.copy(versionCode = listedVersion) }
+        }
+        if (needsApk && listed && listedVersion != null) {
+            // Android's time for the version it lists now (the APK's own may not have been known above).
+            installedUpdatedAt(game.packageName, InstalledNow.Version(listedVersion))?.let { at ->
+                saveRecord(game) { it.copy(installedAt = at) }
+            }
         }
         (listedVersion ?: versionNow)?.let { doneVersions[game.id] = it }
 
@@ -1676,7 +1746,14 @@ class GameTaskManager(
                     it.name.lowercase() == key && it.size == file.size && (it.modifiedAt == 0L || it.modifiedAt == file.modifiedAt)
                 }
             }
-            InstallRecord(game.packageName, versionCode ?: previous.versionCode, placed, checked, pending = previous.pending - finished.toSet())
+            InstallRecord(
+                game.packageName,
+                versionCode ?: previous.versionCode,
+                placed,
+                checked,
+                pending = previous.pending - finished.toSet(),
+                installedAt = previous.installedAt,
+            )
         }
     }
 

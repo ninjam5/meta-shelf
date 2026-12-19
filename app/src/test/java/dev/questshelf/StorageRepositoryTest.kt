@@ -80,6 +80,25 @@ class StorageRepositoryTest {
         )
     }
 
+    // ---- J4: a measurement says whether it looked for leftover game data ----
+
+    @Test
+    fun aMeasurementSaysWhetherItLookedForLeftovers() {
+        // A fresh list of only system apps: no app sizes, yet leftovers were looked for.
+        val systemOnly = repository(installed = mapOf("android" to 34L))
+        systemOnly.refresh()
+        val looked = runBlocking { withTimeout(5_000) { systemOnly.snapshot.first { it != null } } }!!
+        assertTrue(looked.appSizes.isEmpty())
+        assertTrue(looked.leftoversLookedFor)
+
+        // No installed list of this run: nobody looked, so an empty list of leftovers means nothing.
+        val notLoaded = repository(installed = emptyMap())
+        notLoaded.refresh()
+        val notLooked = runBlocking { withTimeout(5_000) { notLoaded.snapshot.first { it != null } } }!!
+        assertFalse(notLooked.leftoversLookedFor)
+        assertTrue(notLooked.leftovers.isEmpty())
+    }
+
     // ---- S5: a first install placing its data is not "leftover" before the next scan ----
 
     @Test

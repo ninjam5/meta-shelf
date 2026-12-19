@@ -97,7 +97,8 @@ data class UpdatePlan(
  * [installsApk] is whether the job hands the entry's APK to Android. The job passes the value it
  * acts on, never one worked out again later; the default ([needsApkStep] now) is for pages that
  * only show a plan. [otherInstaller] is true when Android names an installer for the package that
- * is not QuestShelf ([installedByAnother]); the job always passes what Android says.
+ * is not QuestShelf ([installedByAnother]); [installedUpdatedAt] is when Android says the package was
+ * last installed or updated (null if not known). The job always passes what Android says.
  *
  * [installedVersionConfirmed] is false when [installedVersion] does not come from a successful scan
  * of the installed apps (Android was asked about this one package instead): the order of an update
@@ -111,6 +112,7 @@ fun planUpdate(
     installedVersionConfirmed: Boolean = true,
     installsApk: Boolean = needsApkStep(game, installedVersion),
     otherInstaller: Boolean = false,
+    installedUpdatedAt: Long? = null,
 ): UpdatePlan {
     val isUpdate = installedVersion != null
     val disk = obbFolder.associateBy { it.name.lowercase() }
@@ -140,7 +142,7 @@ fun planUpdate(
         placeAfterApk = after,
         superfluous = if (
             isUpdate && installedVersionConfirmed &&
-            (installsApk || installedByQuestShelf(record, installedVersion, otherInstaller))
+            (installsApk || installedByQuestShelf(record, installedVersion, otherInstaller, installedUpdatedAt))
         ) {
             superfluous(game, record, obbFolder)
         } else {
@@ -168,14 +170,20 @@ fun installedByAnother(installer: String?, ownPackage: String): Boolean =
 
 /**
  * True if QuestShelf itself installed the version of the package that is installed now
- * ([installedVersion]): its [record] says it installed that version, and Android does not name
- * another installer for it ([otherInstaller], see [installedByAnother]; a reinstall of the same
- * version from elsewhere leaves the record behind). Only then is game data it placed known to
- * belong to the installed game.
+ * ([installedVersion]): its [record] says it installed that version, Android does not name another
+ * installer for it ([otherInstaller], see [installedByAnother]), and Android does not say it was
+ * installed again after QuestShelf's install ([installedUpdatedAt], Android's last install or
+ * update time, later than [InstallRecord.installedAt]). A reinstall of the same version from
+ * elsewhere (a store names itself; adb or SideQuest name no installer but change the time) leaves
+ * the record behind. A time not known on either side leaves the other checks to decide. Only then
+ * is game data it placed known to belong to the installed game.
  */
-fun installedByQuestShelf(record: InstallRecord?, installedVersion: Long?, otherInstaller: Boolean): Boolean =
-    !otherInstaller && installedVersion != null && record != null && record.versionCode > 0 &&
-        record.versionCode == installedVersion
+fun installedByQuestShelf(record: InstallRecord?, installedVersion: Long?, otherInstaller: Boolean, installedUpdatedAt: Long?): Boolean {
+    if (otherInstaller || installedVersion == null || record == null) return false
+    if (record.versionCode <= 0 || record.versionCode != installedVersion) return false
+    val installedAgain = record.installedAt > 0 && installedUpdatedAt != null && installedUpdatedAt > record.installedAt
+    return !installedAgain
+}
 
 /**
  * The one rule for game data that goes onto the headset without an APK: why a job for [game] may
@@ -195,8 +203,9 @@ fun gameDataRefusal(
     installsApk: Boolean,
     record: InstallRecord?,
     otherInstaller: Boolean,
+    installedUpdatedAt: Long?,
 ): String? {
-    if (installsApk || game.obbs.isEmpty() || installedByQuestShelf(record, installedVersion, otherInstaller)) return null
+    if (installsApk || game.obbs.isEmpty() || installedByQuestShelf(record, installedVersion, otherInstaller, installedUpdatedAt)) return null
     return if (game.apks.isEmpty() || installedVersion == null) {
         dataOnlyRefusedText(game.title, installedVersion != null)
     } else {
@@ -206,26 +215,30 @@ fun gameDataRefusal(
 
 /**
  * The reason [gameDataRefusal] gives for an entry with game data and no app file; its first
- * sentence says the whole of it (a notice may quote only that). [installed]: the game is on the headset.
+ * sentence says the whole of it (a notice may quote only that). [installed]: the game is on the
+ * headset. Says only what is known: QuestShelf has no record that it installed the copy there now
+ * (it may have, if its record could not be saved, or the game may have been installed again from
+ * elsewhere since), never that it did not install it.
  */
 fun dataOnlyRefusedText(title: String, installed: Boolean): String =
-    "The library entry for $title has game data but no app file, and QuestShelf did not install $title, so nothing " +
-        "was changed. QuestShelf puts game data without an app file only into a game it installed itself: nothing " +
-        "else can check that the data belongs to the game on the headset, and it could replace that game's own " +
-        "files. An entry that includes the app file can update it." +
+    "The library entry for $title has game data but no app file, and " +
+        (if (installed) "QuestShelf has no record that it installed the $title that is on the headset now" else "$title is not installed") +
+        ", so nothing was changed. QuestShelf puts game data without an app file only into a game it has a record of " +
+        "installing itself: nothing else can check that the data belongs to the game on the headset, and it could " +
+        "replace that game's own files. An entry that includes the app file can install or update it." +
         if (installed) " The installed game and its saves are untouched." else ""
 
 /**
  * The reason [gameDataRefusal] gives when the entry's app file is the build already installed
- * ([installedVersion]), which QuestShelf did not install, so the app is not installed again and its
- * game data has nothing to check it by. The first sentence says the whole of it.
+ * ([installedVersion]), which QuestShelf has no record of installing, so the app is not installed
+ * again and its game data has nothing to check it by. The first sentence says the whole of it.
  */
 fun sameVersionDataRefusedText(title: String, installedVersion: Long): String =
-    "$title build $installedVersion is already installed, and QuestShelf did not install it, so nothing was changed. " +
-        "The library entry's app file is that same build, so it is not installed again, and QuestShelf puts game " +
-        "data without installing the app only into a game it installed itself: nothing else can check that the " +
-        "data belongs to the game on the headset, and it could replace that game's own files. The installed game " +
-        "and its saves are untouched."
+    "$title build $installedVersion is already installed, and QuestShelf has no record that it installed that build, " +
+        "so nothing was changed. The library entry's app file is that same build, so it is not installed again, and " +
+        "QuestShelf puts game data without installing the app only into a game it has a record of installing itself: " +
+        "nothing else can check that the data belongs to the game on the headset, and it could replace that game's " +
+        "own files. The installed game and its saves are untouched."
 
 private enum class InPlace { Yes, No, Check }
 
