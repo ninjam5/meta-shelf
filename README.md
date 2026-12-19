@@ -15,7 +15,10 @@ It is a normal 2D Android app (Kotlin, Jetpack Compose) that runs as a panel in 
   "Moving game data into place", "Finishing"), with a real progress bar wherever there is a number to show,
   a retry countdown when the connection drops, and "Waiting for ..." when another download or install goes
   first. A small panel under the tabs shows the running job on every page; a failure turns the Downloads
-  badge red and stays visible. "Delete download" always asks first and offers "Pause instead".
+  badge red and stays visible; a job that waits for you says "Needs you". "Delete download" always asks
+  first and offers "Pause instead", and is not possible once the app has been handed to Android until
+  the install has ended. "Stop install" only asks Android to drop an install it already has; the task
+  keeps saying it is stopping until Android answers.
 - **Playful messages**: under some waits and good news (loading, a long download, "up to date", an
   install finished) a light, one-line joke appears under the plain status after a couple of seconds. They
   are never shown for problems, deleting, uninstalling, archive, permissions or the install prompt. Turn
@@ -32,7 +35,7 @@ On first start the Library shows a short welcome card (what the app is, that it 
 until you add your own catalog address, and the one permission it needs). Pages that load, are empty or
 fail say so in plain words instead of showing a blank space.
 
-Screenshots of the screens and their states (32 of them: Library, details, Downloads, Updates, Storage,
+Screenshots of the screens and their states (33 of them: Library, details, Downloads, Updates, Storage,
 Settings, first start, loading, errors, dialogs and the activity panel) are in `docs/screenshots/`.
 
 ## Build and check
@@ -104,6 +107,10 @@ updates" and, while the app is open, about every three hours.
   Without a `sha256` it goes by name and size only. A file with neither a size nor a `sha256` is downloaded again.
 - **Your saves are kept.** An update installs over the installed game the way any app update does. Android
   still asks you to confirm. Updating closes the game if it is running. QuestShelf does not back saves up.
+- **A catalog entry with game data and no app file is only used for a game QuestShelf installed itself.**
+  For a game that came from elsewhere it is not offered as an update, and pressing Download or Update
+  explains that nothing was changed; such data could replace files of a game QuestShelf cannot check it
+  against. Give the entry its APK to update that game.
 - **Old game data is removed last,** and only data QuestShelf itself placed that the new version no longer
   lists, or an older numbered expansion file (`main.<n>...` / `patch.<n>...`) of that game. New-named game
   data is put in place before the update starts, so a cancelled or refused update leaves a working game.
@@ -133,7 +140,8 @@ removed, when you come back to QuestShelf, and about every three hours while it 
 the last list stays on screen, a line says so (once, not on every failed try), and QuestShelf does not
 delete or install anything based on it until a scan works; buttons such as Uninstall and Archive say so
 instead of acting. A list file that cannot be read is kept under a numbered `.unreadable` name, never
-over an earlier copy.
+over an earlier copy. The same goes for the list of what QuestShelf installed and for the list of
+archived games: a file that cannot be read is never saved over, so one failed read cannot wipe it.
 
 ## Catalog format
 
@@ -181,6 +189,10 @@ that entries may have been dropped when nothing is left):
   replaced, leading dots are removed. Two files of one game must not end up with the same name, ignoring
   case, and no file may be named like another file's working copy (`<name>.part` or `<name>.tmp`).
 - `sha256`, if given, is checked after the download; a mismatch deletes the file and fails the download.
+- `size`, if given, is a limit as well as a progress figure: nothing is written past it, and a file on the
+  server of another size fails the download once, with a plain message that says what the catalog and the
+  server say (trying again would download the same wrong file). The catalog entry has to list the file that
+  is on the server.
 - `versionCode` decides whether an installed copy counts as up to date (an update shows when the installed
   one is lower). 0 or missing means "not given": the game is never offered as an update.
 - Give `sha256` for game-data (`obbs`) files you want skipped reliably on updates; give `size` for every
@@ -195,12 +207,12 @@ that entries may have been dropped when nothing is left):
 | Search | `search/SearchIndex.kt` |
 | Resumable downloads | `download/FileDownloader.kt`, `download/DownloadService.kt` |
 | Install, uninstall, game data | `install/` |
-| Download-then-install pipeline | `tasks/GameTaskManager.kt` |
+| Download-then-install pipeline | `tasks/GameTaskManager.kt` (what a stop and a delete may do is in `docs/ARCHITECTURE.md`, section 4), `tasks/JobMessages.kt` (plain failure sentences) |
 | Storage measuring and cleanup | `storage/StorageRepository.kt` |
 | Updates | `update/` (what to download, skip and remove; the check of a downloaded file; the Updates list) |
 | Installed apps list | `install/InstalledApps.kt`, `install/InstalledLedger.kt` |
 | Archive mode | `archive/` (the procedure), `privileged/` (the helper connection and the fixed set of commands) |
-| Screens | `ui/` (`TaskText.kt` and `ScreenText.kt` hold the words, `Quips.kt` the playful lines, `Controls.kt` the buttons and bars) |
+| Screens | `ui/` (`TaskText.kt`, `ScreenText.kt` and `StorageText.kt` hold the words and rules, `TaskCounts.kt` how tasks are counted, `Quips.kt` the playful lines, `Controls.kt` the buttons and bars) |
 
 Developers and AI agents: start with `AGENTS.md`, then `docs/ARCHITECTURE.md`.
 
