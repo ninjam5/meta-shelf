@@ -30,7 +30,8 @@ doing (task phases, measured bars, an activity indicator on every page) and has 
   user types in Settings, or a bundled demo catalog of open-source apps. `CatalogSource`
   (`data/CatalogSource.kt:17`) is the plug-in point. **Ask the owner before choosing or building any
   library source.** "What version is out there" is only ever the catalog; do not add another source.
-- **Archive mode, the updater, the ledger and the UX upgrade have never run on a headset.** Research:
+- **Archive mode, the updater, the ledger, the UX upgrade and the install pipeline's stop, delete and
+  commit rules (`JobGate`) have never run on a headset.** Research:
   `docs/research/archive-mode.md`, `docs/research/game-updates.md`, `docs/research/ux-audit.md` (do not
   edit any). Deliberately not built: silent installs, Shizuku, wireless-debugging pairing,
   `WRITE_SECURE_SETTINGS`, bulk archive, patch or delta downloads, background or scheduled checks,
@@ -66,7 +67,7 @@ doing (task phases, measured bars, an activity indicator on every page) and has 
    material or full shell output.
 10. **UI text about archive must not promise that saves are safe.** Say what was done and what was
     checked; where something was not confirmed, say so. No "safe", "guaranteed", "always restored".
-    This holds for the step texts too (`archive/ArchiveText.kt:133` `archiveProgressText`).
+    This holds for the step texts too (`archive/ArchiveText.kt:136` `archiveProgressText`).
 11. **Text that describes an archived game's record must come from `archive/ArchiveText.kt`**
     (`archivedSections`, `archivedStatusLabel`, `archivedDetailLine`, `archivedNotes`,
     `notInCatalogText`, `removedUnconfirmedText`, `archivedSummary`). They word a confirmed record
@@ -74,19 +75,20 @@ doing (task phases, measured bars, an activity indicator on every page) and has 
     confirmed"), so the two can never be worded alike. A new place that describes an archived game takes
     the record and calls one of these (add a function there, with a test in `ArchiveTextTest.kt`).
 12. **System settings screens are opened only through `openSystemScreen(context, services,
-    SystemScreen.X)`** (`ui/Common.kt:230`). No screen calls `startActivity` for a settings intent. Any
+    SystemScreen.X)`** (`ui/Common.kt:236`). No screen calls `startActivity` for a settings intent. Any
     failure except a cancellation becomes a notice with an `adb` alternative (`systemScreenProblem`,
-    `ui/Common.kt:213`). A new screen means a new `SystemScreen` entry, its problem text, and a test in
+    `ui/Common.kt:219`). A new screen means a new `SystemScreen` entry, its problem text, and a test in
     `ui/SystemScreenTextTest.kt`. An Open button for an installed app goes through `openApp`
-    (`ui/Common.kt:254`), which reports an app that cannot be started.
+    (`ui/Common.kt:260`), which reports an app that cannot be started.
 13. **No UI text, task message or notice may suggest uninstalling (or "removing the installed game")
     as the way to fix a refused update.** For an installed game that is the one action that deletes the
     saves. Say what Android refused and why (older version, different publisher), that nothing was
     changed, and that the installed game and its saves are untouched. A fact such as "removing it would
     delete its saves" may be stated; an instruction may not. Wording lives in `installStatusMessage`
-    (`install/ApkInstaller.kt:68`), `installFailureMessage` (`tasks/InstallMessages.kt:30`) and the
-    texts in `update/ApkCheck.kt:90-102`; `InstallStatusReceiverTest` and `InstallMessagesTest` check
-    it. Only an archived game's "Delete kept data" may be named as a way forward, with its cost.
+    (`install/ApkInstaller.kt:94`), `installFailureMessage` (`tasks/InstallMessages.kt:30`),
+    `dataOnlyRefusedText` (`update/UpdatePlanner.kt:173`) and the texts in `update/ApkCheck.kt:90-102`;
+    `InstallStatusReceiverTest`, `InstallMessagesTest` and `UpdatePlannerTest` check it. Only an archived
+    game's "Delete kept data" may be named as a way forward, with its cost.
 14. **Screens read the ledger; destructive or installing code reads only the fresh-scan lists.**
     `AppInventory.ledger` (saved list at launch, last good list after a failed scan) is for display:
     statuses, rows, the Updates list. `AppInventory.versions` / `.apps` and
@@ -94,46 +96,66 @@ doing (task phases, measured bars, an activity indicator on every page) and has 
     (`installedForDecisions`, `install/InstalledLedger.kt:84`). Anything that deletes, installs,
     removes old game data, archives or decides "is it installed" uses only those, with one exception:
     the task manager may ask Android about one package (`GameTaskManager.installedKnowledge`,
-    `tasks/GameTaskManager.kt:470`), and then **nothing is deleted on that answer**. Never feed the
+    `tasks/GameTaskManager.kt:653`), and then **nothing is deleted on that answer**. Never feed the
     ledger into a decision, and never make `versions`/`apps` hold saved or stale data
     (`install/InstalledApps.kt:153-209`). A button on a ledger row that acts waits for a successful scan
-    of this run and says why if there is none (`whenListChecked`, `ui/Common.kt:262`, text from
+    of this run and says why if there is none (`whenListChecked`, `ui/Common.kt:268`, text from
     `listNotCheckedProblem`, `install/InstalledLedger.kt:95`).
 15. **An update may delete from `Android/obb/<package>` in exactly three ways, always one plain file at a
     time via `ObbInstaller.deleteFile` (`install/ObbInstaller.kt:54`).** (a) Files QuestShelf recorded as
     placed that the new entry no longer lists (only when the entry lists game data at all). (b)
     `main.<n>.<package>.obb` / `patch.<n>.<package>.obb` replaced by the same kind with another number
-    (a and b: `superfluous`, `update/UpdatePlanner.kt:148`). Never anything the new entry lists, never a
-    folder, never a name that is not a single plain file name. (c) Game data an update placed for itself
+    (a and b: `superfluous`, `update/UpdatePlanner.kt:193`). Never anything the new entry lists, never a
+    folder, never a name that is not a single plain file name. (a) and (b) are chosen only for an update
+    whose job installs the entry's APK, or for a game QuestShelf's own install record says it installed
+    at the installed version: an entry with game data and no APK (a data-only entry) for any other game
+    is refused before anything is downloaded, and chooses nothing as superseded (`dataOnlyRefusal`,
+    `update/UpdatePlanner.kt:167`). (c) Game data an update placed for itself
     and did not finish (`InstallRecord.pending`), when that update is abandoned (Delete download, a
     deleted folder, a changed catalog entry, or the sweep at start): only when a successful scan of this
     run shows the update never went in (package not installed, or still at the version installed when
     the file was placed), the file is exactly as it was placed (same size and non-zero modified time),
     and its name is not one the installed version uses (`placed`, `checked`, another pending entry)
-    (`resolveAbandoned`, `update/PendingGameData.kt:78`). Without a fresh scan the entry stays pending
-    and nothing is deleted. Do not add a fourth way without asking the owner.
+    (`resolveAbandoned`, `update/PendingGameData.kt:78`), and only when `ApkInstaller.hasOpenInstall`
+    (`install/ApkInstaller.kt:175`) says Android holds no committed install of the package (a prompt
+    left open by an earlier run may still go in). Without a fresh scan, or with an open or unknown
+    install, the entry stays pending and nothing is deleted. Pending game data is recorded **before** the
+    file is placed, and becomes the installed app's as soon as Android accepts the APK (`adoptPending`).
+    Do not add a fourth way without asking the owner.
 16. **A download folder belongs to one exact catalog version.** Never use files in it unless
     `.questshelf-download.json` matches the entry (`update/DownloadFolderRecord.kt`); a folder with
     files and no matching record is deleted, never resumed or offered for install.
 17. **Never add a feature that needs a new Android permission or sends data somewhere new without
     asking the owner.** `AndroidManifest.xml` is part of the contract.
-18. **Playful lines are added only through `QuipSituation` (`ui/Quips.kt:24`), with a case in
+18. **Playful lines are added only through `QuipSituation` (`ui/Quips.kt:28`), with a case in
     `ui/QuipsTest.kt`, and never on a forbidden surface:** archive, kept data or saves; any
-    `TaskState.Failed`, refused update or install failure; delete, uninstall and archive confirmations;
-    permissions, the helper, ADB advice; the system install prompt wait; removing old game data; the
-    scan-failed line; any problem notice. A playful line is always a second line under a plain status,
-    never in its place, shown only after a 2 s wait, and off when "Playful messages" is off. A task's
-    line is chosen only in `taskStatus` (`ui/TaskText.kt:76`), which returns no situation for a
-    forbidden state; `QuipsTest` and `UxTest` prove the forbidden surfaces stay plain.
-19. **Words for task states, page states and confirmations come from the pure functions** in
-    `ui/TaskText.kt`, `ui/ScreenText.kt` and `catalogProblemText` (`data/CatalogRepository.kt:52`), not
-    from strings inside composables. A new `TaskState` needs a branch in `stateStatus`
-    (`ui/TaskText.kt:86`), `shortTaskLabel`, `GameActions` and its flags in `tasks/TaskState.kt`, with
-    tests (`TaskTextTest`, `TaskStateTest`).
+    `TaskState.Failed`, refused update or install failure; delete, uninstall and archive confirmations
+    and notices; a retry or a stalled download; permissions, the helper, ADB advice; the system install
+    prompt wait; deleting downloaded files or removing old game data; a restore or any archived game's
+    package; the scan-failed line; any problem notice. A playful line is always a second line under a
+    plain status, never in its place, shown only after a 2 s wait, and off when "Playful messages" is
+    off. A task's line is chosen only in `taskStatus` (`ui/TaskText.kt:109`), and `mustStayPlain`
+    (`ui/TaskText.kt:131`) takes it away for every forbidden state whatever a branch names; a notice's
+    line is chosen only in `noticeQuip` (`ui/AppRoot.kt:371`), which gives one only to a Success notice
+    for an install or an update (the `Cheer.Freed` of a deleted download never gets one). There is no
+    `QuipSituation` for a retry or a delete. `QuipsTest`, `TaskUiTest` and `UxTest` prove the forbidden
+    surfaces stay plain.
+19. **Words for task states, page states, Storage rows and confirmations come from the pure functions**
+    in `ui/TaskText.kt`, `ui/ScreenText.kt`, `ui/StorageText.kt`, `tasks/JobMessages.kt` and
+    `catalogProblemText` (`data/CatalogRepository.kt:52`), not from strings inside composables. How many
+    tasks there are (rail badge, Downloads header, activity indicator) is `taskCounts`
+    (`ui/TaskCounts.kt:63`) only; no screen counts on its own. A new `TaskState` needs a branch in
+    `stateStatus` (`ui/TaskText.kt:152`), `shortTaskLabel`, `taskGroup` (`ui/TaskCounts.kt:40`),
+    `GameActions` and its flags in `tasks/TaskState.kt`, with tests (`TaskTextTest`, `TaskStateTest`).
 20. **Every action that deletes or uninstalls asks first**, in a dialog whose confirm button is a
     `DangerConfirmButton`, and its trigger is a `DangerButton` placed `DangerGap` away from the safe
     button (`ui/Controls.kt:60,148,162`). "Delete download" never runs without the dialog from
-    `deleteDownloadText` (`ui/TaskText.kt:299`) offering "Pause instead".
+    `deleteDownloadText` (`ui/TaskText.kt:371`) offering "Pause instead" where pausing is possible, on a
+    game's page and on Storage alike (one `DeleteDownloadDialog`, `ui/Common.kt:583`; the Storage row
+    follows its task through `folderOffer`, `ui/StorageText.kt:54`). A delete is never offered, and is
+    refused if pressed anyway, once the task's job is past its point of no return (the APK is with
+    Android, or game data is being placed or the job is finishing): `GameTaskManager.cancel` and
+    `deleteDownloadFolder` check `deleteRefusal` (`tasks/GameTaskManager.kt:302`) and say why.
 
 ## 3. Environment, build and git facts (Windows 11; shells are PowerShell and Git Bash)
 
@@ -170,33 +192,36 @@ assume which branch is checked out; look with `git status` / `git branch --show-
 | Add a new kind of library | Implement `CatalogSource`, wire in `CatalogRepository.sourceFor` (`data/CatalogRepository.kt:169`). **Ask the owner first** |
 | Load, cache, refresh the catalog; "last checked"; load-error wording | `data/CatalogRepository.kt` (`refresh` is latest-wins; `CatalogState`; `catalogProblemText`), `data/Settings.kt`, `CatalogProblemTextTest.kt` |
 | Change search ranking | `search/SearchIndex.kt`, `SearchIndexTest.kt` |
-| Change downloads (resume, checksum, retry) | `download/FileDownloader.kt` (one file, `If-Range`), `tasks/GameTaskManager.kt` (`downloadAll`) |
-| Change what an update downloads, skips or removes | `update/UpdatePlanner.kt` (`planUpdate`, pure), `UpdatePlannerTest.kt`; rule 15 |
+| Change downloads (resume, checksum, retry, size limit) | `download/FileDownloader.kt` (one file, `If-Range`, `FileSizeMismatchException`), `tasks/GameTaskManager.kt` (`downloadAll`), `FileDownloaderTest.kt`, `PipelineSafetyTest.kt` |
+| Change what an update downloads, skips or removes, or which entries are refused | `update/UpdatePlanner.kt` (`planUpdate`, `dataOnlyRefusal`, pure), `UpdatePlannerTest.kt`; rule 15 |
 | Change what happens to game data of an abandoned update | `update/PendingGameData.kt` (`resolveAbandoned`, pure), `GameTaskManager.cleanUpPending`, `PendingGameDataTest.kt`; rule 15 |
 | Change when an update is available, "Update all" | `update/Updates.kt` (`updateAvailable`, `updateAllChoice`), `UpdatesTest.kt` |
-| Change the Updates list, check, refresh timing | `update/UpdateCenter.kt`, `ui/UpdatesScreen.kt`, `install/InstalledLedger.kt` (`refreshDue`), `AppContainer` init |
+| Change the Updates list (including entries not offered), check, refresh timing | `update/UpdateCenter.kt`, `ui/UpdatesScreen.kt`, `install/InstalledLedger.kt` (`refreshDue`), `AppContainer` init |
 | Change the check of a downloaded APK | `update/ApkCheck.kt` (pure), `install/AndroidPackageFacts.kt` (Android side), `ApkCheckTest.kt` |
 | Change the download folder's version record | `update/DownloadFolderRecord.kt`, `GameTaskManager` (`prepareFolder`, `discardIfStale`) |
 | Change what QuestShelf remembers it installed | `update/InstallRecordStore.kt`, `GameTaskManager.saveInstallRecord` |
 | Change the installed-apps ledger or scan | `install/InstalledLedger.kt` (pure rules, store), `install/InstalledApps.kt` (scan, publish), `InstalledAppsTest.kt`, `InstalledLedgerTest.kt`; rule 14 |
-| Change the install flow and system prompt | `install/ApkInstaller.kt` (`ApkInstaller`, `InstallProgress`, `InstallStatusReceiver` in one file) |
+| Change the install flow, the commit point and the system prompt | `install/ApkInstaller.kt` (`ApkInstaller`, `InstallProgress`, `InstallStatusReceiver` in one file); the stop rules are in `GameTaskManager`'s `JobGate` (read `docs/ARCHITECTURE.md` section 4) |
 | Change how OBB files are placed, listed, deleted | `install/ObbInstaller.kt` |
-| Change a task state or the job's order | `tasks/TaskState.kt` (states, flags, steps), `tasks/GameTaskManager.kt` (read `docs/ARCHITECTURE.md` section 4 first); failure wording `tasks/InstallMessages.kt` |
-| Change what a task says on screen | `ui/TaskText.kt` (`taskStatus`, `shortTaskLabel`, `outcomeNotice`, `activitySummary`), `TaskTextTest.kt`; rules 18, 19 |
+| Change a task state or the job's order | `tasks/TaskState.kt` (states, flags, steps), `tasks/GameTaskManager.kt` (read `docs/ARCHITECTURE.md` section 4 first: the point of no return, `JobGate`, `deleteRefusal`); install failure wording `tasks/InstallMessages.kt` |
+| Change the words of a download failure, a lack of space, a cut-off download or a refused delete | `tasks/JobMessages.kt`, `JobMessagesTest.kt` (rule 13: never advise uninstalling) |
+| Change what a task says on screen | `ui/TaskText.kt` (`taskStatus`, `mustStayPlain`, `finishStillTrue`, `shortTaskLabel`, `outcomeNotice`, `activitySummary`), `TaskTextTest.kt`; rules 18, 19 |
+| Change how tasks are counted (rail badge, Downloads header, activity indicator) | `ui/TaskCounts.kt` (`taskGroup`, `taskCounts`, `downloadsHeader`, `TaskStateTimes`), `TaskTextTest.kt`, `TaskUiTest.kt`; rule 19 |
 | Change a page's loading, empty or error wording | `ui/ScreenText.kt`, `ScreenTextTest.kt`; the page itself in `ui/` |
-| Add or change a playful line | `ui/Quips.kt` (`QuipSituation`), `QuipsTest.kt`; rule 18 |
+| Change what the Storage page offers or says (download-folder rows, missing sizes, the kind of an archive notice, uninstall notices) | `ui/StorageText.kt` (pure), `StorageTextTest.kt`; the page itself `ui/StorageScreen.kt`, `StorageUiTest.kt` |
+| Add or change a playful line | `ui/Quips.kt` (`QuipSituation`), `QuipsTest.kt`; `mustStayPlain` and `noticeQuip` keep the forbidden surfaces plain; rule 18 |
 | Change buttons, bars, sizes | `ui/Controls.kt` (`PrimaryButton`, `DangerButton`, `ProgressBar`, `BusyBar`, `TargetHeight`...) |
 | Change storage measuring or deleting | `storage/StorageRepository.kt` |
 | Change any path check | `util/SafePaths.kt` (the only containment check) |
 | Keep a damaged private file | `util/UnreadableCopies.kt` (used by the ledger, install record and archive stores) |
 | Change archive steps, records, reconciliation | `archive/ArchiveManager.kt`, `archive/ArchiveStore.kt`, `ArchiveManagerTest.kt` |
 | Change archive wording or restore rules | `archive/ArchiveText.kt` (rule 11); dialogs in `ui/StorageScreen.kt` (`archiveDialogText`, `deleteKeptDialogText`) |
-| Add a button that opens a system settings screen | `SystemScreen`, `systemScreenProblem`, `openSystemScreen` in `ui/Common.kt:204-244` (rule 12) |
+| Add a button that opens a system settings screen | `SystemScreen`, `systemScreenProblem`, `openSystemScreen` in `ui/Common.kt:210-251` (rule 12) |
 | Add or change a shell command | `privileged/ShellCommand.kt` (factory + answer parser), `ShellCommandTest.kt`. Section 5, rule 8 |
 | Change helper connection or advice text | `privileged/AdbShellHelper.kt`; real ADB only in `privileged/DadbLinkOpener.kt`; key `privileged/AdbKeyStore.kt` |
 | Change a screen | `ui/LibraryScreen.kt`, `GameDetailScreen.kt`, `DownloadsScreen.kt`, `UpdatesScreen.kt`, `StorageScreen.kt`, `SettingsScreen.kt`; shared pieces (`TaskProgress`, `GameActions`, dialogs, banners, `statusOf`, `InstalledScanLine`) `ui/Common.kt`; rail, activity indicator, notice bar `ui/AppRoot.kt` |
 | Give a screen something new to read or call | `AppServices.kt` **and** `app/src/test/.../screenshots/FakeServices.kt` (section 7, rule 4) |
-| Show a message that has no other place | `Notices.kt` (`Notices.post`, `launchReporting`, `uninstallProblem`) |
+| Show a message that has no other place | `Notices.kt` (`Notices.post`, `launchReporting`, `uninstallProblem`); its kind (Problem, Info, Success) decides how it looks and whether it may carry a cheer |
 | Wire a new long-lived object | `AppContainer` in `QuestShelfApp.kt:79` (no DI framework; order matters, ARCHITECTURE section 1) |
 | Change permissions, service, receiver, window | `app/src/main/AndroidManifest.xml` |
 | Change number or date formatting | `util/Format.kt` (`formatBytes`, `formatEta`, `formatWhen`) |
@@ -216,36 +241,40 @@ same change, including the hostile input.
 
 | Where | What it defends against |
 | --- | --- |
-| `data/Catalog.kt:79-82` `PackageNames.isValid` | The **one** package-name rule, used by `Game.isValid`, every shell command (`privileged/ShellCommand.kt:69`), `ArchiveStore` (`archive/ArchiveStore.kt:88`), `InstallRecordStore` (`update/InstallRecordStore.kt:107`) and `InstalledLedgerStore` (`install/InstalledLedger.kt:206`). Do not write a second regex. |
+| `data/Catalog.kt:79-82` `PackageNames.isValid` | The **one** package-name rule, used by `Game.isValid`, every shell command (`privileged/ShellCommand.kt:69`), `ArchiveStore` (`archive/ArchiveStore.kt:103`), `InstallRecordStore` (`update/InstallRecordStore.kt:122,193`) and `InstalledLedgerStore` (`install/InstalledLedger.kt:221`). Do not write a second regex. |
 | `data/Catalog.kt:52` `Game.isValid`, `:111` `RemoteFile.isValid` | Blank id/title, bad package name, non-http(s) or negative-size files, duplicate file names (case-insensitive), names clashing with `<name>.part` / `<name>.tmp`. |
 | `data/Catalog.kt:42` `safeId`, `:96` `fileName` | One safe path segment each (no `/`, no leading dot, never blank). |
 | `data/CatalogSource.kt:61-85` `sanitizeCatalog` | Resolve links, drop invalid entries, duplicate ids and taken folder names; **a picture address that is not http(s) is dropped** (`picture`, `:69`), so the image loader never opens `file:` or `content:` addresses. Used for fresh catalogs **and** the cached copy (`data/CatalogRepository.kt:189`). |
-| `util/SafePaths.kt:19,31` `isSingleSegment`, `childOf` | The single containment check. Used wherever a name becomes a written or deleted path: `install/ObbInstaller.kt:31,46,85,89`, `tasks/GameTaskManager.kt:146,150,360,410,979`, `storage/StorageRepository.kt:136`. |
+| `util/SafePaths.kt:19,31` `isSingleSegment`, `childOf` | The single containment check. Used wherever a name becomes a written or deleted path: `install/ObbInstaller.kt:31,46,94,98`, `tasks/GameTaskManager.kt:254,258,530,593,600,604,1374`, `storage/StorageRepository.kt:136`. |
 | `storage/StorageRepository.kt:134-153` `deleteLeftover` | Deletes only a direct child of `Android/obb`; refuses while the installed list is empty (not loaded, or the scan failed) or the package is installed; reports why. |
-| `tasks/GameTaskManager.kt:214-231,359-384` | `cancel` and `deleteDownloadFolder` touch only a direct child of the download root; failures are reported. |
+| `tasks/GameTaskManager.kt:359-382,529-557` | `cancel` and `deleteDownloadFolder` touch only a direct child of the download root; failures are reported; both are refused, with the reason, once the job is past its point of no return (`deleteRefusal`, `:302`). |
 | `install/InstalledApps.kt:219-236` `androidScan` | System apps and QuestShelf are left out of `apps`, the list archive and the Storage deletes may use. |
-| `download/FileDownloader.kt:105-124`, `:190-195` | A file reaches its final name only after size and optional SHA-256 checks (a wrong checksum deletes the part file, fails for good); 4xx except 408/429 is permanent. |
-| `download/FileDownloader.kt:75-88`, `:141-149`, `:243` | **Resume** sends `If-Range` with the saved validator (strong ETag, else Last-Modified), kept in `.<name>.validator` next to the part file; a changed file or a server that ignores it starts over; a part with no validator and no size or checksum to verify by is dropped. |
-| `install/ApkInstaller.kt:152`, `:104-106` | Session bound to the catalog's package name; install refused if a downloaded APK is missing. |
+| `download/FileDownloader.kt:133-153`, `:228-233` | A file reaches its final name only after size and optional SHA-256 checks (a wrong checksum deletes the part file, fails for good); 4xx except 408/429 is permanent. |
+| `download/FileDownloader.kt:99-112`, `:171-179`, `:392` | **Resume** sends `If-Range` with the saved validator (strong ETag, else Last-Modified), kept in `.<name>.validator` next to the part file; a changed file or a server that ignores it starts over; a 206 is joined only if its `Content-Range` starts where the part ends (`:236-243`); a part with no validator and no size or checksum to verify by is dropped; the old part is removed before a new file's validator is saved. |
+| `download/FileDownloader.kt:93-96`, `:256-330`, `:364` | **The catalog size is a limit.** Nothing is written past it, and the byte that completes it is written only after the answer has ended. A server file certainly of another size (announced length, `Content-Range` total of a 206 or 416, a byte past the size, a short answer with a definite end) is a permanent `FileSizeMismatchException` and the part is discarded; a short answer with no definite end stays retryable. Progress never passes the total. |
+| `install/ApkInstaller.kt:213`, `:137-139` | Session bound to the catalog's package name; install refused if a downloaded APK is missing. |
+| `install/ApkInstaller.kt:136-181`, `:205-262`; `tasks/GameTaskManager.kt:77-140,290-294,1131-1136` | **Point of no return.** `mayCommit` asks the job's `JobGate` right before `session.commit`; after the commit the job is never cancelled and the installer abandons or forgets it only when the whole app scope ends: Stop only asks Android to drop it (it may ignore that), and the job ends with Android's real answer. `hasOpenInstall` (`:175`) tells whether Android still holds a committed install of a package. |
 | `install/ObbInstaller.kt:79-137`, `putBack` `:157` | New OBB goes to `<name>.tmp`, swapped in by one atomic rename; the old file survives any failure; a download moved into `.tmp` is put back, never deleted. |
-| `tasks/GameTaskManager.kt:671-682`, `update/UpdatePlanner.kt:58` | Refuses a download without enough free space (rest of the download, APK copy, largest game-data working copy, 256 MB); failure kind `NotEnoughSpace`. |
-| `ui/StorageScreen.kt:483-567`, `ui/Common.kt:458-492` | Every delete, uninstall or archive action asks for confirmation first, on Storage and on a game's page (rule 20). |
+| `tasks/GameTaskManager.kt:922-929`, `update/UpdatePlanner.kt:58` | Refuses a download without enough free space (rest of the download, APK copy, largest game-data working copy, 256 MB); failure kind `NotEnoughSpace`. |
+| `ui/StorageScreen.kt:514-699`, `ui/Common.kt:501-568` | Every delete, uninstall or archive action asks for confirmation first, on Storage and on a game's page (rule 20). |
 
 **Updates and the ledger**
 
 | Where | What it defends against |
 | --- | --- |
-| `update/DownloadFolderRecord.kt:66-67` `isStale`; `GameTaskManager.kt:432-455` (`discardIfStale`, `prepareFolder`), `:276-296` (`restoreFromDisk`), `:515-530` (`stateFromDisk`) | **Folder staleness.** A folder with files and no record matching exactly this catalog entry is deleted before anything is downloaded into it; restore never offers it as ready; a `.part` from another version is never resumed. Held under `folderLock` (`:127`). |
-| `update/UpdatePlanner.kt:97-146` `planUpdate`, `inPlace` | A game-data file is "in place" only if name, size and (when the catalog gives one) checksum match; a checksum without a known hash means hash first; no size and no checksum means download again. |
-| `update/UpdatePlanner.kt:148-163` `superfluous`, `install/ObbInstaller.kt:54` `deleteFile`, `GameTaskManager.kt:959-967` | **Superfluous-file rule** (rule 15 a, b): only recorded-placed files no longer listed, and other-numbered expansion files of this package; never a listed name (case-insensitive), never a non-single-segment name; `deleteFile` removes one plain file via `SafePaths`, never a folder. Removal is last and a failure is a notice. |
-| `update/PendingGameData.kt:78-125` `resolveAbandoned`, `GameTaskManager.kt:995-1045` `cleanUpPending` | **Abandoned-update rule** (rule 15 c): deletes only with a fresh scan showing the update never went in, only files exactly as placed, never a name the installed version or another pending entry uses; nothing while another job of the package runs; `Unknown` or an unconfirmed answer keeps the entry. |
-| `update/ApkCheck.kt:58-71`, `:78-88`; `GameTaskManager.kt:563-581` | **Pre-install check** of the downloaded APK, before the system prompt: wrong package, older version, different publisher key block it (`Failed(blocked = true)`). A key rotation or anything unreadable goes on to Android, which stays the judge. |
+| `update/DownloadFolderRecord.kt:66-67` `isStale`; `GameTaskManager.kt:615-638` (`discardIfStale`, `prepareFolder`), `:431-458` (`restoreFromDisk`), `:728-743` (`stateFromDisk`) | **Folder staleness.** A folder with files and no record matching exactly this catalog entry is deleted before anything is downloaded into it; restore never offers it as ready; a `.part` from another version is never resumed. Held under `folderLock` (`:214`). |
+| `update/UpdatePlanner.kt:101-143` `planUpdate`, `:181-191` `inPlace` | A game-data file is "in place" only if name, size and (when the catalog gives one) checksum match; a checksum without a known hash means hash first; no size and no checksum means download again. |
+| `update/UpdatePlanner.kt:193-208` `superfluous`, `install/ObbInstaller.kt:54` `deleteFile`, `GameTaskManager.kt:1354-1362` `removeSuperfluous` | **Superfluous-file rule** (rule 15 a, b): only recorded-placed files no longer listed, and other-numbered expansion files of this package; never a listed name (case-insensitive), never a non-single-segment name; `deleteFile` removes one plain file via `SafePaths`, never a folder. Removal is last and a failure is a notice. |
+| `update/PendingGameData.kt:78-125` `resolveAbandoned`, `GameTaskManager.kt:1392-1453` `cleanUpPending` | **Abandoned-update rule** (rule 15 c): deletes only with a fresh scan showing the update never went in, only files exactly as placed, never a name the installed version or another pending entry uses; nothing while another job of the package runs or while `hasOpenInstall` is true or unknown; `Unknown` or an unconfirmed answer keeps the entry. |
+| `update/ApkCheck.kt:58-71`, `:78-88`; `GameTaskManager.kt:778-796` | **Pre-install check** of the downloaded APK, before the system prompt: wrong package, older version, different publisher key block it (`Failed(blocked = true)`). A key rotation or anything unreadable goes on to Android, which stays the judge. |
 | `install/InstalledLedger.kt:84` `installedForDecisions`; `install/InstalledApps.kt:153-209` | **Fresh-scan rule** (rule 14): `versions`/`apps` are filled only by a successful scan of this run and emptied by a failed one; an empty scan answer counts as a failure (`:155`); an older scan that finishes late is dropped (`:162`); one notice per failure streak (`:201`). |
-| `GameTaskManager.kt:470-489` `installedKnowledge`, `update/UpdatePlanner.kt:97,130` | With no working scan Android is asked about the one package; that answer is marked unconfirmed and `planUpdate(..., installedVersionConfirmed = false)` chooses nothing for removal. |
-| `GameTaskManager.kt:540-546,806-814` | The update's decisions rest on `refreshNow()` scans made at job start and again before installing. |
-| `ui/Common.kt:262` `whenListChecked`, `install/InstalledLedger.kt:95` | Uninstall, archive and delete actions on ledger rows wait for a successful scan of this run and say why (re-checked when the dialog is confirmed). |
-| `update/Updates.kt:37` `updateAllChoice`, `tasks/TaskState.kt:140` | "Update all" leaves out updates whose task is `Failed(blocked)` for this exact entry, and says so. |
-| `update/InstallRecordStore.kt:107,134`, `util/UnreadableCopies.kt:14` | Records are keyed by valid package names; a record is forgotten only when the fresh list is loaded and Android confirms the package is gone; a damaged store file is kept under a numbered `.unreadable` name, never over an earlier copy. |
+| `GameTaskManager.kt:653-672` `installedKnowledge`, `update/UpdatePlanner.kt:101,134` | With no working scan Android is asked about the one package; that answer is marked unconfirmed and `planUpdate(..., installedVersionConfirmed = false)` chooses nothing for removal. |
+| `GameTaskManager.kt:753,1089` | The update's decisions rest on `refreshNow()` scans made at job start and again before installing. |
+| `ui/Common.kt:268` `whenListChecked`, `install/InstalledLedger.kt:95` | Uninstall, archive and delete actions on ledger rows wait for a successful scan of this run and say why (re-checked when the dialog is confirmed). |
+| `update/Updates.kt:37` `updateAllChoice`, `tasks/TaskState.kt:162` | "Update all" leaves out updates whose task is `Failed(blocked)` for this exact entry, and says so. |
+| `update/InstallRecordStore.kt:122,149,175`, `util/UnreadableCopies.kt:14` | Records are keyed by valid package names; a record is forgotten only when the fresh list is loaded and Android confirms the package is gone; a damaged store file is kept under a numbered `.unreadable` name, never over an earlier copy; **a file that could not be read is never saved over**: changes read it again first and throw if it still cannot be read (the same in `ArchiveStore`, `archive/ArchiveStore.kt:138`; `InstalledLedgerStore` moves such a file aside before saving and refuses to save if it cannot, `install/InstalledLedger.kt:241-248`). |
+| `update/UpdatePlanner.kt:157,167`; `tasks/GameTaskManager.kt:892-895,1098-1101` | **Data-only entries** (game data, no APK): refused before anything is downloaded, and again before the install, unless QuestShelf's own install record shows it installed the version that is installed now (`dataOnlyRefusal`, `installedByQuestShelf`); not offered as an update (`update/UpdateCenter.kt:70`); nothing is chosen as superseded for such a game without that record. |
+| `tasks/GameTaskManager.kt:1166-1173,1181,1201-1226,1290-1325` | After Android accepts the APK nothing cuts the job short (`NonCancellable`): pending game data becomes the installed app's at once (`adoptPending`), and the install record is saved at the start of `finish`, before old data is removed, before the download is deleted and before waiting for Android's list. Pending data is recorded before the file is placed (`placeOne`); a record that cannot be saved stops the placing. |
 
 **Privileged shell (archive helper)**
 
@@ -254,9 +283,9 @@ same change, including the hostile input.
 | `privileged/ShellCommand.kt:15` | Private constructor; only the six factories (`:36,40,49,55,59,63`) can make a command. No factory takes free text. |
 | `privileged/ShellCommand.kt:66-76` | Package names pass `PackageNames.isValid`; user id is a non-negative `Int`; the only paths are `/sdcard/Android/obb/<pkg>` and `/sdcard/Android/data/<pkg>`. |
 | `privileged/ShellCommand.kt:88-129` `ShellAnswers` | Strict parsers: "Success" only on exit 0 with a line exactly `Success`; exact package match; anything unexpected is `null` (unknown). |
-| `privileged/AdbShellHelper.kt:126-136` | `Connected` only after `id` shows uid 2000. |
-| `privileged/PrivilegedShell.kt:42-51`, `QuestShelfApp.kt:122-124` | Only `ArchiveManager` gets the `PrivilegedShell`; `AppServices.helper` is a `HelperController` wrapped by delegation. The only `privileged/` import under `ui/` is `HelperState` (`ui/Common.kt:58`, `SettingsScreen.kt:40`, `StorageScreen.kt:78`). |
-| `archive/ArchiveStore.kt:88-105`, `:164-165` | Invalid package names dropped on load (reported once, original kept under a numbered `.unreadable` name); icon file names only for valid packages. |
+| `privileged/AdbShellHelper.kt:130-140` | `Connected` only after `id` shows uid 2000. |
+| `privileged/PrivilegedShell.kt:47-61`, `QuestShelfApp.kt:122-124` | Only `ArchiveManager` gets the `PrivilegedShell`; `AppServices.helper` is a `HelperController` wrapped by delegation. The only `privileged/` import under `ui/` is `HelperState` (`ui/Common.kt:63`, `SettingsScreen.kt:40`, `StorageScreen.kt:80`). |
+| `archive/ArchiveStore.kt:93-118`, `:198-199` | Invalid package names dropped on load (reported once, original kept under a numbered `.unreadable` name); icon file names only for valid packages. |
 | `archive/ArchiveManager.kt:380-433` | Full uninstall only for a finished record whose app is **confirmed not installed** (`:388-394`). |
 | `privileged/AdbKeyStore.kt:15-56` | Key in the app's private folder; temp names then moved, private key last. |
 
@@ -276,7 +305,7 @@ calls only feed the progress text.
   fails on: Gradle failure, no test results, failed tests, **skipped or ignored tests**, no screenshot
   tests, fewer PNGs than screenshot tests, no APK, no lint report, lint errors. It ends with
   `RESULT: OK` or `RESULT: FAILED` and reasons. Quote that.
-- `screenshots.ps1` re-renders the screenshot tests (`--rerun`) into `docs/screenshots/` (32 PNGs
+- `screenshots.ps1` re-renders the screenshot tests (`--rerun`) into `docs/screenshots/` (33 PNGs
   today). After a UI change **open and look at the affected images**. Screenshots freeze animation,
   the clock and the playful-line seed (`LocalStillMotion`, `LocalClock`, `QuipConfig`).
 - While iterating: `.\gradlew.bat :app:testDebugUnitTest`, `.\gradlew.bat assembleDebug`.
@@ -284,20 +313,21 @@ calls only feed the progress text.
 
 ### What has and has not been verified
 
-- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (545 test methods
-  today, 32 of them screenshot tests). Run it; do not assume it still passes.
+- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (691 test methods
+  today, 33 of them screenshot tests, 0 lint errors). Run it; do not assume it still passes.
 - **Never verified on a device:** the system install prompt flow, whether it appears after the APK is
-  handed over and whether "Stop install" closes it; writing into `Android/obb` with only "Install
+  handed over, whether "Stop install" makes Android drop a committed install, and what the task then
+  says; whether Delete download and Pause are refused at the right moments; writing into `Android/obb` with only "Install
   unknown apps" (including the atomic move and deleting old or abandoned files); the foreground service
   and notification; exact sizes via usage access; **all of archive mode**; **all of the updater and
   ledger** (Android accepting an update over the installed copy and keeping saves, what
   `AndroidPackageFacts` reads, how long hashing or reading a multi-gigabyte file takes, what the package
-  scan returns); `If-Range` resume against a real server; and **all of the UX upgrade as seen in a
+  scan returns); `If-Range` resume against a real server, and a server file of another size than the catalog's; and **all of the UX upgrade as seen in a
   headset** (legibility, target sizes, whether bars move on huge files, timing of the stall and retry
   texts, the notice bar at the panel edge). `docs/HEADSET-TESTING.md` is the list.
 - No direct tests: `DownloadService`, `AndroidAppFacts`, `AndroidPackageFacts`, `androidScan`,
   `formatBytes`/`formatSpeed`/`formatEta`, and the exact timing of the retry loop in `downloadAll`
-  (its outcomes are covered by `TaskPhasesTest`). Add a seam as part of your change if you need one.
+  (its outcomes are covered by `TaskPhasesTest` and `PipelineSafetyTest`). Add a seam as part of your change if you need one.
 
 ## 7. Definition of done and working rules
 
@@ -330,16 +360,16 @@ Working rules:
 - **Read a file fully before editing it.** `GameTaskManager.kt`, `UpdatePlanner.kt`, `InstalledApps.kt`,
   `FileDownloader.kt`, `ApkInstaller.kt`, `ArchiveManager.kt` have ordering that matters.
 - **Keep changes scoped.** No drive-by refactors; mention separate problems in your report.
-- Errors go to the user through state: `TaskState.Failed(message)` (`tasks/GameTaskManager.kt:166`),
-  `CatalogState.error`, `ArchiveResult` via notices, and `launchReporting` (`Notices.kt:91`) for work
-  started from a screen; follow `ui/Common.kt:485-488`.
-- Never catch `CancellationException` without rethrowing it (`tasks/GameTaskManager.kt:161`).
+- Errors go to the user through state: `TaskState.Failed(message)` (`start`, `tasks/GameTaskManager.kt:273-279`; a failure worded for the user travels as `JobFailedException`, `:68`),
+  `CatalogState.error`, `ArchiveResult` via notices, and `launchReporting` (`Notices.kt:95`) for work
+  started from a screen; follow `ui/Common.kt:535-551`.
+- Never catch `CancellationException` without rethrowing it (`tasks/GameTaskManager.kt:271-272`).
 - Blocking file, network or package-manager work belongs on `Dispatchers.IO`. See ARCHITECTURE section 5.
 - UI text is plain and friendly for a headset: what happened and what to do next, no class names.
   Status and secondary text is at least 14 sp, body text and buttons 16 sp (`ui/Common.kt:98`), buttons at
   least `TargetHeight` (48 dp), bars `BarHeight` (8 dp). Messages not about an archive record are inline and
   must stay as careful: the archive results in `ArchiveManager.kt` (`:313`, `:342`), `archiveDialogText` /
-  `deleteKeptDialogText` (`ui/StorageScreen.kt:932,943`), `NEEDS_HELPER_TEXT` (`:926`). Do not make any
+  `deleteKeptDialogText` (`ui/StorageScreen.kt:1065,1076`), `NEEDS_HELPER_TEXT` (`:1059`). Do not make any
   of them stronger.
 - Do not run commands that delete or overwrite the user's files outside the project.
 
@@ -349,11 +379,12 @@ Working rules:
 - Long-lived objects are plain classes built once in `AppContainer`, exposed to screens through the
   interfaces in `AppServices.kt` (`UpdateController` `:50`; `ArchiveController` and `HelperController`
   sit next to their implementations). The task manager sees only narrow interfaces so tests can fake
-  them: `AppInstaller` (`install/ApkInstaller.kt:55`), `InstalledVersions` (`install/InstalledApps.kt:34`),
+  them: `AppInstaller` (`install/ApkInstaller.kt:69`), `InstalledVersions` (`install/InstalledApps.kt:34`),
   `PackageFacts` (`update/ApkCheck.kt:21`).
 - Seams for tests are constructor parameters with production defaults (`ObbInstaller(obbRoot, move,
-  remove)`, `deleteTree`, `hash`, `clock`, `retryDelayMs`, `stallAfterMs`, `InstalledApps(scanner, clock)`,
-  `AdbLinkOpener`, `AppFacts`, `io`, `CatalogRepository(isOnline)`).
+  remove)`, `deleteTree`, `hash`, `clock`, `retryDelayMs`, `stallAfterMs`, `fetch`, `onStateChange`,
+  `installedListTimeoutMs` (those on `GameTaskManager`), `FileDownloader(hash)`, the stores' `read`,
+  `InstalledApps(scanner, clock)`, `AdbLinkOpener`, `AppFacts`, `io`, `CatalogRepository(isOnline)`).
 - UI state is `StateFlow` read with `collectAsStateWithLifecycle()`. Time-dependent text reads
   `rememberNow()` (`ui/Controls.kt:42`), never the clock directly, so it ticks and tests can freeze it.
 - Names from outside go through `RemoteFile.fileName`, `Game.safeId`, `PackageNames.isValid` and
