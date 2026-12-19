@@ -370,7 +370,15 @@ private fun stateStatus(task: GameTask, now: Long, inStateMs: Long, installedVer
 fun quipSituationFor(task: GameTask, archived: Boolean = false): QuipSituation? =
     taskStatus(task, now = 0, inStateMs = 0, archived = archived).quip
 
-/** A few words describing a task, for cards, list rows and the activity indicator. Null when there is nothing to say. */
+/**
+ * A few words describing [task], for cards and the activity indicator: [shortTaskLabel] of its
+ * state, except a stop that waits for Android's answer ([stopWaitsForAndroid]), which is not one to
+ * confirm. Null when there is nothing to say.
+ */
+fun shortTaskLabel(task: GameTask?): String? =
+    if (task != null && stopWaitsForAndroid(task)) STOP_WAITS_LABEL else shortTaskLabel(task?.state)
+
+/** A few words describing a task in [state], for cards, list rows and the activity indicator. Null when there is nothing to say. */
 fun shortTaskLabel(state: TaskState?): String? = when (state) {
     null, TaskState.Done -> null
     is TaskState.Preparing -> "Getting ready"
@@ -593,7 +601,7 @@ fun activitySummary(tasks: Collection<GameTask>, archive: Collection<ArchiveProg
             jobsText = jobsText,
             failedText = failedPart,
             title = main.game.title,
-            status = if (stopWaitsForAndroid(main)) STOP_WAITS_LABEL else shortTaskLabel(main.state).orEmpty(),
+            status = shortTaskLabel(main).orEmpty(),
             fraction = measuredFraction(main.state),
             failed = anyFailed,
             working = true,
