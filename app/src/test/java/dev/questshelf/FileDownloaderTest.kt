@@ -11,8 +11,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -25,6 +28,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 class FileDownloaderTest {
@@ -184,5 +188,156 @@ class FileDownloaderTest {
         downloader.download(remote(size = 0), dest())
 
         assertEquals(content, dest().readText())
+    }
+
+    // ---- resuming only the same file ----
+
+    /**
+     * A file on a server that honours `Range` and `If-Range` like a real one: a `Range` request
+     * without `If-Range` gets the rest of whatever the file is now; with an `If-Range` that no
+     * longer matches it gets the whole file. [cutAfter] bytes into the next answer, the connection drops.
+     */
+    private inner class ServedFile(var body: String, var etag: String?, var lastModified: String?) : Dispatcher() {
+        @Volatile
+        var cutAfter: Int? = null
+
+        override fun dispatch(request: RecordedRequest): MockResponse {
+            val range = request.getHeader("Range")?.removePrefix("bytes=")?.removeSuffix("-")?.toIntOrNull()
+            val ifRange = request.getHeader("If-Range")
+            val sameFile = ifRange == null || ifRange == etag || ifRange == lastModified
+            val from = if (range != null && sameFile) range else 0
+            val response = MockResponse().setResponseCode(if (from > 0) 206 else 200)
+            etag?.let { response.setHeader("ETag", it) }
+            lastModified?.let { response.setHeader("Last-Modified", it) }
+            if (from > 0) response.setHeader("Content-Range", "bytes $from-${body.length - 1}/${body.length}")
+            val rest = body.substring(from)
+            val cut = cutAfter
+            cutAfter = null
+            return if (cut == null) {
+                response.setBody(rest)
+            } else {
+                // The full length is announced, then the connection ends early.
+                response.setBody(rest.substring(0, cut)).setHeader("Content-Length", rest.length)
+                    .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+            }
+        }
+    }
+
+    /** Starts a download from [file] that stops after [bytes] bytes, leaving a part file. */
+    private fun interrupted(file: ServedFile, remote: RemoteFile, bytes: Int) = runBlocking {
+        file.cutAfter = bytes
+        try {
+            downloader.download(remote, dest())
+            fail("the download should have been cut off")
+        } catch (e: IOException) {
+            // Expected: the connection dropped.
+        }
+        assertEquals(bytes.toLong(), FileDownloader.partFile(dest()).length())
+    }
+
+    @Test
+    fun aResumeAsksForTheSameFileWithIfRange() = runBlocking {
+        val file = ServedFile(content, etag = "\"v1\"", lastModified = "Tue, 01 Dec 2026 10:00:00 GMT")
+        server.dispatcher = file
+        interrupted(file, remote(size = 0), 5)
+
+        downloader.download(remote(size = 0), dest())
+
+        assertEquals(content, dest().readText())
+        server.takeRequest()
+        val resumed = server.takeRequest()
+        assertEquals("bytes=5-", resumed.getHeader("Range"))
+        assertEquals("\"v1\"", resumed.getHeader("If-Range"))
+    }
+
+    @Test
+    fun aFileThatChangedOnTheServerIsDownloadedAgainNotJoined() = runBlocking {
+        val file = ServedFile(content, etag = "\"v1\"", lastModified = null)
+        server.dispatcher = file
+        interrupted(file, remote(size = 0), 5)
+        // The server now has another file under the same address; the catalog gives no size or checksum.
+        file.body = "HELLO WORLD, AGAIN"
+        file.etag = "\"v2\""
+
+        downloader.download(remote(size = 0), dest())
+
+        assertEquals("HELLO WORLD, AGAIN", dest().readText())
+    }
+
+    @Test
+    fun theRestOfAnotherFileFromAServerThatIgnoresIfRangeIsNotJoined() = runBlocking {
+        val file = ServedFile(content, etag = "\"v1\"", lastModified = null)
+        server.dispatcher = file
+        interrupted(file, remote(size = 0), 5)
+        // This server sends the rest of its new file whatever If-Range says, but names the new file.
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (request.getHeader("Range") != null) {
+                    MockResponse().setResponseCode(206).setHeader("ETag", "\"v2\"").setBody(" WORLD, AGAIN")
+                } else {
+                    MockResponse().setHeader("ETag", "\"v2\"").setBody("HELLO WORLD, AGAIN")
+                }
+        }
+
+        downloader.download(remote(size = 0), dest())
+
+        assertEquals("HELLO WORLD, AGAIN", dest().readText())
+    }
+
+    @Test
+    fun theValidatorIsGoneOnceTheFileIsComplete() = runBlocking {
+        val file = ServedFile(content, etag = "\"v1\"", lastModified = null)
+        server.dispatcher = file
+        interrupted(file, remote(size = 0), 5)
+        assertTrue(FileDownloader.validatorFile(dest()).isFile)
+
+        downloader.download(remote(size = 0), dest())
+
+        assertFalse(FileDownloader.validatorFile(dest()).exists())
+        // The name can never be a catalog file's (those never start with a dot).
+        assertTrue(FileDownloader.validatorFile(dest()).name.startsWith("."))
+    }
+
+    @Test
+    fun withoutAStrongETagTheLastModifiedDateIsTheValidator() = runBlocking {
+        val date = "Tue, 01 Dec 2026 10:00:00 GMT"
+        val file = ServedFile(content, etag = "W/\"weak\"", lastModified = date)
+        server.dispatcher = file
+        interrupted(file, remote(size = 0), 5)
+
+        downloader.download(remote(size = 0), dest())
+
+        assertEquals(content, dest().readText())
+        server.takeRequest()
+        assertEquals(date, server.takeRequest().getHeader("If-Range"))
+    }
+
+    @Test
+    fun fromAServerWithoutValidatorsAPartIsNotResumedWhenNothingCouldCatchAMix() = runBlocking {
+        val file = ServedFile(content, etag = null, lastModified = null)
+        server.dispatcher = file
+        interrupted(file, remote(size = 0), 5)
+        file.body = "HELLO WORLD, AGAIN"
+
+        downloader.download(remote(size = 0), dest())
+
+        assertEquals("HELLO WORLD, AGAIN", dest().readText())
+        server.takeRequest()
+        assertNull("resumed with nothing to tell the files apart", server.takeRequest().getHeader("Range"))
+    }
+
+    @Test
+    fun fromAServerWithoutValidatorsAPartIsStillResumedWhenTheCatalogGivesTheSize() = runBlocking {
+        val file = ServedFile(content, etag = null, lastModified = null)
+        server.dispatcher = file
+        interrupted(file, remote(), 5)
+
+        downloader.download(remote(), dest())
+
+        assertEquals(content, dest().readText())
+        server.takeRequest()
+        val resumed = server.takeRequest()
+        assertEquals("bytes=5-", resumed.getHeader("Range"))
+        assertNull(resumed.getHeader("If-Range"))
     }
 }

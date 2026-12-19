@@ -2,6 +2,7 @@ package dev.questshelf.install
 
 import android.os.Environment
 import dev.questshelf.data.RemoteFile
+import dev.questshelf.update.DiskFile
 import dev.questshelf.util.SafePaths
 import java.io.File
 import java.io.IOException
@@ -19,6 +20,8 @@ class ObbInstaller(
     private val obbRoot: () -> File = { File(Environment.getExternalStorageDirectory(), "Android/obb") },
     /** Renames a file; false if that is not possible (for example across file systems). Replaced in tests. */
     private val move: (from: File, to: File) -> Boolean = { from, to -> from.renameTo(to) },
+    /** Deletes one file; false if it is still there. Replaced in tests. */
+    private val remove: (File) -> Boolean = { it.delete() },
 ) {
     /** The shared Android/obb folder. */
     val root: File get() = obbRoot()
@@ -27,11 +30,32 @@ class ObbInstaller(
     @Throws(IOException::class)
     fun dirFor(packageName: String): File = SafePaths.childOf(root, packageName)
 
-    /** True if [file] is already in the game's data folder. */
+    /**
+     * The plain files directly in `Android/obb/<packageName>` (folders left out); empty if there is
+     * no such folder or it cannot be listed. Whether one of them is the catalog's file is decided by
+     * `dev.questshelf.update.planUpdate`, never by its name alone.
+     */
     @Throws(IOException::class)
-    fun isInPlace(packageName: String, file: RemoteFile): Boolean {
-        val target = SafePaths.childOf(dirFor(packageName), file.fileName)
-        return target.isFile && (file.size <= 0 || target.length() == file.size)
+    fun listFiles(packageName: String): List<DiskFile> =
+        dirFor(packageName).listFiles().orEmpty()
+            .filter { it.isFile }
+            .map { DiskFile(it.name, it.length(), it.lastModified()) }
+
+    /** The game-data file [name] of [packageName]. Throws if [name] is not a plain file name directly in that folder. */
+    @Throws(IOException::class)
+    fun fileFor(packageName: String, name: String): File = SafePaths.childOf(dirFor(packageName), name)
+
+    /**
+     * Deletes the one file [name] in `Android/obb/<packageName>`. Only a plain file directly in
+     * that folder ([SafePaths.childOf]); a folder of that name is never touched. True once it is
+     * gone (or was not there), false if it could not be deleted.
+     */
+    @Throws(IOException::class)
+    fun deleteFile(packageName: String, name: String): Boolean {
+        val target = fileFor(packageName, name)
+        if (!target.exists()) return true
+        if (!target.isFile) return false
+        return remove(target) || !target.exists()
     }
 
     /**
@@ -46,9 +70,17 @@ class ObbInstaller(
      * download was moved (not copied) into `<name>.tmp`, it is put back where it was, by a move
      * or else a copy, so a retry finds it. Only if neither works is it left as `<name>.tmp`,
      * and the error says so; it is not deleted.
+     *
+     * [onProgress] gets the index of the file being placed and the bytes of it placed so far: a
+     * move reports the whole file at once, a copy every block. It is only a report: placing is not
+     * stopped part way.
      */
     @Throws(IOException::class)
-    fun install(packageName: String, files: List<Pair<RemoteFile, File>>) {
+    fun install(
+        packageName: String,
+        files: List<Pair<RemoteFile, File>>,
+        onProgress: (file: Int, doneBytes: Long) -> Unit = { _, _ -> },
+    ) {
         val dir = dirFor(packageName)
         dir.mkdirs()
         if (!dir.isDirectory) {
@@ -57,20 +89,24 @@ class ObbInstaller(
                     "Allow QuestShelf under \"Install unknown apps\", restart it and try again",
             )
         }
-        for ((remote, source) in files) {
+        for ((index, pair) in files.withIndex()) {
+            val (remote, source) = pair
             val target = SafePaths.childOf(dir, remote.fileName)
-            if (!source.isFile) {
-                if (isInPlace(packageName, remote)) continue
-                throw IOException("${remote.fileName} is missing, download it again")
-            }
+            // Only files that were just downloaded are passed in (what is already in place is
+            // decided by the update plan), so a missing one is a real problem.
+            if (!source.isFile) throw IOException("${remote.fileName} is missing, download it again")
             val temp = SafePaths.childOf(dir, remote.fileName + ".tmp")
             // A working copy left by an earlier attempt that stopped half way.
             temp.delete()
+            onProgress(index, 0)
+            val size = source.length()
             val moved = move(source, temp)
-            if (!moved) {
+            if (moved) {
+                onProgress(index, size)
+            } else {
                 // A plain move is not possible between these folders: copy instead.
                 try {
-                    copy(source, temp)
+                    copy(source, temp) { done -> onProgress(index, done) }
                 } catch (e: IOException) {
                     // Only a partial copy is lost; the download itself was not touched.
                     temp.delete()
@@ -101,9 +137,19 @@ class ObbInstaller(
         }
     }
 
-    private fun copy(from: File, to: File) {
+    private fun copy(from: File, to: File, onCopied: (Long) -> Unit = {}) {
         from.inputStream().use { input ->
-            to.outputStream().use { output -> input.copyTo(output, 1 shl 20) }
+            to.outputStream().use { output ->
+                val buffer = ByteArray(1 shl 20)
+                var done = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    output.write(buffer, 0, read)
+                    done += read
+                    onCopied(done)
+                }
+            }
         }
     }
 

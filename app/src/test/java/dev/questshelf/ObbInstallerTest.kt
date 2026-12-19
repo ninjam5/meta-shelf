@@ -157,6 +157,58 @@ class ObbInstallerTest {
     }
 
     @Test
+    fun deletingGameDataOnlyEverRemovesOnePlainFileInTheGamesFolder() {
+        val installer = ObbInstaller(obbRoot = { obbRoot() })
+        val dir = installer.dirFor(pkg).apply { mkdirs() }
+        val old = File(dir, "main.9.$pkg.obb").apply { writeText("old") }
+        val outside = File(temp.root, "Android/keep.txt").apply { writeText("keep") }
+        val sibling = File(obbRoot(), "com.other.game/main.1.com.other.game.obb").apply { parentFile!!.mkdirs(); writeText("x") }
+        val folder = File(dir, "folder").apply { mkdirs(); File(this, "inside").writeText("x") }
+
+        for (name in listOf("..", ".", "", "../keep.txt", "../../keep.txt", "../com.other.game/main.1.com.other.game.obb", "folder/inside")) {
+            try {
+                installer.deleteFile(pkg, name)
+                fail("'$name' was accepted")
+            } catch (e: IOException) {
+                // Expected: refused before anything is touched.
+            }
+        }
+        assertFalse("a folder is never deleted", installer.deleteFile(pkg, "folder"))
+        assertTrue("a missing file is already gone", installer.deleteFile(pkg, "not-there.obb"))
+        assertTrue(installer.deleteFile(pkg, old.name))
+
+        assertFalse(old.exists())
+        assertTrue(outside.isFile)
+        assertTrue(sibling.isFile)
+        assertTrue(File(folder, "inside").isFile)
+    }
+
+    @Test
+    fun theListingHoldsOnlyFilesWithTheirSizes() {
+        val installer = ObbInstaller(obbRoot = { obbRoot() })
+        assertTrue("no folder yet", installer.listFiles(pkg).isEmpty())
+        val dir = installer.dirFor(pkg).apply { mkdirs() }
+        File(dir, obbName).writeText("12345")
+        File(dir, "sub").mkdirs()
+        val listed = installer.listFiles(pkg)
+        assertEquals(listOf(obbName), listed.map { it.name })
+        assertEquals(5L, listed.single().size)
+    }
+
+    @Test
+    fun aMissingDownloadIsAnErrorNotTakenAsAlreadyInPlace() {
+        // Whether game data is in place is decided by the update plan, never by a name and size here.
+        val installer = ObbInstaller(obbRoot = { obbRoot() })
+        File(installer.dirFor(pkg), obbName).apply { parentFile!!.mkdirs(); writeText("old data") }
+        try {
+            installer.install(pkg, listOf(remote(size = 8) to File(temp.root, "downloads/game/$obbName")))
+            fail("a missing download was taken as in place")
+        } catch (e: IOException) {
+            assertTrue(e.message.orEmpty(), e.message.orEmpty().contains("missing"))
+        }
+    }
+
+    @Test
     fun aPackageNameCannotPointOutsideTheObbFolder() {
         val installer = ObbInstaller(obbRoot = { obbRoot() })
         for (name in listOf("..", ".", "", "a/b", "../data")) {

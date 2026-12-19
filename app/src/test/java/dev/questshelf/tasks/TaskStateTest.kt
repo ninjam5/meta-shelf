@@ -1,0 +1,77 @@
+package dev.questshelf.tasks
+
+import dev.questshelf.data.Game
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** Which states count as busy, stoppable or keeping the download service alive; the steps of a job. Pure. */
+class TaskStateTest {
+
+    private val all = listOf(
+        TaskState.Preparing(PrepStep.CheckingInstalled),
+        TaskState.WaitingForDownload("x", 1),
+        TaskState.Checking(0, 1, CheckKind.GameData),
+        TaskState.Checking(0, -1, CheckKind.App),
+        TaskState.Downloading(0, 1, 0),
+        TaskState.Verifying(0, 1, "f"),
+        TaskState.Paused(0, 1),
+        TaskState.ReadyToInstall(),
+        TaskState.WaitingForInstall("x"),
+        TaskState.HandingOver(0, 1),
+        TaskState.Installing,
+        TaskState.PlacingData(1, 1, 0, 1),
+        TaskState.Finishing(FinishStep.ConfirmingInstall),
+        TaskState.Done,
+        TaskState.Failed("x"),
+    )
+
+    @Test
+    fun busyMeansAJobRuns() {
+        val notBusy = all.filterNot { it.isBusy }
+        assertEquals(listOf(TaskState.Paused(0, 1), TaskState.ReadyToInstall(), TaskState.Done, TaskState.Failed("x")), notBusy)
+    }
+
+    @Test
+    fun waitingForAnotherInstallDoesNotKeepTheDownloadServiceRunning() {
+        assertFalse(TaskState.WaitingForInstall("x").keepsServiceRunning)
+        assertFalse(TaskState.Installing.keepsServiceRunning)
+        assertTrue(TaskState.Downloading(0, 1, 0).keepsServiceRunning)
+        assertTrue(TaskState.Verifying(0, 1, "f").keepsServiceRunning)
+        assertTrue(TaskState.WaitingForDownload("x", 1).keepsServiceRunning)
+    }
+
+    @Test
+    fun nothingStopsOnceTheAppIsInstalledOrDataIsBeingMoved() {
+        assertFalse(TaskState.PlacingData(1, 1, 0, 1).canStop)
+        for (step in FinishStep.entries) assertFalse(TaskState.Finishing(step).canStop)
+        assertTrue(TaskState.Installing.canStop)
+        assertTrue(TaskState.Installing.stopsBeforeInstall)
+        assertTrue(TaskState.HandingOver(0, 1).stopsBeforeInstall)
+        assertFalse(TaskState.Downloading(0, 1, 0).stopsBeforeInstall)
+    }
+
+    @Test
+    fun aJobListsOnlyTheStepsItRuns() {
+        assertEquals(
+            listOf(JobStep.CheckData, JobStep.Download, JobStep.CheckApp, JobStep.Install, JobStep.Finish),
+            jobSteps(checksData = true, downloads = true, checksApp = true),
+        )
+        assertEquals(listOf(JobStep.Download, JobStep.Install, JobStep.Finish), jobSteps(false, true, false))
+    }
+
+    @Test
+    fun theStepTextFollowsTheState() {
+        val game = Game(id = "g", title = "G", packageName = "com.example.g")
+        val steps = jobSteps(checksData = true, downloads = true, checksApp = true)
+        assertEquals("Step 1 of 5: checking game data", stepText(GameTask(game, TaskState.Checking(0, 1, CheckKind.GameData), steps)))
+        assertEquals("Step 2 of 5: downloading", stepText(GameTask(game, TaskState.Verifying(0, 1, "f"), steps)))
+        assertEquals("Step 3 of 5: checking the app", stepText(GameTask(game, TaskState.Checking(0, -1, CheckKind.App), steps)))
+        assertEquals("Step 4 of 5: installing", stepText(GameTask(game, TaskState.PlacingData(1, 1, 0, 1), steps)))
+        assertEquals("Step 5 of 5: finishing", stepText(GameTask(game, TaskState.Finishing(FinishStep.CleaningUp), steps)))
+        assertNull(stepText(GameTask(game, TaskState.Paused(0, 1), steps)))
+        assertNull(stepText(GameTask(game, TaskState.Downloading(0, 1, 0), emptyList())))
+    }
+}

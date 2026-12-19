@@ -13,13 +13,16 @@ import android.provider.Settings
 import dev.questshelf.AppInventory
 import dev.questshelf.StorageController
 import dev.questshelf.install.ObbInstaller
+import dev.questshelf.update.DownloadFolderRecord
 import dev.questshelf.util.SafePaths
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -77,7 +80,21 @@ class StorageRepository(
 
     private val measuring = Mutex()
 
+    /** Measurements running or waiting to run; [measuringNow] is true while there are any. */
+    private val measurements = AtomicInteger(0)
+    private val _measuringNow = MutableStateFlow(false)
+    override val measuringNow: StateFlow<Boolean> = _measuringNow.asStateFlow()
+
     private val obbRoot: File get() = obbInstaller.root
+
+    init {
+        // Sizes are measured for the apps of the latest scan; a scan that publishes a new list
+        // (the first one after start, an install, an uninstall) is measured again, even when the
+        // screen's list of apps looks the same.
+        scope.launch {
+            installedApps.versions.drop(1).collect { refresh() }
+        }
+    }
 
     /** True if the user granted "usage access", which unlocks exact per-app sizes. */
     override fun hasUsageAccess(): Boolean {
@@ -94,8 +111,16 @@ class StorageRepository(
         Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
     override fun refresh() {
-        scope.launch(Dispatchers.IO) {
+        scope.launch(Dispatchers.IO) { measureCounted() }
+    }
+
+    /** Measures (one at a time) and publishes the result, with [measuringNow] true meanwhile. */
+    private suspend fun measureCounted() {
+        if (measurements.incrementAndGet() == 1) _measuringNow.value = true
+        try {
             measuring.withLock { _snapshot.value = measure() }
+        } finally {
+            if (measurements.decrementAndGet() == 0) _measuringNow.value = false
         }
     }
 
@@ -124,7 +149,7 @@ class StorageRepository(
                 throw IOException("some files in Android/obb/$packageName could not be deleted. Try again.")
             }
         } finally {
-            measuring.withLock { _snapshot.value = measure() }
+            measureCounted()
         }
     }
 
@@ -140,7 +165,7 @@ class StorageRepository(
 
         val downloads = downloadRoot().listFiles().orEmpty()
             .filter { it.isDirectory }
-            .map { DownloadFolder(it.name, folderSize(it)) }
+            .map { DownloadFolder(it.name, downloadedBytes(it)) }
             .filter { it.bytes > 0 }
             .sortedByDescending { it.bytes }
 
@@ -196,4 +221,12 @@ class StorageRepository(
 
     private fun folderSize(dir: File): Long =
         runCatching { dir.walkBottomUp().filter { it.isFile }.sumOf { it.length() } }.getOrDefault(0L)
+
+    /**
+     * Bytes downloaded into a game's folder, leaving out the small note of which catalog entry it
+     * belongs to, so a folder holding only that note is not listed as a download.
+     */
+    private fun downloadedBytes(dir: File): Long =
+        folderSize(dir) - listOf(DownloadFolderRecord.FILE_NAME, DownloadFolderRecord.TEMP_NAME)
+            .sumOf { File(dir, it).let { note -> if (note.isFile) note.length() else 0L } }
 }

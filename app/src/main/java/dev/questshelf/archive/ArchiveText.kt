@@ -124,3 +124,31 @@ fun restoreOption(record: ArchivedApp, games: List<Game>): RestoreOption {
 /** Shown for an archived app that is not in the catalog and whose saves were confirmed kept. */
 const val NOT_IN_CATALOG_TEXT =
     "Not in your library, so QuestShelf cannot reinstall it. Reinstalling it from wherever it came from brings the saves back."
+
+/**
+ * What a running archive or "Delete kept data" is doing, for the Storage page and the activity
+ * indicator: "Archiving Echo Caverns: checking what Android kept (step 6 of 8)". Plain on purpose
+ * (rule 10): it names each step, and promises nothing about saves.
+ */
+fun archiveProgressText(progress: ArchiveProgress): String {
+    val what = when (progress.work) {
+        ArchiveWork.Archiving -> when (progress.step) {
+            1 -> "checking that it can be archived"
+            2 -> "checking the helper connection"
+            3 -> "reading its details"
+            4 -> "noting it down before changing anything"
+            5 -> "removing the app and asking Android to keep its data"
+            6 -> "checking what Android kept"
+            7 -> "deleting its large game files"
+            else -> "writing down the result"
+        }
+        ArchiveWork.DeletingKept -> when (progress.step) {
+            1 -> "checking that it is not installed again"
+            2 -> "asking Android to remove it fully"
+            3 -> "deleting its files on shared storage"
+            else -> "checking what Android still holds"
+        }
+    }
+    val doing = if (progress.work == ArchiveWork.Archiving) "Archiving" else "Deleting the kept data of"
+    return "$doing ${progress.label}: $what (step ${progress.step} of ${progress.of})"
+}

@@ -1,0 +1,848 @@
+package dev.questshelf
+
+import android.app.Application
+import dev.questshelf.data.Game
+import dev.questshelf.data.RemoteFile
+import dev.questshelf.download.FileDownloader
+import dev.questshelf.install.AppInstaller
+import dev.questshelf.install.InstallProgress
+import dev.questshelf.install.InstallResult
+import dev.questshelf.install.InstalledVersions
+import dev.questshelf.install.ObbInstaller
+import dev.questshelf.tasks.GameTaskManager
+import dev.questshelf.tasks.ReadyWhy
+import dev.questshelf.tasks.TaskState
+import dev.questshelf.update.ApkFacts
+import dev.questshelf.update.DownloadFolderRecord
+import dev.questshelf.update.InstallRecord
+import dev.questshelf.update.InstallRecordStore
+import dev.questshelf.update.InstalledFacts
+import dev.questshelf.update.PackageFacts
+import dev.questshelf.update.RecordedFile
+import dev.questshelf.update.SigningFacts
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.io.File
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * The download-and-install job for updates, with a fake system installer, a fake list of installed
+ * apps and a local web server. Files are real (in a temporary folder standing in for Android/obb).
+ * PC tests only: nothing here runs the real PackageInstaller.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
+class UpdatePipelineTest {
+
+    @get:Rule
+    val temp = TemporaryFolder()
+
+    private val app = RuntimeEnvironment.getApplication()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val server = MockWebServer()
+    private val notices = NoticeBoard()
+
+    private val pkg = "com.beat.game"
+    private val main10 = "main.10.$pkg.obb"
+    private val main11 = "main.11.$pkg.obb"
+
+    /** What happened, in order: "place:<name>", "install", "remove:<name>". */
+    private val events: MutableList<String> = Collections.synchronizedList(mutableListOf())
+
+    /** Bodies the server answers with, by path; and every path asked for. */
+    private val bodies = mutableMapOf<String, String>()
+    private val requested: MutableList<String> = Collections.synchronizedList(mutableListOf())
+
+    private val obbRoot get() = File(temp.root, "Android/obb")
+    private val obbDir get() = File(obbRoot, pkg)
+
+    @Volatile
+    private var removeWorks = true
+
+    private val obbInstaller by lazy {
+        ObbInstaller(
+            obbRoot = { obbRoot },
+            move = { from, to ->
+                events += "place:${to.name.removeSuffix(".tmp")}"
+                from.renameTo(to)
+            },
+            remove = { file ->
+                events += "remove:${file.name}"
+                removeWorks && file.delete()
+            },
+        )
+    }
+
+    // ---- the fake system ----
+
+    /** Installed versions as Android would list them; [visible] is what the list shows so far. */
+    private inner class FakeVersions : InstalledVersions {
+        @Volatile
+        var actual: Map<String, Long> = mapOf(pkg to 10L)
+
+        /** How many more refreshes it takes before the list shows [actual]. */
+        val lag = AtomicInteger(0)
+        val visible = MutableStateFlow<Map<String, Long>>(actual)
+        override val versions: StateFlow<Map<String, Long>> = visible
+
+        /** Scans fail: the decision list is empty, as InstalledApps makes it after a failed scan. */
+        @Volatile
+        var failing = false
+
+        override suspend fun refreshNow() {
+            if (failing) {
+                visible.value = emptyMap()
+                return
+            }
+            if (lag.getAndDecrement() <= 0) visible.value = actual
+        }
+    }
+
+    private val installed = FakeVersions()
+
+    /** What the downloaded APK and the installed copy say about themselves. */
+    @Volatile
+    private var apkFacts: ApkFacts? = ApkFacts(pkg, 11, SigningFacts(setOf("aaaa"), setOf("aaaa")))
+
+    @Volatile
+    private var installedSigning = SigningFacts(setOf("aaaa"), setOf("aaaa"))
+
+    @Volatile
+    private var installResult: InstallResult = InstallResult.Success
+
+    /** The content of the APK handed to the system. */
+    @Volatile
+    private var installedApk: String? = null
+
+    private val installer = object : AppInstaller {
+        override fun canInstall() = true
+        override suspend fun install(packageName: String, apks: List<File>, progress: InstallProgress): InstallResult {
+            events += "install"
+            installedApk = apks.single().readText()
+            val result = installResult
+            if (result == InstallResult.Success) {
+                installed.actual = installed.actual + (packageName to (apkFacts?.versionCode ?: 11L))
+            }
+            return result
+        }
+    }
+
+    /** False: Android cannot be asked about a single package either (both readers say "cannot tell"). */
+    @Volatile
+    private var factsWork = true
+
+    private val facts = object : PackageFacts {
+        override fun readApk(apk: File): ApkFacts? = apkFacts
+        override fun installed(packageName: String): InstalledFacts? =
+            if (!factsWork) null else installed.actual[packageName]?.let { InstalledFacts(it, installedSigning) }
+        override fun installerOf(packageName: String): String? = app.packageName
+        override fun isInstalled(packageName: String): Boolean? = if (!factsWork) null else packageName in installed.actual
+    }
+
+    private val hashes = AtomicInteger(0)
+
+    private val records by lazy { InstallRecordStore(File(temp.root, "private/installed.json"), report = notices::show) }
+
+    private val manager by lazy {
+        GameTaskManager(
+            context = app,
+            scope = scope,
+            downloader = FileDownloader(OkHttpClient()),
+            apkInstaller = installer,
+            obbInstaller = obbInstaller,
+            installedApps = installed,
+            isAppInForeground = { true },
+            headersFor = { emptyMap() },
+            notices = notices,
+            installRecords = records,
+            packageFacts = facts,
+            hash = { file, progress ->
+                hashes.incrementAndGet()
+                FileDownloader.sha256(file, progress)
+            },
+            installedListTimeoutMs = listTimeoutMs,
+        )
+    }
+
+    /** Set before the manager is first used. */
+    private var listTimeoutMs = 10_000L
+
+    @Before
+    fun setUp() {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                requested += path
+                val body = bodies[path] ?: return MockResponse().setResponseCode(404)
+                return MockResponse().setBody(Buffer().writeUtf8(body))
+            }
+        }
+        server.start()
+    }
+
+    @After
+    fun tearDown() {
+        scope.cancel()
+        server.shutdown()
+    }
+
+    // ---- helpers ----
+
+    private fun serve(path: String, body: String): RemoteFile {
+        bodies[path] = body
+        val name = path.substringAfterLast('/')
+        return RemoteFile(url = server.url(path).toString(), name = name, size = body.length.toLong(), sha256 = sha(body))
+    }
+
+    private fun sha(text: String): String {
+        val file = temp.newFile()
+        file.writeText(text)
+        return FileDownloader.sha256(file)
+    }
+
+    private fun game(version: Long, apks: List<RemoteFile>, obbs: List<RemoteFile> = emptyList()) =
+        Game(id = "beat", title = "Beat Game", packageName = pkg, versionCode = version, apks = apks, obbs = obbs)
+
+    /** Game data already in Android/obb, as QuestShelf placed it for version 10. */
+    private fun placedEarlier(name: String, content: String) {
+        val file = File(obbDir, name).apply { parentFile!!.mkdirs(); writeText(content) }
+        records.update(pkg) {
+            it.copy(
+                versionCode = 10,
+                placed = it.placed + RecordedFile(name, file.length(), sha(content), file.lastModified()),
+            )
+        }
+    }
+
+    private fun downloadFolder(game: Game) = File(manager.downloadRoot, game.safeId)
+
+    private fun finalState(game: Game): TaskState = runBlocking {
+        withTimeout(20_000) {
+            manager.tasks.first { tasks ->
+                val state = tasks[game.id]?.state
+                state != null && !state.isBusy
+            }
+        }[game.id]!!.state
+    }
+
+    // ---- the folder belongs to one version ----
+
+    @Test
+    fun aFolderFromAnOlderVersionIsDiscardedBeforeDownloading() {
+        val v2Apk = serve("/v2/beat.apk", "NEW")
+        val v1 = game(10, listOf(v2Apk.copy(url = server.url("/v1/beat.apk").toString(), sha256 = null)))
+        val v2 = game(11, listOf(v2Apk))
+        // Version 1's APK finished downloading under the same name and size, with its record.
+        downloadFolder(v1).apply { mkdirs() }
+        File(downloadFolder(v1), "beat.apk").writeText("OLD")
+        File(downloadFolder(v1), DownloadFolderRecord.FILE_NAME).writeText(DownloadFolderRecord.encode(DownloadFolderRecord.recordFor(v1)))
+
+        manager.start(v2)
+
+        assertEquals(TaskState.Done, finalState(v2))
+        assertEquals("the old version's file was installed", "NEW", installedApk)
+        assertTrue(requested.contains("/v2/beat.apk"))
+    }
+
+    @Test
+    fun aPartFileFromAnOlderVersionIsNotResumed() {
+        val v2Apk = serve("/beat.apk", "NEWER-APK")
+        val v1 = game(10, listOf(v2Apk.copy(size = 0, sha256 = null)))
+        val v2 = game(11, listOf(v2Apk))
+        downloadFolder(v1).apply { mkdirs() }
+        File(downloadFolder(v1), "beat.apk.part").writeText("OLD")
+        File(downloadFolder(v1), DownloadFolderRecord.FILE_NAME).writeText(DownloadFolderRecord.encode(DownloadFolderRecord.recordFor(v1)))
+
+        manager.start(v2)
+
+        assertEquals(TaskState.Done, finalState(v2))
+        assertEquals("NEWER-APK", installedApk)
+        assertTrue("the old part was resumed", server.takeRequest().getHeader("Range") == null)
+    }
+
+    @Test
+    fun aStaleFolderIsNeverRestoredAsReady() {
+        val apk = serve("/v2/beat.apk", "NEW")
+        val v1 = game(10, listOf(apk.copy(url = server.url("/v1/beat.apk").toString())))
+        val v2 = game(11, listOf(apk))
+        downloadFolder(v1).apply { mkdirs() }
+        File(downloadFolder(v1), "beat.apk").writeText("OLD")
+        File(downloadFolder(v1), DownloadFolderRecord.FILE_NAME).writeText(DownloadFolderRecord.encode(DownloadFolderRecord.recordFor(v1)))
+
+        manager.restore(listOf(v2))
+        runBlocking { withTimeout(5_000) { notices.pending.first { it.isNotEmpty() } } }
+
+        assertNull(manager.tasks.value[v2.id])
+        assertFalse(downloadFolder(v2).exists())
+        assertTrue(notices.pending.value.single().message.contains("different version"))
+    }
+
+    @Test
+    fun aFolderOfTheCurrentVersionIsRestoredAsReady() {
+        val apk = serve("/beat.apk", "NEW")
+        val v2 = game(11, listOf(apk))
+        downloadFolder(v2).apply { mkdirs() }
+        File(downloadFolder(v2), "beat.apk").writeText("NEW")
+        File(downloadFolder(v2), DownloadFolderRecord.FILE_NAME).writeText(DownloadFolderRecord.encode(DownloadFolderRecord.recordFor(v2)))
+
+        manager.restore(listOf(v2))
+        val state = runBlocking { withTimeout(5_000) { manager.tasks.first { it.containsKey(v2.id) } } }[v2.id]!!.state
+        assertEquals(TaskState.ReadyToInstall(ReadyWhy.Downloaded), state)
+    }
+
+    // ---- the order of an update ----
+
+    @Test
+    fun anUpdatePlacesNewGameDataFirstSwapsSameNamedDataAfterTheAppAndRemovesOldDataLast() {
+        placedEarlier(main10, "old main data")
+        placedEarlier("levels.pak", "old levels")
+        val v11 = game(
+            11,
+            apks = listOf(serve("/beat.apk", "APK 11")),
+            obbs = listOf(serve("/$main11", "new main data"), serve("/levels.pak", "new levels")),
+        )
+
+        manager.start(v11)
+
+        assertEquals(TaskState.Done, finalState(v11))
+        assertEquals(listOf("place:$main11", "install", "place:levels.pak", "remove:$main10"), events.toList())
+        assertEquals("new main data", File(obbDir, main11).readText())
+        assertEquals("new levels", File(obbDir, "levels.pak").readText())
+        assertFalse("the renamed old file was left", File(obbDir, main10).exists())
+        assertFalse("the download folder was left", downloadFolder(v11).exists())
+        // What QuestShelf installed is on record, so the next update knows these files.
+        val record = records.find(pkg)!!
+        assertEquals(11L, record.versionCode)
+        assertEquals(setOf(main11, "levels.pak"), record.placed.map { it.name }.toSet())
+    }
+
+    @Test
+    fun aFirstInstallKeepsTheAppFirstOrder() {
+        installed.actual = emptyMap()
+        installed.visible.value = emptyMap()
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "data")))
+
+        manager.start(v11)
+
+        assertEquals(TaskState.Done, finalState(v11))
+        assertEquals(listOf("install", "place:$main11"), events.toList())
+    }
+
+    @Test
+    fun unchangedGameDataIsNotDownloadedAgain() {
+        placedEarlier(main10, "same data")
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main10", "same data")))
+
+        manager.start(v11)
+
+        assertEquals(TaskState.Done, finalState(v11))
+        assertEquals(listOf("/beat.apk"), requested.toList())
+        assertEquals(listOf("install"), events.toList())
+        assertEquals("the record vouched for it; nothing needed hashing", 0, hashes.get())
+    }
+
+    @Test
+    fun gameDataOfUnknownContentIsHashedOnceAndTheResultKept() {
+        // Installed by another app: QuestShelf has no record of the file.
+        File(obbDir, main10).apply { parentFile!!.mkdirs(); writeText("same data") }
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main10", "same data")))
+
+        manager.start(v11)
+
+        assertEquals(TaskState.Done, finalState(v11))
+        assertEquals(1, hashes.get())
+        assertEquals(listOf("/beat.apk"), requested.toList())
+        val record = records.find(pkg)!!
+        assertEquals(listOf(main10), record.checked.map { it.name })
+        assertTrue("it was not placed by QuestShelf", record.placed.isEmpty())
+    }
+
+    @Test
+    fun gameDataThatTurnsOutDifferentIsDownloaded() {
+        File(obbDir, main10).apply { parentFile!!.mkdirs(); writeText("old data!") }
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main10", "new data!")))
+
+        manager.start(v11)
+
+        assertEquals(TaskState.Done, finalState(v11))
+        assertTrue(requested.contains("/$main10"))
+        assertEquals("new data!", File(obbDir, main10).readText())
+        assertEquals(listOf("install", "place:$main10"), events.toList())
+    }
+
+    // ---- cleanup ----
+
+    @Test
+    fun oldDataThatCannotBeRemovedIsANoticeNotAFailedUpdate() {
+        placedEarlier(main10, "old main data")
+        removeWorks = false
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+
+        manager.start(v11)
+
+        assertEquals(TaskState.Done, finalState(v11))
+        assertTrue(File(obbDir, main10).exists())
+        val messages = notices.pending.value.map { it.message }
+        assertTrue(messages.toString(), messages.any { it.contains("could not be removed") && it.contains(main10) })
+        // Still on record as placed by QuestShelf, so the next update tries again.
+        assertTrue(records.find(pkg)!!.placed.any { it.name == main10 })
+    }
+
+    // ---- blocked updates ----
+
+    @Test
+    fun anUpdateFromAnotherPublisherIsBlockedAndChangesNothing() {
+        placedEarlier(main10, "old main data")
+        val before = records.find(pkg)
+        apkFacts = ApkFacts(pkg, 11, SigningFacts(setOf("ffff"), setOf("ffff")))
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+
+        manager.start(v11)
+
+        val state = finalState(v11)
+        assertTrue("$state", state is TaskState.Failed && state.message.contains("different publisher"))
+        assertTrue((state as TaskState.Failed).message.contains("saves are untouched"))
+        assertTrue("known to fail again for this entry", state.blocked)
+        assertEquals("nothing may reach the system or Android/obb", emptyList<String>(), events.toList())
+        assertEquals("old main data", File(obbDir, main10).readText())
+        assertFalse(File(obbDir, main11).exists())
+        assertEquals(10L, installed.actual[pkg])
+        assertEquals(before, records.find(pkg))
+        // The download is kept for Try again / Delete download.
+        assertTrue(File(downloadFolder(v11), "beat.apk").isFile)
+    }
+
+    @Test
+    fun anOlderVersionIsBlockedBeforeTheSystemPrompt() {
+        apkFacts = ApkFacts(pkg, 9, SigningFacts(setOf("aaaa"), setOf("aaaa")))
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 9")))
+
+        manager.start(v11)
+
+        val state = finalState(v11)
+        assertTrue("$state", state is TaskState.Failed && state.message.contains("older version"))
+        assertTrue(events.isEmpty())
+    }
+
+    @Test
+    fun theWrongAppIsBlockedAsAWrongCatalogEntry() {
+        apkFacts = ApkFacts("com.other.app", 11, null)
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK")))
+
+        manager.start(v11)
+
+        val state = finalState(v11)
+        assertTrue("$state", state is TaskState.Failed && state.message.contains("library entry"))
+        assertTrue(events.isEmpty())
+    }
+
+    @Test
+    fun anUnreadableApkGoesOnToTheSystem() {
+        apkFacts = null
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")))
+
+        manager.start(v11)
+
+        assertEquals(TaskState.Done, finalState(v11))
+        assertEquals(listOf("install"), events.toList())
+    }
+
+    @Test
+    fun aRefusalFromTheSystemKeepsNewGameDataBesideTheOldAndSaysSo() {
+        placedEarlier(main10, "old main data")
+        installResult = InstallResult.Failure("refused", isConflict = true, detail = "INSTALL_FAILED_UPDATE_INCOMPATIBLE")
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+
+        manager.start(v11)
+
+        val state = finalState(v11)
+        assertTrue("$state", state is TaskState.Failed && state.message.contains("saves are untouched"))
+        assertTrue("a conflict meets the same file again", (state as TaskState.Failed).blocked)
+        assertFalse(state.toString(), state.toString().contains("uninstall", ignoreCase = true))
+        // The installed game still finds its own data; nothing old was removed.
+        assertEquals("old main data", File(obbDir, main10).readText())
+        assertEquals(listOf("place:$main11", "install"), events.toList())
+    }
+
+    @Test
+    fun aCancelledPromptLeavesAWorkingGameAndCanBeInstalledLater() {
+        placedEarlier(main10, "old main data")
+        installResult = InstallResult.Cancelled
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+
+        manager.start(v11)
+        assertEquals(TaskState.ReadyToInstall(ReadyWhy.PromptClosed), finalState(v11))
+        assertEquals("old main data", File(obbDir, main10).readText())
+
+        // Install pressed again: the placed file is not downloaded or placed again.
+        installResult = InstallResult.Success
+        events.clear()
+        requested.clear()
+        manager.start(v11)
+
+        assertEquals(TaskState.Done, finalState(v11))
+        assertEquals(listOf("install", "remove:$main10"), events.toList())
+        assertFalse(requested.contains("/$main11"))
+    }
+
+    // ---- decisions rest on a scan of this run ----
+
+    @Test
+    fun withoutAWorkingScanNothingIsRemoved() {
+        placedEarlier(main10, "old main data")
+        installed.failing = true
+        // Android cannot be asked about the one package either: nothing at all is known.
+        factsWork = false
+        listTimeoutMs = 1_000
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+
+        manager.start(v11)
+
+        assertEquals(TaskState.Done, finalState(v11))
+        assertEquals("old main data", File(obbDir, main10).readText())
+        assertTrue(events.toString(), events.none { it.startsWith("remove:") })
+        // Not knowing it is installed, the job keeps the first-install order.
+        assertEquals(listOf("install", "place:$main11"), events.toList())
+        assertTrue(notices.pending.value.any { it.message.contains("does not show the new version") })
+    }
+
+    @Test
+    fun withoutAWorkingScanAndroidIsAskedAboutTheOnePackageAndTheUpdateOrderIsKept() {
+        placedEarlier(main10, "old main data")
+        installed.failing = true
+        listTimeoutMs = 1_000
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+
+        manager.start(v11)
+
+        assertEquals(TaskState.Done, finalState(v11))
+        // Android said version 10 is installed: an update, so new-named data goes in before the app.
+        assertEquals(listOf("place:$main11", "install"), events.toList())
+        // Decided without the list of installed apps: nothing is removed.
+        assertEquals("old main data", File(obbDir, main10).readText())
+    }
+
+    @Test
+    fun withoutAWorkingScanARefusedDowngradeIsStillExplainedAsOne() {
+        installed.failing = true
+        installResult = InstallResult.Failure("refused", isInvalid = true, detail = "INSTALL_FAILED_VERSION_DOWNGRADE")
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")))
+
+        manager.start(v11)
+
+        val state = finalState(v11)
+        assertTrue("$state", state is TaskState.Failed && state.message.contains("older than the one installed"))
+        assertTrue((state as TaskState.Failed).blocked)
+    }
+
+    @Test
+    fun aFailureThatMayGoAwayIsNotMarkedBlocked() {
+        installResult = InstallResult.Failure("Not enough storage to install")
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")))
+
+        manager.start(v11)
+
+        val state = finalState(v11)
+        assertTrue("$state", state is TaskState.Failed && !state.blocked)
+    }
+
+    @Test
+    fun withoutAWorkingScanTheAppIsNotInstalledAgainWhenAndroidSaysThisVersionIsThere() {
+        // A retry after the app went in but its game data did not: version 11 is already installed.
+        installed.actual = mapOf(pkg to 11L)
+        installed.failing = true
+        listTimeoutMs = 1_000
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+
+        manager.start(v11)
+
+        assertEquals(TaskState.Done, finalState(v11))
+        assertEquals(listOf("place:$main11"), events.toList())
+    }
+
+    // ---- game data placed for an update that did not finish ----
+
+    private fun awaitGone(game: Game) {
+        runBlocking { withTimeout(10_000) { manager.tasks.first { it[game.id] == null } } }
+    }
+
+    /** Version 11 is downloaded and its new-named game data placed, but the user said no to the system prompt. */
+    private fun unfinishedUpdate(): Game {
+        placedEarlier(main10, "old main data")
+        placedEarlier("levels.pak", "old levels")
+        installResult = InstallResult.Cancelled
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+        manager.start(v11)
+        assertEquals(TaskState.ReadyToInstall(ReadyWhy.PromptClosed), finalState(v11))
+        assertTrue(File(obbDir, main11).isFile)
+        return v11
+    }
+
+    private fun assertInstalledGameUntouched() {
+        assertEquals("old main data", File(obbDir, main10).readText())
+        assertEquals("old levels", File(obbDir, "levels.pak").readText())
+        val record = records.find(pkg)!!
+        assertEquals(10L, record.versionCode)
+        assertEquals(setOf(main10, "levels.pak"), record.placed.map { it.name }.toSet())
+    }
+
+    @Test
+    fun deletingTheDownloadOfAnUnfinishedUpdateRemovesTheGameDataItPlacedAndNothingElse() {
+        val v11 = unfinishedUpdate()
+
+        manager.cancel(v11.id)
+        awaitGone(v11)
+
+        assertFalse("the unfinished update's game data was left", File(obbDir, main11).exists())
+        assertInstalledGameUntouched()
+        assertTrue(events.toString(), events.none { it == "remove:$main10" || it == "remove:levels.pak" })
+    }
+
+    @Test
+    fun deletingItFromTheStoragePageRemovesItToo() {
+        placedEarlier(main10, "old main data")
+        placedEarlier("levels.pak", "old levels")
+        installResult = InstallResult.Failure("refused", isConflict = true, detail = "INSTALL_FAILED_UPDATE_INCOMPATIBLE")
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+        manager.start(v11)
+        assertTrue(finalState(v11) is TaskState.Failed)
+        assertTrue(File(obbDir, main11).isFile)
+
+        runBlocking { manager.deleteDownloadFolder(v11.safeId) }
+
+        assertFalse(File(obbDir, main11).exists())
+        assertInstalledGameUntouched()
+    }
+
+    @Test
+    fun aNewCatalogEntryRemovesTheGameDataPlacedForTheOldOne() {
+        val v11 = unfinishedUpdate()
+        val v12 = game(12, apks = listOf(serve("/v12/beat.apk", "APK 12")), obbs = listOf(serve("/v12/main.12.$pkg.obb", "v12 data")))
+
+        manager.restore(listOf(v12))
+        awaitGone(v11)
+
+        assertFalse(File(obbDir, main11).exists())
+        assertInstalledGameUntouched()
+    }
+
+    @Test
+    fun withoutAWorkingScanAbandoningRemovesNothing() {
+        val v11 = unfinishedUpdate()
+        installed.failing = true
+
+        manager.cancel(v11.id)
+        awaitGone(v11)
+
+        assertEquals("new main data", File(obbDir, main11).readText())
+        assertInstalledGameUntouched()
+    }
+
+    @Test
+    fun aFileThatChangedSinceItWasPlacedIsNotRemoved() {
+        val v11 = unfinishedUpdate()
+        // Something else wrote a file of that name since (the installed game, for example).
+        File(obbDir, main11).writeText("written by the installed game")
+
+        manager.cancel(v11.id)
+        awaitGone(v11)
+
+        assertEquals("written by the installed game", File(obbDir, main11).readText())
+        assertInstalledGameUntouched()
+    }
+
+    @Test
+    fun gameDataOfAnUnfinishedUpdateIsRecordedAsPendingNotAsTheInstalledGames() {
+        unfinishedUpdate()
+
+        val record = records.find(pkg)!!
+        assertEquals(setOf(main10, "levels.pak"), record.placed.map { it.name }.toSet())
+        val pending = record.pending.single()
+        assertEquals(listOf(main11), pending.files.map { it.name })
+        assertEquals(10L, pending.installedVersion)
+        assertEquals("beat", pending.folder)
+    }
+
+    @Test
+    fun aRetryReusesThePendingDataAndThenItIsTheInstalledGames() {
+        val v11 = unfinishedUpdate()
+        installResult = InstallResult.Success
+        events.clear()
+        requested.clear()
+
+        manager.start(v11)
+
+        assertEquals(TaskState.Done, finalState(v11))
+        assertFalse("downloaded again", requested.contains("/$main11"))
+        assertTrue(events.none { it == "place:$main11" })
+        val record = records.find(pkg)!!
+        assertTrue(record.pending.isEmpty())
+        assertTrue(record.placed.any { it.name == main11 })
+        assertEquals(11L, record.versionCode)
+    }
+
+    @Test
+    fun abandonedDataThatCannotBeRemovedIsANoticeAndIsTriedAgainLater() {
+        val v11 = unfinishedUpdate()
+        removeWorks = false
+
+        manager.cancel(v11.id)
+        awaitGone(v11)
+
+        assertTrue(File(obbDir, main11).isFile)
+        val messages = notices.pending.value.map { it.message }
+        assertTrue(messages.toString(), messages.any { it.contains("could not all be removed") && it.contains(main11) })
+        assertEquals(listOf(main11), records.find(pkg)!!.pending.single().files.map { it.name })
+        assertInstalledGameUntouched()
+
+        // Next time the library is published, the sweep tries again.
+        removeWorks = true
+        manager.restore(listOf(v11))
+        runBlocking { withTimeout(10_000) { while (File(obbDir, main11).exists()) delay(50) } }
+        runBlocking { withTimeout(10_000) { while (records.find(pkg)!!.pending.isNotEmpty()) delay(50) } }
+        assertInstalledGameUntouched()
+    }
+
+    @Test
+    fun afterARestartDataOfAnUpdateWhoseDownloadIsGoneIsRemoved() {
+        unfinishedUpdate()
+        // The app was closed; the download folder was deleted outside QuestShelf (or never came back).
+        scope.cancel()
+        val restarted = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val again = GameTaskManager(
+            context = app, scope = restarted, downloader = FileDownloader(OkHttpClient()), apkInstaller = installer,
+            obbInstaller = obbInstaller, installedApps = installed, isAppInForeground = { true }, headersFor = { emptyMap() },
+            notices = notices, installRecords = records, packageFacts = facts,
+        )
+        try {
+            assertTrue(File(again.downloadRoot, "beat").deleteRecursively())
+            val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+
+            again.restore(listOf(v11))
+
+            runBlocking { withTimeout(10_000) { while (File(obbDir, main11).exists()) delay(50) } }
+            assertInstalledGameUntouched()
+        } finally {
+            restarted.cancel()
+        }
+    }
+
+    @Test
+    fun aDownloadThatIsStillThereKeepsItsPendingDataOverARestart() {
+        unfinishedUpdate()
+        val restarted = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val again = GameTaskManager(
+            context = app, scope = restarted, downloader = FileDownloader(OkHttpClient()), apkInstaller = installer,
+            obbInstaller = obbInstaller, installedApps = installed, isAppInForeground = { true }, headersFor = { emptyMap() },
+            notices = notices, installRecords = records, packageFacts = facts,
+        )
+        try {
+            val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+            again.restore(listOf(v11))
+            val state = runBlocking { withTimeout(10_000) { again.tasks.first { it.containsKey(v11.id) } } }[v11.id]!!.state
+            assertEquals(TaskState.ReadyToInstall(ReadyWhy.Downloaded), state)
+            Thread.sleep(300)
+            assertTrue(File(obbDir, main11).isFile)
+            assertEquals(1, records.find(pkg)!!.pending.size)
+        } finally {
+            restarted.cancel()
+        }
+    }
+
+    @Test
+    fun ifTheNewVersionGotInstalledAfterAllItsGameDataIsKept() {
+        val v11 = unfinishedUpdate()
+        // The system prompt went through after all (the app had stopped waiting for it).
+        installed.actual = mapOf(pkg to 11L)
+
+        manager.cancel(v11.id)
+        awaitGone(v11)
+
+        assertEquals("new main data", File(obbDir, main11).readText())
+        assertEquals("old main data", File(obbDir, main10).readText())
+        // Now the installed version's data, like any file QuestShelf placed for it.
+        val record = records.find(pkg)!!
+        assertTrue(record.pending.isEmpty())
+        assertTrue(record.placed.any { it.name == main11 })
+    }
+
+    @Test
+    fun cancellingWhileTheSystemPromptMayStillBeOpenRemovesNothingYet() {
+        placedEarlier(main10, "old main data")
+        val prompt = kotlinx.coroutines.CompletableDeferred<InstallResult>()
+        val waiting = object : AppInstaller {
+            override fun canInstall() = true
+            override suspend fun install(packageName: String, apks: List<File>, progress: InstallProgress): InstallResult {
+                events += "install"
+                // As Android does: the APK is handed over, then the system prompt is shown.
+                val size = apks.sumOf { it.length() }
+                progress.copied(size, size)
+                progress.promptShown()
+                return prompt.await()
+            }
+        }
+        val promptManager = GameTaskManager(
+            context = app, scope = scope, downloader = FileDownloader(OkHttpClient()), apkInstaller = waiting,
+            obbInstaller = obbInstaller, installedApps = installed, isAppInForeground = { true }, headersFor = { emptyMap() },
+            notices = notices, installRecords = records, packageFacts = facts,
+        )
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+        promptManager.start(v11)
+        runBlocking { withTimeout(10_000) { promptManager.tasks.first { it[v11.id]?.state == TaskState.Installing } } }
+
+        promptManager.cancel(v11.id)
+        runBlocking { withTimeout(10_000) { promptManager.tasks.first { it[v11.id] == null } } }
+
+        assertEquals("new main data", File(obbDir, main11).readText())
+        assertEquals(1, records.find(pkg)!!.pending.size)
+    }
+
+    // ---- Done only once the installed list shows it ----
+
+    @Test
+    fun doneWaitsForTheListOfInstalledApps() {
+        installed.lag.set(3)
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")))
+        val seen = Collections.synchronizedList(mutableListOf<Long?>())
+        // Records the installed version the list shows at the moment the task first says Done.
+        val watcher = scope.launch {
+            manager.tasks.first { it[v11.id]?.state == TaskState.Done }
+            seen += installed.versions.value[pkg]
+        }
+
+        manager.start(v11)
+
+        assertEquals(TaskState.Done, finalState(v11))
+        runBlocking { watcher.join() }
+        assertEquals("when Done appeared, the list said", listOf<Long?>(11L), seen.toList())
+    }
+}

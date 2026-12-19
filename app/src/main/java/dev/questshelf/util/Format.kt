@@ -32,6 +32,22 @@ fun formatEta(remainingBytes: Long, bytesPerSecond: Long): String {
     }
 }
 
+/**
+ * When [epochMillis] was, seen from [now]: "just now", "20 min ago", "today at 09:05", or
+ * "18 Dec 2026 at 22:00".
+ */
+fun formatWhen(epochMillis: Long, now: Long, zone: ZoneId = ZoneId.systemDefault()): String {
+    val ago = now - epochMillis
+    val time = Instant.ofEpochMilli(epochMillis).atZone(zone)
+    val today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+    return when {
+        ago < 60_000 -> "just now"
+        ago < 60 * 60_000 -> "${ago / 60_000} min ago"
+        time.toLocalDate() == today -> "today at ${DateTimeFormatter.ofPattern("HH:mm", Locale.US).format(time)}"
+        else -> DateTimeFormatter.ofPattern("d MMM yyyy 'at' HH:mm", Locale.US).format(time)
+    }
+}
+
 /** A day as "19 Dec 2026", for [epochMillis] in [zone]. */
 fun formatDate(epochMillis: Long, zone: ZoneId = ZoneId.systemDefault()): String =
     DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US).format(Instant.ofEpochMilli(epochMillis).atZone(zone))

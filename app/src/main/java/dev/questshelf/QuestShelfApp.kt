@@ -10,9 +10,16 @@ import dev.questshelf.archive.ArchiveStore
 import dev.questshelf.data.CatalogRepository
 import dev.questshelf.data.Settings
 import dev.questshelf.download.FileDownloader
+import dev.questshelf.install.AndroidPackageFacts
 import dev.questshelf.install.ApkInstaller
 import dev.questshelf.install.InstalledApps
+import dev.questshelf.install.InstalledLedgerStore
+import dev.questshelf.install.refreshDue
+import kotlinx.coroutines.delay
 import dev.questshelf.install.ObbInstaller
+import dev.questshelf.update.InstallRecordStore
+import dev.questshelf.update.UpdateCenter
+import java.io.IOException
 import dev.questshelf.privileged.AdbKeyStore
 import dev.questshelf.privileged.AdbShellHelper
 import dev.questshelf.privileged.DadbLinkOpener
@@ -38,8 +45,11 @@ class QuestShelfApp : Application() {
     }
 }
 
-/** Tracks whether one of our screens is visible. System prompts can only be shown then. */
-class AppForeground(app: Application) : Application.ActivityLifecycleCallbacks {
+/**
+ * Tracks whether one of our screens is visible. System prompts can only be shown then.
+ * [onEnter] runs (on the main thread) each time a screen becomes visible after none was.
+ */
+class AppForeground(app: Application, private val onEnter: () -> Unit = {}) : Application.ActivityLifecycleCallbacks {
     @Volatile
     private var started = 0
 
@@ -51,6 +61,7 @@ class AppForeground(app: Application) : Application.ActivityLifecycleCallbacks {
 
     override fun onActivityStarted(activity: Activity) {
         started++
+        if (started == 1) onEnter()
     }
 
     override fun onActivityStopped(activity: Activity) {
@@ -83,13 +94,26 @@ class AppContainer(app: Application) : AppServices {
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    private val foreground = AppForeground(app)
+    // Coming back on screen may scan and check again; what it uses is built below and only used once a screen starts.
+    private val foreground = AppForeground(app, onEnter = { onAppVisible() })
 
     override val settings = Settings(app)
     override val catalog = CatalogRepository(app, settings, http, scope)
-    override val installedApps = InstalledApps(app, scope)
+
+    /** Loads the saved ledger of installed apps, then scans (see InstalledApps). */
+    override val installedApps = InstalledApps(
+        context = app,
+        scope = scope,
+        store = InstalledLedgerStore(File(app.filesDir, "installed/ledger.json"), report = notices::show),
+        notices = notices,
+    )
     override val apkInstaller = ApkInstaller(app)
     val obbInstaller = ObbInstaller()
+
+    /** What QuestShelf installed and checked, per package; read on first use. */
+    private val installRecords = InstallRecordStore(File(app.filesDir, "updates/installed.json"), report = notices::show)
+
+    private val packageFacts = AndroidPackageFacts(app)
 
     /** The helper's key lives in the app's private files; it never leaves the headset. */
     private val helperKeys = AdbKeyStore(File(app.filesDir, "helper"))
@@ -125,21 +149,69 @@ class AppContainer(app: Application) : AppServices {
         isAppInForeground = { foreground.isForeground },
         headersFor = { url -> catalog.source.headersFor(url) },
         notices = notices,
-        isArchived = { packageName -> archive.archived.value.any { it.packageName == packageName } },
+        installRecords = installRecords,
+        packageFacts = packageFacts,
+        archivedVersion = { packageName -> archive.archived.value.firstOrNull { it.packageName == packageName }?.versionCode },
     )
 
     override val storage: StorageRepository = StorageRepository(app, scope, installedApps, obbInstaller, downloadRoot = { tasks.downloadRoot })
+
+    override val updates = UpdateCenter(
+        scope = scope,
+        catalog = catalog,
+        inventory = installedApps,
+        records = installRecords,
+        obbInstaller = obbInstaller,
+        packageFacts = packageFacts,
+        ownPackage = app.packageName,
+    )
 
     init {
         catalog.refresh()
         scope.launch {
             catalog.state.collect { state -> state.catalog?.let { tasks.restore(it.games) } }
         }
+        // A package that is gone takes QuestShelf's record of what it installed with it.
+        scope.launch(Dispatchers.IO) {
+            installedApps.versions.collect { versions ->
+                try {
+                    installRecords.forgetUninstalled(versions) { packageName -> packageFacts.isInstalled(packageName) }
+                } catch (e: IOException) {
+                    notices.show(problemText("Could not update QuestShelf's list of installed game files", e))
+                }
+            }
+        }
         scope.launch { archive.start() }
+        // While a screen is visible, scan and check again whenever the last success is older than
+        // REFRESH_INTERVAL_MS. Nothing runs while the app is in the background.
+        scope.launch {
+            while (true) {
+                delay(REFRESH_TICK_MS)
+                if (foreground.isForeground) refreshIfDue()
+            }
+        }
         // One quiet try with a key the headset may already trust. The user did not ask for it, so
         // a failure is not shown as one (AdbShellHelper.connectQuietly decides what it shows).
         scope.launch(Dispatchers.IO) {
             if (helperKeys.hasKey()) privilegedShell.connectQuietly()
         }
+    }
+
+    /** A screen became visible: tell about downloads that wait for Install, and refresh what is due. */
+    private fun onAppVisible() {
+        tasks.onAppVisible()
+        refreshIfDue()
+    }
+
+    /** Scans the installed apps and loads the catalog again, each only if its last success is old (`refreshDue`). */
+    private fun refreshIfDue() {
+        val ledger = installedApps.ledger.value
+        if (refreshDue(ledger.scannedAt, System.currentTimeMillis(), ledger.scanning)) installedApps.refresh()
+        updates.refreshIfDue()
+    }
+
+    private companion object {
+        /** How often a visible app looks whether a refresh is due. */
+        const val REFRESH_TICK_MS = 10L * 60 * 1000
     }
 }

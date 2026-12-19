@@ -1,5 +1,7 @@
 package dev.questshelf
 
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import android.app.Application
 import dev.questshelf.data.CatalogRepository
 import dev.questshelf.data.CatalogState
@@ -19,6 +21,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -110,5 +113,81 @@ class CatalogRepositoryTest {
         val state = settled(repo)
         assertNotNull(state.error)
         assertEquals(listOf("good"), state.catalog?.games?.map { it.id })
+    }
+
+    @Test
+    fun onlyASuccessfulLoadCountsAsAnUpdateCheck() {
+        val url = server.url("/catalog.json").toString()
+        server.enqueue(MockResponse().setBody(catalogJson("lib", game("a"))))
+        server.enqueue(MockResponse().setResponseCode(500))
+        settings.setCatalogUrl(url)
+        var now = 1_000L
+        val repo = CatalogRepository(app, settings, OkHttpClient(), scope, clock = { now })
+        repo.refresh()
+        assertEquals(1_000L, settled(repo).checkedAt)
+
+        now = 9_000L
+        repo.refresh()
+        val failed = settled(repo)
+        assertNotNull(failed.error)
+        assertEquals("a failed check keeps the last good time", 1_000L, failed.checkedAt)
+
+        // The time is kept across restarts, for the same catalog address only.
+        assertEquals(1_000L, repository().state.value.checkedAt)
+        settings.setCatalogUrl(server.url("/other.json").toString())
+        assertNull(repository().state.value.checkedAt)
+    }
+
+    // ---- B14: the error of the last load stays until the new load has a result ----
+
+    @Test
+    fun theLastErrorStaysWhileTheCatalogLoadsAgain() {
+        val url = server.url("/catalog.json").toString()
+        server.enqueue(MockResponse().setResponseCode(500))
+        server.enqueue(MockResponse().setBody(catalogJson("lib", game("a"))).setHeadersDelay(1500, TimeUnit.MILLISECONDS))
+        settings.setCatalogUrl(url)
+        val repo = repository()
+        repo.refresh()
+        val failed = settled(repo)
+        assertNotNull(failed.error)
+
+        repo.refresh()
+        val loading = repo.state.value
+        assertTrue(loading.loading)
+        assertEquals("the error must not flicker away while it loads again", failed.error, loading.error)
+        val loaded = settled(repo)
+        assertNull(loaded.error)
+        assertEquals("lib", loaded.catalog?.name)
+    }
+
+    // ---- B13: a failed load is said in plain words ----
+
+    @Test
+    fun aServerThatIsNotThereIsSaidPlainly() {
+        val port = java.net.ServerSocket(0).use { it.localPort }
+        settings.setCatalogUrl("http://127.0.0.1:$port/catalog.json")
+        val repo = repository()
+        repo.refresh()
+        val state = settled(repo)
+        assertEquals("Can't reach 127.0.0.1. Is the PC server running, on the same Wi-Fi as the headset?", state.error)
+        assertFalse(state.fromSavedCopy)
+    }
+
+    @Test
+    fun aSavedCopyIsMarkedAsOne() {
+        val url = server.url("/catalog.json").toString()
+        server.enqueue(MockResponse().setBody(catalogJson("lib", game("a"))))
+        server.enqueue(MockResponse().setResponseCode(503))
+        settings.setCatalogUrl(url)
+        val repo = repository()
+        repo.refresh()
+        assertFalse(settled(repo).fromSavedCopy)
+        // The copy is written just after the catalog is shown.
+        val cache = File(app.filesDir, "catalog_cache.json")
+        runBlocking { withTimeout(5_000) { while (!cache.isFile) kotlinx.coroutines.delay(20) } }
+        repo.refresh()
+        val failed = settled(repo)
+        assertTrue(failed.fromSavedCopy)
+        assertEquals("The catalog server answered 503 for /catalog.json.", failed.error)
     }
 }

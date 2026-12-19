@@ -38,6 +38,40 @@ class CatalogTest {
     }
 
     @Test
+    fun picturesOnlyComeFromHttpAddresses() {
+        val text = """
+            {"games": [
+              {"id": "g1", "title": "Game One", "packageName": "com.example.one",
+               "iconUrl": "file:///sdcard/Android/data/secret.png",
+               "bannerUrl": "content://com.android.providers.media/external/images/1",
+               "screenshots": ["javascript:alert(1)", "https://pics.example.com/1.png", "shots/2.png", "ftp://pc/3.png", "data:image/png;base64,AAAA"]},
+              {"id": "g2", "title": "Game Two", "packageName": "com.example.two",
+               "iconUrl": "icons/two.png", "bannerUrl": "HTTPS://pics.example.com/banner.png"}
+            ]}
+        """.trimIndent()
+
+        val withBase = parseCatalog(text, base).games
+        // The games stay; they only lose the pictures that are not web addresses.
+        assertEquals(listOf("g1", "g2"), withBase.map { it.id })
+        assertEquals(null, withBase[0].iconUrl)
+        assertEquals(null, withBase[0].bannerUrl)
+        assertEquals(
+            listOf("https://pics.example.com/1.png", "http://192.168.1.20:8000/library/shots/2.png"),
+            withBase[0].screenshots,
+        )
+        assertEquals("http://192.168.1.20:8000/library/icons/two.png", withBase[1].iconUrl)
+        assertEquals("https://pics.example.com/banner.png", withBase[1].bannerUrl)
+
+        // Without an address to resolve against (the bundled catalog), a relative link cannot be loaded either.
+        val noBase = parseCatalog(text).games
+        assertEquals(null, noBase[0].iconUrl)
+        assertEquals(null, noBase[0].bannerUrl)
+        assertEquals(listOf("https://pics.example.com/1.png"), noBase[0].screenshots)
+        assertEquals(null, noBase[1].iconUrl)
+        assertEquals("https://pics.example.com/banner.png", noBase[1].bannerUrl)
+    }
+
+    @Test
     fun dropsEntriesThatAreUnsafeOrDuplicated() {
         val catalog = parseCatalog(
             """

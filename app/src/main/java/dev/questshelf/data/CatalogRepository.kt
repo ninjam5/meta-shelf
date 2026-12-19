@@ -1,6 +1,7 @@
 package dev.questshelf.data
 
 import android.content.Context
+import android.net.ConnectivityManager
 import dev.questshelf.CatalogStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -16,13 +17,50 @@ import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import java.io.File
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 
 data class CatalogState(
     val loading: Boolean = false,
     val catalog: Catalog? = null,
+    /**
+     * Why the last load failed, in plain words (no exception text); null if it worked. It stays
+     * while a new load runs, until that one has a result.
+     */
     val error: String? = null,
     val sourceLabel: String = "",
+    /**
+     * When the catalog was last loaded successfully from this source (ms since 1970), which is when
+     * updates were last checked; null if never. A saved copy shown after a failed load does not count.
+     */
+    val checkedAt: Long? = null,
+    /** True when [catalog] is the saved copy, shown because the last load failed. */
+    val fromSavedCopy: Boolean = false,
 )
+
+/** The host part of a catalog address, for sentences ("Can't reach 192.168.1.20"); the address itself if it has none. */
+fun catalogHost(source: String): String = source.toHttpUrlOrNull()?.host ?: source
+
+/**
+ * Why loading the catalog from [source] failed, in plain words with what to do next. Never the
+ * exception's own text for network failures (those read like "Failed to connect to /192..."); the
+ * messages QuestShelf writes itself (a bad answer, invalid JSON) are already plain and are kept.
+ * [online] false means the headset has no network at all.
+ */
+fun catalogProblemText(e: Throwable, source: String, online: Boolean): String {
+    val host = catalogHost(source)
+    return when {
+        !online -> "The headset is offline. Connect it to Wi-Fi and try again."
+        e is UnknownHostException -> "Can't find $host. Check the catalog address in Settings."
+        e is SocketTimeoutException -> "$host did not answer in time. Is the PC server running, on the same Wi-Fi as the headset?"
+        e is ConnectException || e is NoRouteToHostException ->
+            "Can't reach $host. Is the PC server running, on the same Wi-Fi as the headset?"
+        e is CatalogFormatException -> e.message.orEmpty().let { if (it.endsWith(".")) it else "$it." }
+        else -> "The connection to $host broke off while loading the catalog. Try again."
+    }
+}
 
 /** The bundled demo listing, shown until a catalog address is set. */
 class AssetCatalogSource(
@@ -42,14 +80,17 @@ class CatalogRepository(
     private val settings: Settings,
     private val client: OkHttpClient,
     private val scope: CoroutineScope,
+    private val clock: () -> Long = System::currentTimeMillis,
+    /** False when the headset has no network at all. Replaced in tests. */
+    private val isOnline: () -> Boolean = { hasNetwork(context) },
 ) : CatalogStore {
-    private val _state = MutableStateFlow(CatalogState(loading = true))
-    override val state: StateFlow<CatalogState> = _state.asStateFlow()
-
     /** The source currently in use. Downloads ask it for request headers. */
     @Volatile
     var source: CatalogSource = sourceFor(settings.catalogUrl.value)
         private set
+
+    private val _state = MutableStateFlow(CatalogState(loading = true, checkedAt = settings.lastCatalogCheck(source.label)))
+    override val state: StateFlow<CatalogState> = _state.asStateFlow()
 
     private val cacheFile = File(context.filesDir, "catalog_cache.json")
 
@@ -70,27 +111,39 @@ class CatalogRepository(
             generation = ++latest
             loading?.cancel()
             source = current
-            _state.update { it.copy(loading = true, error = null, sourceLabel = current.label) }
+            _state.update {
+                val sameSource = it.sourceLabel == current.label
+                it.copy(
+                    loading = true,
+                    // The last error stays until this load has a result, so it does not flicker;
+                    // for another address it no longer applies.
+                    error = if (sameSource) it.error else null,
+                    sourceLabel = current.label,
+                    checkedAt = settings.lastCatalogCheck(current.label),
+                )
+            }
         }
         val job = scope.launch {
             try {
                 val catalog = current.load()
-                if (publish(generation, CatalogState(catalog = catalog, sourceLabel = current.label)) &&
-                    current is UrlCatalogSource
-                ) {
-                    saveCache(current.label, catalog)
+                val now = clock()
+                if (publish(generation, CatalogState(catalog = catalog, sourceLabel = current.label, checkedAt = now))) {
+                    settings.setLastCatalogCheck(current.label, now)
+                    if (current is UrlCatalogSource) saveCache(current.label, catalog)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val message = e.message ?: e.javaClass.simpleName
+                val problem = catalogProblemText(e, current.label, online = runCatching(isOnline).getOrDefault(true))
                 val cached = loadCache(current.label)
                 publish(
                     generation,
                     CatalogState(
                         catalog = cached,
-                        error = if (cached != null) "Could not reach the catalog, showing the saved copy. ($message)" else message,
+                        error = problem,
                         sourceLabel = current.label,
+                        checkedAt = settings.lastCatalogCheck(current.label),
+                        fromSavedCopy = cached != null,
                     ),
                 )
             }
@@ -103,6 +156,14 @@ class CatalogRepository(
         if (generation != latest) return false
         _state.value = state
         true
+    }
+
+    private companion object {
+        /** False only when Android reports no network at all; anything it cannot tell counts as online. */
+        fun hasNetwork(context: Context): Boolean {
+            val manager = context.getSystemService(ConnectivityManager::class.java) ?: return true
+            return manager.activeNetwork != null
+        }
     }
 
     private fun sourceFor(url: String): CatalogSource =

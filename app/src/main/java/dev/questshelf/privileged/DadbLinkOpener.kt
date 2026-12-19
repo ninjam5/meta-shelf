@@ -16,7 +16,7 @@ class DadbLinkOpener(
     private val host: String = "127.0.0.1",
     private val port: Int = 5555,
     private val connectTimeoutMs: Int = 5_000,
-    private val socketTimeoutMs: Int = 120_000,
+    private val socketTimeoutMs: Int = HelperState.APPROVAL_WINDOW_MS.toInt(),
 ) : AdbLinkOpener {
 
     override fun open(): AdbLink {

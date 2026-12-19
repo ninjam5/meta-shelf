@@ -1,6 +1,5 @@
 package dev.questshelf.ui
 
-import android.content.ActivityNotFoundException
 import android.content.Context
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -15,14 +14,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -42,6 +39,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -51,10 +49,17 @@ import dev.questshelf.archive.ArchivedApp
 import dev.questshelf.data.Game
 import dev.questshelf.launchReporting
 import dev.questshelf.uninstallProblem
+import dev.questshelf.tasks.FailureKind
+import dev.questshelf.tasks.GameTask
+import dev.questshelf.tasks.JobKind
 import dev.questshelf.tasks.TaskState
+import dev.questshelf.install.listNotCheckedProblem
+import dev.questshelf.install.scanStatus
+import dev.questshelf.privileged.HelperState
+import dev.questshelf.update.updateAvailable
+import androidx.compose.ui.platform.testTag
 import dev.questshelf.util.formatBytes
-import dev.questshelf.util.formatEta
-import dev.questshelf.util.formatSpeed
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -84,10 +89,29 @@ private val Colors = darkColorScheme(
     error = Color(0xFFFF8A80),
 )
 
+private val BaseType = Typography()
+
+/**
+ * Larger than Material's defaults: the panel is read from arm's length in a headset, where 12 sp
+ * is hard to read. Status and secondary text is at least 14 sp; body text and buttons 16 sp.
+ */
+private val Type = BaseType.copy(
+    titleMedium = BaseType.titleMedium.copy(fontSize = 18.sp, lineHeight = 24.sp),
+    titleSmall = BaseType.titleSmall.copy(fontSize = 16.sp, lineHeight = 22.sp),
+    bodyLarge = BaseType.bodyLarge.copy(fontSize = 16.sp, lineHeight = 23.sp),
+    bodyMedium = BaseType.bodyMedium.copy(fontSize = 16.sp, lineHeight = 22.sp),
+    bodySmall = BaseType.bodySmall.copy(fontSize = 14.sp, lineHeight = 20.sp),
+    labelLarge = BaseType.labelLarge.copy(fontSize = 16.sp, lineHeight = 22.sp),
+    labelMedium = BaseType.labelMedium.copy(fontSize = 14.sp, lineHeight = 18.sp),
+)
+
 @Composable
 fun QuestShelfTheme(content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = Colors, content = content)
+    MaterialTheme(colorScheme = Colors, typography = Type, content = content)
 }
+
+/** Opens one of the app's pages (and closes a game's page), for buttons that lead elsewhere. */
+internal val LocalOpenTab = staticCompositionLocalOf<(Tab) -> Unit> { {} }
 
 enum class InstallStatus {
     NotInstalled,
@@ -110,12 +134,14 @@ enum class InstallStatus {
 /**
  * Where [game] stands. [versions] is every installed package's version code; [archived] maps
  * each archived package to the version code it had when archived. An installed package always
- * wins over an archive record (the record is about to be dropped). A catalog version code of 0
- * means "not given": Restore is offered, and Android itself refuses it if it cannot work.
+ * wins over an archive record (the record is about to be dropped). Whether an installed game has
+ * an update is [updateAvailable], the same rule as the Updates page (a catalog version code of 0
+ * is never an update). For an archived game, 0 means "not given": Restore is offered, and Android
+ * itself refuses it if it cannot work.
  */
 fun statusOf(game: Game, versions: Map<String, Long>, archived: Map<String, Long> = emptyMap()): InstallStatus {
     versions[game.packageName]?.let { installed ->
-        return if (installed < game.versionCode) InstallStatus.UpdateAvailable else InstallStatus.Installed
+        return if (updateAvailable(game.versionCode, installed)) InstallStatus.UpdateAvailable else InstallStatus.Installed
     }
     val kept = archived[game.packageName] ?: return InstallStatus.NotInstalled
     return if (game.versionCode in 1 until kept) InstallStatus.ArchivedCatalogOlder else InstallStatus.Archived
@@ -125,6 +151,39 @@ fun statusOf(game: Game, versions: Map<String, Long>, archived: Map<String, Long
 fun olderCatalogText(catalogVersion: Long, archivedVersion: Long): String =
     "Your library has build $catalogVersion, older than the archived build $archivedVersion. Android only brings " +
         "saves back with the same or a newer version, so it cannot be restored from here yet."
+
+/**
+ * The installed version of each of the user's apps, for display (statuses, buttons): the ledger,
+ * which may be the list saved by an earlier run until the first scan. Anything that installs or
+ * deletes decides from a fresh scan itself.
+ */
+@Composable
+fun rememberInstalledVersions(): Map<String, Long> {
+    val container = LocalContainer.current
+    val ledger by container.installedApps.ledger.collectAsStateWithLifecycle()
+    return remember(ledger.entries) { ledger.versions }
+}
+
+/** The line saying when the installed apps were scanned, and whether the list is a saved one or the scan failed. */
+@Composable
+fun InstalledScanLine(modifier: Modifier = Modifier) {
+    val container = LocalContainer.current
+    val ledger by container.installedApps.ledger.collectAsStateWithLifecycle()
+    // Read the clock again every 30 s, so "scanned just now" moves on while the page is open.
+    val now = rememberNow()
+    val status = remember(ledger, now) { scanStatus(ledger, now) }
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        if (ledger.scanning) {
+            Spinner(Modifier.padding(end = 8.dp).width(16.dp).height(16.dp))
+        }
+        Text(
+            status.text,
+            modifier = Modifier.testTag("installed-scan-line"),
+            style = MaterialTheme.typography.bodySmall,
+            color = if (status.isProblem) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
 
 /** The record of each archived app, by package name, for describing it (`archivedStatusLabel`). */
 @Composable
@@ -164,21 +223,45 @@ fun systemScreenProblem(screen: SystemScreen, packageName: String): String = whe
 
 /**
  * Opens [screen]. Every button that leads to a system screen goes through here: a headset
- * without that screen (or one that will not open it) gets a notice saying so and what to do
- * instead, not a crash and not a button that seems to do nothing.
+ * without that screen, one that refuses it, or any other failure to start it gets a notice
+ * saying so and what to do instead, not a crash and not a button that seems to do nothing.
+ * Only a cancellation is passed on as it is.
  */
 fun openSystemScreen(context: Context, services: AppServices, screen: SystemScreen) {
-    val intent = when (screen) {
-        SystemScreen.InstallUnknownApps -> services.apkInstaller.permissionIntent()
-        SystemScreen.UsageAccess -> services.storage.usageAccessIntent()
-    }
     try {
+        val intent = when (screen) {
+            SystemScreen.InstallUnknownApps -> services.apkInstaller.permissionIntent()
+            SystemScreen.UsageAccess -> services.storage.usageAccessIntent()
+        }
         context.startActivity(intent)
-    } catch (e: ActivityNotFoundException) {
-        services.notices.show(systemScreenProblem(screen, context.packageName))
-    } catch (e: SecurityException) {
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        // ActivityNotFoundException (no such screen), SecurityException (refused), or anything else
+        // the system throws: whatever it was, the screen did not open, and the notice says what to do.
         services.notices.show(systemScreenProblem(screen, context.packageName))
     }
+}
+
+/** What to tell the user when the installed app [label] could not be started. */
+fun openProblem(label: String): String =
+    "Could not open $label: Android gave QuestShelf no way to start it. Try opening it from the headset's app library."
+
+/**
+ * Starts the installed app [packageName] for an Open button. If Android cannot start it, the user
+ * is told so ([openProblem]), rather than the button seeming to do nothing.
+ */
+fun openApp(services: AppServices, packageName: String, label: String) {
+    if (!services.installedApps.launch(packageName)) services.notices.show(openProblem(label))
+}
+
+/**
+ * Runs [act] if the installed-apps list on screen comes from a successful scan of this run;
+ * otherwise tells the user why [action] cannot be taken yet ([listNotCheckedProblem]).
+ */
+fun whenListChecked(services: AppServices, action: String, act: () -> Unit) {
+    val problem = listNotCheckedProblem(services.installedApps.ledger.value, action)
+    if (problem != null) services.notices.show(problem) else act()
 }
 
 /** Whether "Install unknown apps" is allowed for this app. Re-checked when the app comes back on screen. */
@@ -245,87 +328,38 @@ fun AppIcon(packageName: String, modifier: Modifier = Modifier) {
     }
 }
 
-/** A few words describing a task, for cards and list rows. Null when there is nothing to say. */
-fun shortTaskLabel(state: TaskState?): String? = when (state) {
-    null, TaskState.Done -> null
-    TaskState.Queued -> "Queued"
-    is TaskState.Downloading ->
-        if (state.totalBytes > 0) "Downloading ${state.doneBytes * 100 / state.totalBytes}%"
-        else "Downloading ${formatBytes(state.doneBytes)}"
-    is TaskState.Paused -> "Paused"
-    TaskState.ReadyToInstall -> "Ready to install"
-    TaskState.Installing -> "Installing"
-    TaskState.CopyingData -> "Copying game data"
-    is TaskState.Failed -> "Failed"
-}
-
-/**
- * The app's progress bar. Material's default track is the theme's green secondary container,
- * which clashes with the blue bar; every bar uses this neutral track instead (the same grey
- * as free space on the Storage page). [progress] null means "busy, amount unknown".
- */
+/** Progress bar, plain status, details and (optionally) a playful line for [task]. Nothing for null. */
 @Composable
-fun ProgressBar(
-    progress: (() -> Float)?,
-    modifier: Modifier = Modifier,
-    color: Color = MaterialTheme.colorScheme.primary,
-) {
-    val track = MaterialTheme.colorScheme.surfaceContainerHighest
-    if (progress != null) {
-        LinearProgressIndicator(progress = progress, modifier = modifier, color = color, trackColor = track)
-    } else {
-        LinearProgressIndicator(modifier = modifier, color = color, trackColor = track)
-    }
-}
-
-/** Progress bar and status text for a task. */
-@Composable
-fun TaskProgress(state: TaskState?, modifier: Modifier = Modifier) {
+fun TaskProgress(task: GameTask?, modifier: Modifier = Modifier) {
+    if (task == null) return
+    val clock = LocalClock.current
+    val state = task.state
+    // How long the task has been in this kind of state, for the hint under the system prompt.
+    val since = remember(task.game.id, state::class) { clock() }
+    val ticking = state == TaskState.Installing || (state is TaskState.Downloading && state.retry != null)
+    val now = rememberNow(if (ticking) 1_000 else 30_000)
+    val status = taskStatus(task, now, now - since)
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    val small = MaterialTheme.typography.bodySmall
-    Column(modifier) {
-        when (state) {
-            null -> Unit
-            is TaskState.Downloading -> {
-                if (state.totalBytes > 0) {
-                    val fraction = (state.doneBytes.toFloat() / state.totalBytes).coerceIn(0f, 1f)
-                    ProgressBar(progress = { fraction }, modifier = Modifier.fillMaxWidth())
-                } else {
-                    ProgressBar(progress = null, modifier = Modifier.fillMaxWidth())
-                }
-                Spacer(Modifier.height(6.dp))
-                val parts = listOf(
-                    if (state.totalBytes > 0) "${formatBytes(state.doneBytes)} of ${formatBytes(state.totalBytes)}"
-                    else formatBytes(state.doneBytes),
-                    formatSpeed(state.bytesPerSecond),
-                    formatEta(state.totalBytes - state.doneBytes, state.bytesPerSecond),
-                ).filter { it.isNotEmpty() }
-                Text(parts.joinToString("  ·  "), style = small, color = muted)
-            }
-            is TaskState.Paused -> {
-                if (state.totalBytes > 0) {
-                    val fraction = (state.doneBytes.toFloat() / state.totalBytes).coerceIn(0f, 1f)
-                    ProgressBar(progress = { fraction }, modifier = Modifier.fillMaxWidth(), color = muted)
-                    Spacer(Modifier.height(6.dp))
-                }
-                val amount = if (state.totalBytes > 0) {
-                    "${formatBytes(state.doneBytes)} of ${formatBytes(state.totalBytes)}"
-                } else {
-                    formatBytes(state.doneBytes)
-                }
-                Text("Paused  ·  $amount", style = small, color = muted)
-            }
-            TaskState.Queued -> Text("Waiting for another download to finish", style = small, color = muted)
-            TaskState.ReadyToInstall -> Text("Downloaded. Ready to install", style = small, color = muted)
-            TaskState.Installing -> Text("Confirm the install in the system prompt", style = small, color = muted)
-            TaskState.CopyingData -> {
-                ProgressBar(progress = null, modifier = Modifier.fillMaxWidth())
-                Spacer(Modifier.height(6.dp))
-                Text("Moving game data into place", style = small, color = muted)
-            }
-            TaskState.Done -> Text("Installed", style = small, color = MaterialTheme.colorScheme.secondary)
-            is TaskState.Failed -> Text(state.message, style = small, color = MaterialTheme.colorScheme.error)
+    val toneColor = when (status.tone) {
+        Tone.Normal -> MaterialTheme.colorScheme.onSurface
+        Tone.Muted -> muted
+        Tone.Good -> MaterialTheme.colorScheme.secondary
+        Tone.Error -> MaterialTheme.colorScheme.error
+    }
+    Column(modifier.testTag("task-progress")) {
+        when (val bar = status.bar) {
+            is Bar.Measured -> ProgressBar(
+                bar.fraction,
+                Modifier.fillMaxWidth(),
+                color = if (status.tone == Tone.Muted) muted else MaterialTheme.colorScheme.primary,
+            )
+            Bar.Busy -> BusyBar(Modifier.fillMaxWidth())
+            Bar.None -> Unit
         }
+        if (status.bar != Bar.None) Spacer(Modifier.height(8.dp))
+        Text(status.line, style = MaterialTheme.typography.bodyLarge, color = toneColor)
+        status.detail?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = muted) }
+        Quip(status.quip, key = task.game.id)
     }
 }
 
@@ -334,67 +368,81 @@ fun TaskProgress(state: TaskState?, modifier: Modifier = Modifier) {
 fun GameActions(game: Game, modifier: Modifier = Modifier) {
     val container = LocalContainer.current
     val context = LocalContext.current
+    val openTab = LocalOpenTab.current
     val tasks by container.tasks.tasks.collectAsStateWithLifecycle()
-    val versions by container.installedApps.versions.collectAsStateWithLifecycle()
+    val versions = rememberInstalledVersions()
     val archived = rememberArchivedVersions()
-    val state = tasks[game.id]?.state
+    val task = tasks[game.id]
+    val state = task?.state
+
+    var askDelete by remember { mutableStateOf(false) }
+    var askUninstall by remember { mutableStateOf(false) }
+    var askArchive by remember { mutableStateOf(false) }
 
     val start = { container.tasks.start(game) }
-    val cancel = { container.tasks.cancel(game.id) }
+    val deleteButton = @Composable {
+        Spacer(Modifier.width(DangerGap - 8.dp))
+        DangerButton(onClick = { askDelete = true }) { Text("Delete download") }
+    }
 
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        when (state) {
-            TaskState.Queued -> {
-                FilledTonalButton(onClick = {}, enabled = false) { Text("Queued") }
-                OutlinedButton(onClick = cancel) { Text("Cancel") }
+        when {
+            task != null && task.stopping ->
+                TonalButton(onClick = {}, enabled = false) { Text(if (state?.stopsBeforeInstall == true) "Stopping…" else "Pausing…") }
+            state != null && state.stopsBeforeInstall ->
+                TonalButton(onClick = { container.tasks.pause(game.id) }) { Text("Stop install") }
+            state != null && state.canStop -> {
+                TonalButton(onClick = { container.tasks.pause(game.id) }) { Text("Pause") }
+                deleteButton()
             }
-            is TaskState.Downloading -> {
-                Button(onClick = { container.tasks.pause(game.id) }) { Text("Pause") }
-                OutlinedButton(onClick = cancel) { Text("Cancel") }
+            state is TaskState.Paused -> {
+                PrimaryButton(onClick = start) { Text("Resume") }
+                deleteButton()
             }
-            is TaskState.Paused -> {
-                Button(onClick = start) { Text("Resume") }
-                OutlinedButton(onClick = cancel) { Text("Delete download") }
-            }
-            TaskState.ReadyToInstall -> {
-                Button(
+            state is TaskState.ReadyToInstall -> {
+                PrimaryButton(
                     onClick = {
                         if (container.apkInstaller.canInstall()) start()
                         else openSystemScreen(context, container, SystemScreen.InstallUnknownApps)
                     },
                 ) { Text("Install") }
-                OutlinedButton(onClick = cancel) { Text("Delete download") }
+                deleteButton()
             }
-            TaskState.Installing -> {
-                FilledTonalButton(onClick = {}, enabled = false) { Text("Installing") }
-                OutlinedButton(onClick = cancel) { Text("Cancel") }
+            state is TaskState.PlacingData -> TonalButton(onClick = {}, enabled = false) { Text("Moving game data") }
+            state is TaskState.Finishing -> TonalButton(onClick = {}, enabled = false) { Text("Finishing") }
+            state is TaskState.Failed -> {
+                if (state.kind == FailureKind.NotEnoughSpace) {
+                    PrimaryButton(onClick = { openTab(Tab.Storage) }) { Text("Open Storage") }
+                    SecondaryButton(onClick = start) { Text("Try again") }
+                } else if (state.blocked) {
+                    // The same file meets the same refusal unless what is installed changes; it is
+                    // checked again against what is installed now, not promised to work.
+                    SecondaryButton(onClick = start) { Text("Check again") }
+                } else {
+                    PrimaryButton(onClick = start) { Text("Try again") }
+                }
+                deleteButton()
             }
-            TaskState.CopyingData -> FilledTonalButton(onClick = {}, enabled = false) { Text("Copying game data") }
-            is TaskState.Failed -> {
-                Button(onClick = start) { Text("Try again") }
-                OutlinedButton(onClick = cancel) { Text("Delete download") }
-            }
-            TaskState.Done, null -> when (statusOf(game, versions, archived)) {
-                InstallStatus.NotInstalled -> Button(onClick = start) {
+            else -> when (statusOf(game, versions, archived)) {
+                InstallStatus.NotInstalled -> PrimaryButton(onClick = start) {
                     Text(if (game.totalBytes > 0) "Download  ·  ${formatBytes(game.totalBytes)}" else "Download")
                 }
                 InstallStatus.UpdateAvailable -> {
-                    Button(onClick = start) { Text("Update") }
-                    OutlinedButton(onClick = { container.installedApps.launch(game.packageName) }) { Text("Open") }
+                    PrimaryButton(onClick = start) { Text("Update") }
+                    SecondaryButton(onClick = { openApp(container, game.packageName, game.title) }) { Text("Open") }
                 }
                 InstallStatus.Installed -> {
-                    Button(onClick = { container.installedApps.launch(game.packageName) }) { Text("Open") }
-                    OutlinedButton(
+                    PrimaryButton(onClick = { openApp(container, game.packageName, game.title) }) { Text("Open") }
+                    Spacer(Modifier.width(DangerGap - 8.dp))
+                    DangerButton(
                         onClick = {
-                            container.scope.launchReporting(container.notices, "Could not uninstall ${game.title}") {
-                                val result = container.apkInstaller.uninstall(game.packageName)
-                                uninstallProblem(game.title, result)?.let(container.notices::show)
-                            }
+                            // "Installed" may come from the saved list; uninstalling waits for a check of this run.
+                            whenListChecked(container, "uninstall ${game.title}") { askUninstall = true }
                         },
                     ) { Text("Uninstall") }
                 }
                 // Restoring is a normal install: Android gives the kept saves back to the same package.
-                InstallStatus.Archived -> Button(onClick = start) {
+                InstallStatus.Archived -> PrimaryButton(onClick = start) {
                     Text(if (game.totalBytes > 0) "Restore  ·  ${formatBytes(game.totalBytes)}" else "Restore")
                 }
                 InstallStatus.ArchivedCatalogOlder -> Text(
@@ -406,6 +454,107 @@ fun GameActions(game: Game, modifier: Modifier = Modifier) {
             }
         }
     }
+
+    if (askDelete && task != null) {
+        val snapshot by container.storage.snapshot.collectAsStateWithLifecycle()
+        val bytes = downloadedBytes(task.state) ?: snapshot?.downloads?.firstOrNull { it.name == game.safeId }?.bytes
+        DeleteDownloadDialog(
+            title = game.title,
+            text = deleteDownloadText(bytes, canPause = task.state.canStop, isUpdate = task.job == JobKind.Update),
+            onPause = if (task.state.canStop) ({ askDelete = false; container.tasks.pause(game.id) }) else null,
+            onDismiss = { askDelete = false },
+            onConfirm = {
+                askDelete = false
+                container.tasks.cancel(game.id)
+            },
+        )
+    }
+    if (askUninstall) {
+        val snapshot by container.storage.snapshot.collectAsStateWithLifecycle()
+        val helper by container.helper.state.collectAsStateWithLifecycle()
+        val bytes = snapshot?.appSizes?.get(game.packageName)?.totalBytes
+        UninstallDialog(
+            labels = listOf(game.title),
+            bytes = bytes,
+            onArchiveInstead = if (helper == HelperState.Connected) ({ askUninstall = false; askArchive = true }) else null,
+            onDismiss = { askUninstall = false },
+            onConfirm = {
+                askUninstall = false
+                // The latest scan may have failed while the dialog was open.
+                whenListChecked(container, "uninstall ${game.title}") {
+                    container.scope.launchReporting(container.notices, "Could not uninstall ${game.title}") {
+                        val result = container.apkInstaller.uninstall(game.packageName)
+                        uninstallProblem(game.title, result)?.let(container.notices::show)
+                    }
+                }
+            },
+        )
+    }
+    if (askArchive) {
+        val snapshot by container.storage.snapshot.collectAsStateWithLifecycle()
+        val size = snapshot?.appSizes?.get(game.packageName)
+        ArchiveDialog(
+            label = game.title,
+            bytes = size?.let { it.appBytes + it.obbBytes } ?: 0L,
+            onDismiss = { askArchive = false },
+            onConfirm = {
+                askArchive = false
+                startArchive(container, game.packageName, game.title)
+            },
+        )
+    }
+}
+
+/**
+ * Asks before deleting a download. "Keep" closes it; [onPause], when given, stops the download
+ * but keeps it, which is usually what someone pressing a stop-like button means.
+ */
+@Composable
+fun DeleteDownloadDialog(title: String, text: String, onPause: (() -> Unit)?, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Delete the download of $title?") },
+        text = { Text(text, style = MaterialTheme.typography.bodyMedium) },
+        confirmButton = { DangerConfirmButton(onClick = onConfirm) { Text("Delete download") } },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                QuietButton(onClick = onDismiss) { Text("Keep") }
+                if (onPause != null) TonalButton(onClick = onPause) { Text("Pause instead") }
+                Spacer(Modifier.width(DangerGap - 8.dp))
+            }
+        },
+    )
+}
+
+/**
+ * Asks before uninstalling [labels], saying what is lost (saves on the headset) and how much it
+ * frees when that is known. [onArchiveInstead] offers archiving, which keeps the saves, when the
+ * archive helper is connected (one app only).
+ */
+@Composable
+fun UninstallDialog(
+    labels: List<String>,
+    bytes: Long?,
+    onArchiveInstead: (() -> Unit)?,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val what = if (labels.size == 1) labels.single() else "${labels.size} apps"
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Uninstall $what?") },
+        text = { Text(uninstallDialogText(labels, bytes), style = MaterialTheme.typography.bodyMedium) },
+        confirmButton = { DangerConfirmButton(onClick = onConfirm) { Text("Uninstall") } },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                QuietButton(onClick = onDismiss) { Text("Keep") }
+                if (onArchiveInstead != null && labels.size == 1) {
+                    TonalButton(onClick = onArchiveInstead) { Text("Archive instead") }
+                }
+                Spacer(Modifier.width(DangerGap - 8.dp))
+            }
+        },
+    )
 }
 
 /** Shown until the user allows this app to install apps. */
@@ -429,21 +578,33 @@ fun Banner(
     actionLabel: String? = null,
     onAction: () -> Unit = {},
     isError: Boolean = false,
+    /** A plain second line under [text]. */
+    detail: String? = null,
+    /** True while [onAction]'s work runs: the button shows a spinner and waits. */
+    actionBusy: Boolean = false,
 ) {
     Card(
         modifier = modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
     ) {
         Row(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = text,
-                modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-            )
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                )
+                detail?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            }
             if (actionLabel != null) {
                 Spacer(Modifier.width(12.dp))
-                FilledTonalButton(onClick = onAction) { Text(actionLabel) }
+                TonalButton(onClick = onAction, enabled = !actionBusy) {
+                    if (actionBusy) {
+                        Spinner(Modifier.width(18.dp).height(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(actionLabel)
+                }
             }
         }
     }

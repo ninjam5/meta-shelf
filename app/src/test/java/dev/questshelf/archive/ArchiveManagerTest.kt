@@ -1,5 +1,8 @@
 package dev.questshelf.archive
 
+import dev.questshelf.install.InstalledLedger
+import dev.questshelf.install.LedgerEntry
+import dev.questshelf.install.LedgerSource
 import dev.questshelf.AppInventory
 import dev.questshelf.NoticeBoard
 import dev.questshelf.install.InstalledApp
@@ -116,6 +119,8 @@ class ArchiveManagerTest {
     private val inventory = object : AppInventory {
         override val versions: StateFlow<Map<String, Long>> = this@ArchiveManagerTest.versions
         override val apps: StateFlow<List<InstalledApp>> = this@ArchiveManagerTest.apps
+        override val ledger: StateFlow<InstalledLedger> = MutableStateFlow(InstalledLedger())
+        override fun refresh() = Unit
         override fun launch(packageName: String) = false
     }
     private val notices = NoticeBoard()
@@ -223,6 +228,23 @@ class ArchiveManagerTest {
         assertEquals(emptyList<String>(), events.toList())
         assertEquals(emptyList<ArchivedApp>(), store.records.value)
         assertEquals(0, facts.iconCalls)
+    }
+
+    @Test
+    fun aSavedLedgerIsNotEnoughToArchive() {
+        // Before a scan of this run (or after a failed one) the decision list is empty, while the
+        // saved ledger on screen still lists the app. Archive must go by the decision list.
+        apps.value = emptyList()
+        val shown = (inventory.ledger as MutableStateFlow<InstalledLedger>)
+        shown.value = InstalledLedger(
+            entries = listOf(LedgerEntry(pkg, "Echo Caverns", 42, "1.4.2", null, 1, 1)),
+            scannedAt = 1,
+            source = LedgerSource.Saved,
+        )
+        val result = archive()
+        assertTrue("$result", result is ArchiveResult.Refused)
+        assertEquals(emptyList<String>(), events.toList())
+        assertEquals(emptyList<ArchivedApp>(), store.records.value)
     }
 
     @Test

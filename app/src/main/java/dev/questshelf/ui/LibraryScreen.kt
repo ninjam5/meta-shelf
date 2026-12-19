@@ -11,7 +11,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -22,19 +24,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,7 +44,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -52,6 +57,7 @@ import dev.questshelf.data.Game
 import dev.questshelf.search.SearchIndex
 import dev.questshelf.tasks.TaskState
 import dev.questshelf.util.formatBytes
+import kotlinx.coroutines.delay
 
 private enum class SortBy(val label: String) {
     Relevance("Best match"),
@@ -60,24 +66,22 @@ private enum class SortBy(val label: String) {
     Updated("Recently updated"),
 }
 
-private enum class StatusFilter(val label: String) {
-    Installed("Installed"),
-    NotInstalled("Not installed"),
-    Updates("Updates"),
-}
-
 @Composable
 fun LibraryScreen(onOpen: (Game) -> Unit) {
     val container = LocalContainer.current
+    val openTab = LocalOpenTab.current
     val state by container.catalog.state.collectAsStateWithLifecycle()
-    val versions by container.installedApps.versions.collectAsStateWithLifecycle()
+    val catalogUrl by container.settings.catalogUrl.collectAsStateWithLifecycle()
+    val welcomeSeen by container.settings.welcomeSeen.collectAsStateWithLifecycle()
+    val versions = rememberInstalledVersions()
     val archived = rememberArchivedVersions()
     val archivedRecords = rememberArchivedRecords()
 
     var query by rememberSaveable { mutableStateOf("") }
     var genre by rememberSaveable { mutableStateOf<String?>(null) }
-    var status by rememberSaveable { mutableStateOf<StatusFilter?>(null) }
+    var status by rememberSaveable { mutableStateOf<LibraryFilter?>(null) }
     var sort by rememberSaveable { mutableStateOf(SortBy.Relevance) }
+    var askDemo by remember { mutableStateOf(false) }
 
     val games = state.catalog?.games.orEmpty()
     val index = remember(games) { SearchIndex(games) }
@@ -91,9 +95,9 @@ fun LibraryScreen(onOpen: (Game) -> Unit) {
                 when (statusOf(game, versions, archived)) {
                     // An archived title is not installed; its saves just wait on the headset.
                     InstallStatus.NotInstalled, InstallStatus.Archived, InstallStatus.ArchivedCatalogOlder ->
-                        wanted == StatusFilter.NotInstalled
-                    InstallStatus.Installed -> wanted == StatusFilter.Installed
-                    InstallStatus.UpdateAvailable -> wanted == StatusFilter.Updates || wanted == StatusFilter.Installed
+                        wanted == LibraryFilter.NotInstalled
+                    InstallStatus.Installed -> wanted == LibraryFilter.Installed
+                    InstallStatus.UpdateAvailable -> wanted == LibraryFilter.Updates || wanted == LibraryFilter.Installed
                 }
             }
         }
@@ -105,6 +109,26 @@ fun LibraryScreen(onOpen: (Game) -> Unit) {
         }
     }
 
+    // After a reload that worked, say so for a moment: the press did something even if nothing changed.
+    var wasLoading by remember { mutableStateOf(state.loading) }
+    var justUpdated by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(state.loading, state.error) {
+        if (state.loading) {
+            justUpdated = null
+            wasLoading = true
+            return@LaunchedEffect
+        }
+        val finished = wasLoading && state.error == null && state.catalog != null
+        wasLoading = false
+        if (finished) {
+            justUpdated = "Library updated: ${state.catalog?.games?.size ?: 0} titles"
+            delay(3_000)
+            justUpdated = null
+        }
+    }
+
+    val view = libraryView(state, games.size, results.size, query, status, genre, ownCatalog = catalogUrl.isNotBlank())
+
     Column(Modifier.fillMaxSize().padding(horizontal = 24.dp)) {
         Spacer(Modifier.height(16.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -113,7 +137,7 @@ fun LibraryScreen(onOpen: (Game) -> Unit) {
                 onValueChange = { query = it },
                 modifier = Modifier.weight(1f),
                 singleLine = true,
-                placeholder = { Text("Search ${games.size} titles") },
+                placeholder = { Text(if (games.isEmpty()) "Search" else "Search ${games.size} titles") },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 trailingIcon = {
                     if (query.isNotEmpty()) {
@@ -125,51 +149,126 @@ fun LibraryScreen(onOpen: (Game) -> Unit) {
                 shape = RoundedCornerShape(28.dp),
             )
             Spacer(Modifier.width(12.dp))
-            SortMenu(sort, onSelect = { sort = it })
-            IconButton(onClick = { container.catalog.refresh() }) {
-                Icon(Icons.Filled.Refresh, contentDescription = "Reload catalog")
+            // With nothing typed, "best match" is plain A to Z; say so.
+            SortMenu(sort, shownAs = if (sort == SortBy.Relevance && query.isBlank()) "Name" else sort.label, onSelect = { sort = it })
+            Spacer(Modifier.width(4.dp))
+            Box(Modifier.size(TargetHeight), contentAlignment = Alignment.Center) {
+                if (state.loading) {
+                    Spinner(Modifier.size(24.dp).testTag("library-reloading"))
+                } else {
+                    IconButton(onClick = { container.catalog.refresh() }) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Reload catalog")
+                    }
+                }
             }
+        }
+        justUpdated?.let {
+            Text(it, modifier = Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
         }
 
         Spacer(Modifier.height(8.dp))
-        InstallPermissionBanner()
-        state.error?.let {
+        if (!welcomeSeen) {
+            WelcomeCard(usingDemo = catalogUrl.isBlank())
             Spacer(Modifier.height(8.dp))
-            Banner(text = it, isError = true)
+        } else {
+            InstallPermissionBanner()
+        }
+        val error = state.error
+        if (error != null && games.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Banner(
+                text = error,
+                isError = true,
+                detail = savedCopyText(state, rememberNow()),
+                actionLabel = if (state.loading) "Trying again" else "Try again",
+                actionBusy = state.loading,
+                onAction = { container.catalog.refresh() },
+            )
         }
 
-        LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            contentPadding = PaddingValues(vertical = 8.dp),
-        ) {
-            items(StatusFilter.entries) { item ->
-                FilterChip(
-                    selected = status == item,
-                    onClick = { status = if (status == item) null else item },
-                    label = { Text(item.label) },
-                )
+        if (games.isNotEmpty()) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(vertical = 8.dp),
+            ) {
+                items(LibraryFilter.entries) { item ->
+                    FilterChip(
+                        selected = status == item,
+                        onClick = { status = if (status == item) null else item },
+                        label = { Text(item.label) },
+                        modifier = Modifier.height(40.dp),
+                    )
+                }
+                items(genres) { item ->
+                    FilterChip(
+                        selected = genre == item,
+                        onClick = { genre = if (genre == item) null else item },
+                        label = { Text(item) },
+                        modifier = Modifier.height(40.dp),
+                    )
+                }
             }
-            items(genres) { item ->
-                FilterChip(
-                    selected = genre == item,
-                    onClick = { genre = if (genre == item) null else item },
-                    label = { Text(item) },
-                )
-            }
+            // The status filters rest on the list of installed apps; say where it stands.
+            if (status != null) InstalledScanLine(Modifier.padding(bottom = 8.dp))
         }
 
-        when {
-            state.loading && games.isEmpty() -> CenteredMessage { CircularProgressIndicator() }
-            games.isEmpty() -> CenteredMessage {
+        when (view) {
+            is LibraryView.Loading -> CenteredMessage {
+                Spinner(Modifier.size(40.dp))
+                Spacer(Modifier.height(16.dp))
+                Text("Loading your library from ${view.from}…", style = MaterialTheme.typography.titleMedium)
+                Quip(QuipSituation.LoadingLibrary, key = "library")
+                if (catalogUrl.isNotBlank()) {
+                    Spacer(Modifier.height(16.dp))
+                    SecondaryButton(onClick = { askDemo = true }) { Text("Use the demo catalog instead") }
+                }
+            }
+            is LibraryView.LoadFailed -> CenteredMessage {
                 Text(
-                    "The library is empty. Set a catalog address in Settings.",
+                    "Couldn't load your library from ${view.from}",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(view.reason, modifier = Modifier.widthIn(max = 780.dp), textAlign = TextAlign.Center)
+                Spacer(Modifier.height(16.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    PrimaryButton(onClick = { container.catalog.refresh() }) { Text("Try again") }
+                    SecondaryButton(onClick = { openTab(Tab.Settings) }) { Text("Open Settings") }
+                }
+            }
+            is LibraryView.EmptyCatalog -> CenteredMessage {
+                Text(
+                    if (view.ownCatalog) "Your catalog file lists no titles" else "The demo catalog lists no titles",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Either it has no entries, or none passed QuestShelf's checks (each needs an id, a title, a valid " +
+                        "package name and http(s) file links).",
+                    modifier = Modifier.widthIn(max = 620.dp),
+                    textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                Spacer(Modifier.height(16.dp))
+                SecondaryButton(onClick = { openTab(Tab.Settings) }) { Text("Open Settings") }
             }
-            results.isEmpty() -> CenteredMessage {
-                Text("Nothing matches your search.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            is LibraryView.NoMatch -> CenteredMessage {
+                Text(view.text, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+                Quip(if (view.searched) QuipSituation.SearchEmpty else QuipSituation.FilterEmpty, key = view.text)
+                Spacer(Modifier.height(16.dp))
+                SecondaryButton(
+                    onClick = {
+                        if (view.searched) {
+                            query = ""
+                        } else {
+                            status = null
+                            genre = null
+                        }
+                    },
+                ) { Text(view.clearLabel) }
             }
-            else -> LazyVerticalGrid(
+            LibraryView.Grid -> LazyVerticalGrid(
                 columns = GridCells.Adaptive(minSize = 230.dp),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -181,18 +280,102 @@ fun LibraryScreen(onOpen: (Game) -> Unit) {
             }
         }
     }
+
+    if (askDemo) {
+        UseDemoCatalogDialog(
+            url = catalogUrl,
+            onDismiss = { askDemo = false },
+            onConfirm = {
+                askDemo = false
+                container.settings.setCatalogUrl("")
+                container.catalog.refresh()
+            },
+        )
+    }
+}
+
+/**
+ * Shown on the very first start: what QuestShelf is, that the library is a demo until the user sets
+ * their own, where to do that, and the one permission installing needs.
+ */
+@Composable
+private fun WelcomeCard(usingDemo: Boolean) {
+    val container = LocalContainer.current
+    val context = LocalContext.current
+    val openTab = LocalOpenTab.current
+    val canInstall = rememberCanInstall()
+    Card(
+        modifier = Modifier.fillMaxWidth().testTag("welcome"),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+    ) {
+        Column(Modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
+            Text("Welcome to QuestShelf", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "QuestShelf downloads and installs the games and apps listed in a catalog file that you choose, and " +
+                    "keeps them up to date.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            if (usingDemo) {
+                Text(
+                    "Right now it shows a demo library of free, open-source apps. To see your own, add your catalog's " +
+                        "address in Settings.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Text(
+                if (canInstall) {
+                    "Installing is allowed. The headset still asks you to confirm each install."
+                } else {
+                    "To install anything, allow QuestShelf under \"Install unknown apps\". That is the one permission it " +
+                        "needs; the headset still asks you to confirm each install."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (!canInstall) {
+                    PrimaryButton(onClick = { openSystemScreen(context, container, SystemScreen.InstallUnknownApps) }) {
+                        Text("Allow installing")
+                    }
+                }
+                SecondaryButton(onClick = { openTab(Tab.Settings) }) { Text("Open Settings") }
+                QuietButton(onClick = { container.settings.setWelcomeSeen() }) { Text("Got it") }
+            }
+        }
+    }
+}
+
+/** Asks before replacing the user's catalog address with the demo catalog. */
+@Composable
+internal fun UseDemoCatalogDialog(url: String, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Use the demo catalog?") },
+        text = {
+            Text(
+                "QuestShelf forgets the address $url and shows the built-in demo catalog. Downloads of titles that are " +
+                    "not in the demo stay on the Downloads page. You can type your address again in Settings.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        },
+        confirmButton = { PrimaryButton(onClick = onConfirm) { Text("Use demo catalog") } },
+        dismissButton = { QuietButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 @Composable
 private fun CenteredMessage(content: @Composable () -> Unit) {
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { content() }
+    Box(Modifier.fillMaxSize().padding(bottom = 48.dp), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) { content() }
+    }
 }
 
 @Composable
-private fun SortMenu(current: SortBy, onSelect: (SortBy) -> Unit) {
+private fun SortMenu(current: SortBy, shownAs: String, onSelect: (SortBy) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
-        OutlinedButton(onClick = { open = true }) { Text("Sort: ${current.label}") }
+        SecondaryButton(onClick = { open = true }) { Text("Sort: $shownAs") }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             SortBy.entries.forEach { option ->
                 DropdownMenuItem(
@@ -201,6 +384,7 @@ private fun SortMenu(current: SortBy, onSelect: (SortBy) -> Unit) {
                         onSelect(option)
                         open = false
                     },
+                    modifier = Modifier.height(TargetHeight),
                 )
             }
         }
@@ -225,7 +409,15 @@ private fun GameCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
     ) {
         Column {
-            GameArt(game, Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+            Box {
+                GameArt(game, Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+                // A running task shows on the art's bottom edge, visible from a distance.
+                if (taskState != null && taskState.isBusy) {
+                    val fraction = measuredFraction(taskState)
+                    val edge = Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp)
+                    if (fraction != null) ProgressBar(fraction, edge, height = 6.dp) else BusyBar(edge, height = 6.dp)
+                }
+            }
             Column(Modifier.padding(12.dp)) {
                 Text(
                     game.title,
@@ -246,7 +438,7 @@ private fun GameCard(
                 Spacer(Modifier.height(6.dp))
                 val taskLabel = shortTaskLabel(taskState)
                 val (label, color) = when {
-                    taskState is TaskState.Failed -> "Failed" to MaterialTheme.colorScheme.error
+                    taskState is TaskState.Failed -> taskLabel.orEmpty() to MaterialTheme.colorScheme.error
                     taskLabel != null -> taskLabel to MaterialTheme.colorScheme.primary
                     else -> when (statusOf(game, versions, archived)) {
                         InstallStatus.Installed -> "Installed" to MaterialTheme.colorScheme.secondary
@@ -257,7 +449,7 @@ private fun GameCard(
                             (record?.let(::archivedStatusLabel) ?: "Archived") to MaterialTheme.colorScheme.primary
                     }
                 }
-                Text(label, style = MaterialTheme.typography.labelMedium, color = color)
+                Text(label, style = MaterialTheme.typography.labelMedium, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }

@@ -14,6 +14,7 @@ import dev.questshelf.PackageActions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -24,10 +25,60 @@ sealed interface InstallResult {
     data object Cancelled : InstallResult
     /**
      * [message] is ready to show. [isConflict] is true when the system refused the install
-     * because it does not match what it already holds for the package (another signing key, or
-     * an older version); [detail] is then the system's own explanation, if it gave one.
+     * because it does not match what it already holds for the package (Android reports a
+     * different signing key this way). [isInvalid] is true for `STATUS_FAILURE_INVALID`, which is
+     * also how Android reports an older version (a downgrade). [detail] is the system's own
+     * explanation, if it gave one.
      */
-    data class Failure(val message: String, val isConflict: Boolean = false, val detail: String? = null) : InstallResult
+    data class Failure(
+        val message: String,
+        val isConflict: Boolean = false,
+        val detail: String? = null,
+        val isInvalid: Boolean = false,
+    ) : InstallResult
+}
+
+/** What an install reports while it runs, so the task can say what is happening. */
+interface InstallProgress {
+    /** [doneBytes] of [totalBytes] of the APKs are copied into Android's installer. Equal once all are handed over. */
+    fun copied(doneBytes: Long, totalBytes: Long) {}
+
+    /** Android showed its install prompt: the user has to answer it now. */
+    fun promptShown() {}
+
+    companion object {
+        val None = object : InstallProgress {}
+    }
+}
+
+/** What the task manager needs to install an app. [ApkInstaller] in the app; a fake in tests. */
+interface AppInstaller {
+    /** True once the user has allowed this app under "Install unknown apps". */
+    fun canInstall(): Boolean
+
+    /** Installs [apks] (a base APK plus optional splits) as [packageName] and waits for the outcome. */
+    suspend fun install(packageName: String, apks: List<File>, progress: InstallProgress = InstallProgress.None): InstallResult
+}
+
+/**
+ * The text for a failed install, from the system's [status] and its own [detail]. Never advises
+ * uninstalling: for an update that would delete the saves. A downgrade arrives as
+ * `STATUS_FAILURE_INVALID` with a detail naming `INSTALL_FAILED_VERSION_DOWNGRADE`, and is said as one.
+ */
+fun installStatusMessage(status: Int, detail: String?): String {
+    val downgrade = detail.orEmpty().contains("VERSION_DOWNGRADE", ignoreCase = true)
+    val reason = when {
+        downgrade -> "Android does not install an older version over a newer one, so nothing was changed"
+        status == PackageInstaller.STATUS_FAILURE_BLOCKED -> "The system blocked this install"
+        status == PackageInstaller.STATUS_FAILURE_CONFLICT ->
+            "Android refused it because it does not fit what is already on the headset for this app (a different " +
+                "publisher's signature, or an older version). Nothing was changed"
+        status == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> "This APK is not compatible with the headset"
+        status == PackageInstaller.STATUS_FAILURE_INVALID -> "The APK is damaged or does not match the catalog entry"
+        status == PackageInstaller.STATUS_FAILURE_STORAGE -> "Not enough storage to install"
+        else -> "The install failed"
+    }
+    return if (detail.isNullOrBlank()) reason else "$reason ($detail)"
 }
 
 /**
@@ -36,7 +87,7 @@ sealed interface InstallResult {
  * A normal app cannot install silently: the system shows its own confirmation, and the
  * result comes back through [InstallStatusReceiver].
  */
-class ApkInstaller(private val context: Context) : PackageActions {
+class ApkInstaller(private val context: Context) : PackageActions, AppInstaller {
 
     private val installer: PackageInstaller get() = context.packageManager.packageInstaller
 
@@ -49,13 +100,20 @@ class ApkInstaller(private val context: Context) : PackageActions {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
     /** Installs [apks] (a base APK plus optional splits) as [packageName] and waits for the outcome. */
-    suspend fun install(packageName: String, apks: List<File>): InstallResult {
+    override suspend fun install(packageName: String, apks: List<File>, progress: InstallProgress): InstallResult {
         apks.firstOrNull { !it.isFile }?.let {
             return InstallResult.Failure("${it.name} is missing, download it again")
         }
-        val (requestId, result) = InstallStatusReceiver.newRequest()
+        val (requestId, result) = InstallStatusReceiver.newRequest(onPrompt = progress::promptShown)
         val sessionId = try {
-            withContext(Dispatchers.IO) { writeSession(packageName, apks, requestId) }
+            withContext(Dispatchers.IO) {
+                val active = coroutineContext
+                writeSession(packageName, apks, requestId) { done, total ->
+                    // Stop between blocks when the job is stopped, so a large APK does not hold it up.
+                    active.ensureActive()
+                    progress.copied(done, total)
+                }
+            }
         } catch (e: CancellationException) {
             InstallStatusReceiver.forget(requestId)
             throw e
@@ -88,10 +146,12 @@ class ApkInstaller(private val context: Context) : PackageActions {
         }
     }
 
-    private fun writeSession(packageName: String, apks: List<File>, requestId: Int): Int {
+    /** Copies [apks] into a new session and commits it. [onCopied] gets the bytes copied so far, of all of them. */
+    private fun writeSession(packageName: String, apks: List<File>, requestId: Int, onCopied: (Long, Long) -> Unit): Int {
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
         params.setAppPackageName(packageName)
-        params.setSize(apks.sumOf { it.length() })
+        val total = apks.sumOf { it.length() }
+        params.setSize(total)
         if (Build.VERSION.SDK_INT >= 31) {
             // Updates of apps we installed ourselves may skip the prompt. First installs never do.
             params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
@@ -103,13 +163,25 @@ class ApkInstaller(private val context: Context) : PackageActions {
         val sessionId = installer.createSession(params)
         try {
             installer.openSession(sessionId).use { session ->
+                var copied = 0L
+                onCopied(0, total)
                 apks.forEachIndexed { index, apk ->
                     session.openWrite("$index.apk", 0, apk.length()).use { out ->
-                        apk.inputStream().use { it.copyTo(out, 1 shl 16) }
+                        apk.inputStream().use { input ->
+                            val buffer = ByteArray(1 shl 20)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                out.write(buffer, 0, read)
+                                copied += read
+                                onCopied(copied, total)
+                            }
+                        }
                         session.fsync(out)
                     }
                 }
                 session.commit(InstallStatusReceiver.sender(context, requestId))
+                onCopied(total, total)
             }
         } catch (e: Exception) {
             runCatching { installer.abandonSession(sessionId) }
@@ -131,7 +203,7 @@ class InstallStatusReceiver : BroadcastReceiver() {
                 val shown = confirm != null && runCatching {
                     context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }.isSuccess
-                if (!shown) complete(requestId, InstallResult.Failure("Could not open the system confirmation"))
+                if (shown) prompts[requestId]?.invoke() else complete(requestId, InstallResult.Failure("Could not open the system confirmation"))
             }
             PackageInstaller.STATUS_SUCCESS -> complete(requestId, InstallResult.Success)
             PackageInstaller.STATUS_FAILURE_ABORTED -> complete(requestId, InstallResult.Cancelled)
@@ -140,26 +212,14 @@ class InstallStatusReceiver : BroadcastReceiver() {
                 complete(
                     requestId,
                     InstallResult.Failure(
-                        message = describe(status, detail),
+                        message = installStatusMessage(status, detail),
                         isConflict = status == PackageInstaller.STATUS_FAILURE_CONFLICT,
                         detail = detail,
+                        isInvalid = status == PackageInstaller.STATUS_FAILURE_INVALID,
                     ),
                 )
             }
         }
-    }
-
-    private fun describe(status: Int, detail: String?): String {
-        val reason = when (status) {
-            PackageInstaller.STATUS_FAILURE_BLOCKED -> "The system blocked this install"
-            PackageInstaller.STATUS_FAILURE_CONFLICT ->
-                "It conflicts with the version already installed (different signature or a downgrade). Uninstall that one first"
-            PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> "This APK is not compatible with the headset"
-            PackageInstaller.STATUS_FAILURE_INVALID -> "The APK is damaged or does not match the catalog entry"
-            PackageInstaller.STATUS_FAILURE_STORAGE -> "Not enough storage to install"
-            else -> "The install failed"
-        }
-        return if (detail.isNullOrBlank()) reason else "$reason ($detail)"
     }
 
     companion object {
@@ -169,18 +229,25 @@ class InstallStatusReceiver : BroadcastReceiver() {
         private val nextId = AtomicInteger(1)
         private val pending = ConcurrentHashMap<Int, CompletableDeferred<InstallResult>>()
 
-        fun newRequest(): Pair<Int, CompletableDeferred<InstallResult>> {
+        /** Told when the system prompt of a request was shown. */
+        private val prompts = ConcurrentHashMap<Int, () -> Unit>()
+
+        /** A new request; [onPrompt] runs when the system shows its install prompt for it. */
+        fun newRequest(onPrompt: () -> Unit = {}): Pair<Int, CompletableDeferred<InstallResult>> {
             val id = nextId.getAndIncrement()
             val result = CompletableDeferred<InstallResult>()
             pending[id] = result
+            prompts[id] = onPrompt
             return id to result
         }
 
         fun forget(requestId: Int) {
             pending.remove(requestId)
+            prompts.remove(requestId)
         }
 
         private fun complete(requestId: Int, result: InstallResult) {
+            prompts.remove(requestId)
             pending.remove(requestId)?.complete(result)
         }
 

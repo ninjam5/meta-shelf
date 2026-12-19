@@ -1,9 +1,16 @@
 package dev.questshelf
 
+import kotlinx.coroutines.launch
+import dev.questshelf.install.InstalledLedger
 import android.app.Application
 import dev.questshelf.install.InstalledApp
 import dev.questshelf.install.ObbInstaller
+import dev.questshelf.storage.DownloadFolder
 import dev.questshelf.storage.StorageRepository
+import dev.questshelf.update.DownloadFolderRecord
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -55,6 +62,8 @@ class StorageRepositoryTest {
         val inventory = object : AppInventory {
             override val versions: StateFlow<Map<String, Long>> = MutableStateFlow(installed)
             override val apps: StateFlow<List<InstalledApp>> = MutableStateFlow(emptyList())
+            override val ledger: StateFlow<InstalledLedger> = MutableStateFlow(InstalledLedger())
+            override fun refresh() = Unit
             override fun launch(packageName: String) = false
         }
         return StorageRepository(
@@ -124,5 +133,64 @@ class StorageRepositoryTest {
 
         assertTrue(data.isFile)
         assertTrue(refusal.message.orEmpty(), refusal.message.orEmpty().contains("installed"))
+    }
+
+    @Test
+    fun theNoteOfWhichEntryAFolderBelongsToIsNotCountedAsADownload() {
+        val downloads = File(temp.root, "downloads")
+        File(downloads, "only-note/${DownloadFolderRecord.FILE_NAME}").apply { parentFile!!.mkdirs(); writeText("{}") }
+        File(downloads, "real/${DownloadFolderRecord.FILE_NAME}").apply { parentFile!!.mkdirs(); writeText("{}") }
+        File(downloads, "real/game.apk.part").writeText("12345")
+        val repo = repository(installed = mapOf("com.example.x" to 1L))
+        repo.refresh()
+        val snapshot = runBlocking {
+            withTimeout(5_000) { repo.snapshot.first { it != null } }
+        }!!
+        assertEquals(listOf(DownloadFolder("real", 5)), snapshot.downloads)
+    }
+
+    // ---- B16: a scan that publishes after the page measured is measured again ----
+
+    @Test
+    fun aScanThatArrivesLaterIsMeasuredWithoutBeingAsked() {
+        val versions = MutableStateFlow<Map<String, Long>>(emptyMap())
+        val apps = MutableStateFlow<List<InstalledApp>>(emptyList())
+        val inventory = object : AppInventory {
+            override val versions: StateFlow<Map<String, Long>> = versions
+            override val apps: StateFlow<List<InstalledApp>> = apps
+            override val ledger: StateFlow<InstalledLedger> = MutableStateFlow(InstalledLedger())
+            override fun refresh() = Unit
+            override fun launch(packageName: String) = false
+        }
+        obbRoot.mkdirs()
+        val repo = StorageRepository(
+            context = RuntimeEnvironment.getApplication(),
+            scope = scope,
+            installedApps = inventory,
+            obbInstaller = ObbInstaller(obbRoot = { obbRoot }),
+            downloadRoot = { File(temp.root, "downloads") },
+        )
+        repo.refresh()
+        val first = runBlocking { withTimeout(5_000) { repo.snapshot.first { it != null } } }!!
+        assertTrue(first.appSizes.isEmpty())
+
+        // The first scan of this run publishes; nobody presses refresh.
+        apps.value = listOf(InstalledApp("com.example.game", "Game", "1.0", 1))
+        versions.value = mapOf("com.example.game" to 1L, "android" to 34L)
+        val measured = runBlocking { withTimeout(5_000) { repo.snapshot.first { it?.appSizes?.containsKey("com.example.game") == true } } }
+        assertTrue(measured!!.appSizes.containsKey("com.example.game"))
+    }
+
+    @Test
+    fun measuringIsShownWhileItRuns() {
+        val repo = repository(installed = mapOf("com.example.installed" to 1L))
+        val seen = java.util.Collections.synchronizedList(mutableListOf<Boolean>())
+        val watcher = scope.launch(kotlinx.coroutines.Dispatchers.Unconfined) { repo.measuringNow.collect { seen += it } }
+        repo.refresh()
+        runBlocking { withTimeout(5_000) { repo.snapshot.first { it != null } } }
+        runBlocking { withTimeout(5_000) { repo.measuringNow.first { !it } } }
+        watcher.cancel()
+        assertTrue("$seen", seen.contains(true))
+        assertFalse(repo.measuringNow.value)
     }
 }

@@ -24,6 +24,7 @@ import dev.questshelf.archive.notInCatalogText
 import dev.questshelf.data.AssetCatalogSource
 import dev.questshelf.data.CatalogState
 import dev.questshelf.install.InstalledApp
+import dev.questshelf.install.LedgerSource
 import dev.questshelf.privileged.AdbShellHelper
 import dev.questshelf.privileged.HelperState
 import dev.questshelf.screenshots.FakeServices
@@ -94,6 +95,31 @@ class ArchiveUiTest {
 
         composeRule.onNode(hasText("Cancel") and hasAnyAncestor(isDialog())).performClick()
         composeRule.waitForIdle()
+        assertTrue(world.calls.none { it.startsWith("archive(") })
+    }
+
+    @Test
+    fun archiveFromTheSavedListSaysTheCheckIsStillRunning() {
+        val world = storageWorld(helper = HelperState.Connected, ledgerSource = LedgerSource.Saved)
+        show(world)
+        openTab("Storage")
+        clickRowButton("Echo Caverns", "Archive")
+
+        waitForText("still checking which apps are installed")
+        assertFalse("the misleading refusal was shown", inDialog("Archive Echo Caverns?"))
+        assertEquals(0, composeRule.onAllNodes(hasText("can only archive", substring = true)).fetchSemanticsNodes().size)
+        assertTrue(world.calls.none { it.startsWith("archive(") })
+    }
+
+    @Test
+    fun archiveAfterAFailedCheckSaysSoAndHowToCheckAgain() {
+        val world = storageWorld(helper = HelperState.Connected, ledgerSource = LedgerSource.ScanFailed)
+        show(world)
+        openTab("Storage")
+        clickRowButton("Echo Caverns", "Archive")
+
+        waitForText("could not check which apps are installed")
+        composeRule.onNodeWithText("refresh button", substring = true).assertExists()
         assertTrue(world.calls.none { it.startsWith("archive(") })
     }
 
@@ -343,7 +369,8 @@ class ArchiveUiTest {
     private fun rowOf(label: String): SemanticsMatcher = hasAnySibling(hasText(label) or hasAnyDescendant(hasText(label)))
 
     private fun clickRowButton(label: String, button: String) {
-        composeRule.onNode(hasScrollAction()).performScrollToNode(hasText(label))
+        // Scrolled to the button itself, so it is fully on screen when it is pressed.
+        composeRule.onNode(hasScrollAction()).performScrollToNode(hasText(button) and rowOf(label))
         composeRule.onNode(hasText(button) and hasClickAction() and rowOf(label)).performClick()
         composeRule.waitForIdle()
     }
@@ -392,6 +419,7 @@ class ArchiveUiTest {
         archive: (String) -> ArchiveResult = { ArchiveResult.Refused("Not prepared") },
         deleteKept: (String) -> ArchiveResult = { ArchiveResult.Refused("Not prepared") },
         galleryConfirmed: Boolean = true,
+        ledgerSource: LedgerSource = LedgerSource.Fresh,
     ): FakeServices {
         val mb = 1024L * 1024
         val apps = listOf(
@@ -433,6 +461,7 @@ class ArchiveUiTest {
             helperState = helper,
             archiveResult = archive,
             deleteKeptResult = deleteKept,
+            ledgerSource = ledgerSource,
         )
     }
 }

@@ -97,7 +97,26 @@ class ArchiveStoreTest {
         assertEquals(listOf(record()), again.records.value)
     }
 
-    private val withOneInvalidName = """{"version":1,"apps":[
+    @Test
+    fun aSecondUnreadableFileDoesNotReplaceTheFirstCopy() {
+        file.parentFile!!.mkdirs()
+        file.writeText("first damage")
+        ArchiveStore(file).load()
+        file.writeText(withOneInvalidName)
+        val second = ArchiveStore(file).load()
+        file.writeText("third damage")
+        val third = ArchiveStore(file).load()
+
+        val copies = file.parentFile!!.listFiles()!!.filter { it.name.startsWith("archived.json.unreadable") }
+        assertEquals(setOf("first damage", withOneInvalidName, "third damage"), copies.map { it.readText() }.toSet())
+        assertEquals(3, copies.size)
+        // Each message names the copy it made.
+        val named = listOf(second, third).map { message -> copies.single { message.orEmpty().contains(it.name + ".") } }
+        assertEquals(withOneInvalidName, named[0].readText())
+        assertEquals("third damage", named[1].readText())
+    }
+
+    private val withOneInvalidName ="""{"version":1,"apps":[
         {"packageName":"com.ok.game","label":"Ok","versionCode":1,"archivedAt":1,"finished":true},
         {"packageName":"com.bad; rm -rf /sdcard","label":"Bad","versionCode":1,"archivedAt":1,"finished":true}
     ]}"""

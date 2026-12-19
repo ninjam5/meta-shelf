@@ -27,6 +27,9 @@ interface CatalogSource {
     fun headersFor(url: String): Map<String, String> = emptyMap()
 }
 
+/** A catalog that could not be used, with a message written for the user (a bad answer, invalid JSON, a bad address). */
+class CatalogFormatException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
 val CatalogJson = Json {
     ignoreUnknownKeys = true
     isLenient = true
@@ -38,9 +41,9 @@ fun parseCatalog(text: String, baseUrl: HttpUrl? = null): Catalog {
     val raw = try {
         CatalogJson.decodeFromString<Catalog>(text)
     } catch (e: SerializationException) {
-        throw IOException("The catalog is not valid JSON: ${e.message?.lineSequence()?.firstOrNull()}", e)
+        throw CatalogFormatException("The catalog is not valid JSON: ${e.message?.lineSequence()?.firstOrNull()}", e)
     } catch (e: IllegalArgumentException) {
-        throw IOException("The catalog is not valid JSON: ${e.message?.lineSequence()?.firstOrNull()}", e)
+        throw CatalogFormatException("The catalog is not valid JSON: ${e.message?.lineSequence()?.firstOrNull()}", e)
     }
     return sanitizeCatalog(raw, baseUrl)
 }
@@ -49,7 +52,8 @@ fun parseCatalog(text: String, baseUrl: HttpUrl? = null): Catalog {
  * Makes a decoded catalog safe to use. Relative links are resolved against [baseUrl], entries
  * that are invalid after that ([Game.isValid]) are dropped, then duplicate ids, then games whose
  * download folder ([Game.safeId], compared without case) is already taken by an earlier game.
- * Every file gets its final on-disk name.
+ * Every file gets its final on-disk name. Pictures (icon, banner, screenshots) follow the same
+ * http(s) rule as files, but a picture that breaks it is only dropped: the game stays, without it.
  *
  * Every catalog the app shows goes through here: fresh ones from [parseCatalog] and the saved
  * copy read back by `CatalogRepository`.
@@ -61,15 +65,18 @@ fun sanitizeCatalog(raw: Catalog, baseUrl: HttpUrl? = null): Catalog {
         else -> baseUrl.resolve(link)?.toString() ?: link
     }
 
+    // The image loader would also open file: and content: addresses (private files, other apps' data).
+    fun picture(link: String?): String? = absolute(link)?.toHttpUrlOrNull()?.toString()
+
     fun RemoteFile.resolved() = copy(url = absolute(url) ?: url, name = fileName)
 
     val folders = mutableSetOf<String>()
     val games = raw.games
         .map { game ->
             game.copy(
-                iconUrl = absolute(game.iconUrl),
-                bannerUrl = absolute(game.bannerUrl),
-                screenshots = game.screenshots.mapNotNull { absolute(it) },
+                iconUrl = picture(game.iconUrl),
+                bannerUrl = picture(game.bannerUrl),
+                screenshots = game.screenshots.mapNotNull { picture(it) },
                 apks = game.apks.map { it.resolved() },
                 obbs = game.obbs.map { it.resolved() },
             )
@@ -89,10 +96,12 @@ class UrlCatalogSource(
 
     override suspend fun load(): Catalog = withContext(Dispatchers.IO) {
         val httpUrl = url.toHttpUrlOrNull()
-            ?: throw IOException("Not a valid http(s) address: $url")
+            ?: throw CatalogFormatException("Not a valid http(s) address: $url")
         client.newCall(Request.Builder().url(httpUrl).build()).execute().use { response ->
-            if (!response.isSuccessful) throw IOException("The catalog server answered ${response.code}")
-            val body = response.body ?: throw IOException("The catalog server sent an empty reply")
+            if (!response.isSuccessful) {
+                throw CatalogFormatException("The catalog server answered ${response.code} for ${httpUrl.encodedPath}")
+            }
+            val body = response.body ?: throw CatalogFormatException("The catalog server sent an empty reply")
             parseCatalog(body.string(), httpUrl)
         }
     }

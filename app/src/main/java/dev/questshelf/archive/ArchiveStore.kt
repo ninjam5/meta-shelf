@@ -1,6 +1,7 @@
 package dev.questshelf.archive
 
 import dev.questshelf.data.PackageNames
+import dev.questshelf.util.UnreadableCopies
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -56,9 +57,10 @@ private data class ArchiveFile(val version: Int = 1, val apps: List<ArchivedApp>
  * Keeps the [ArchivedApp] records in one JSON file, [file]. Every change rewrites the file
  * completely under a temporary name and then moves it over the old one, so a crash leaves
  * either the old or the new list, never half of one. A missing file is an empty list. A file
- * that cannot be read is moved aside (to `<name>.unreadable`, not deleted) and reported by
- * [load]; the list then starts empty. Records with an invalid package name are dropped, and
- * [load] reports that too (once: the file is copied aside and saved without them).
+ * that cannot be read is moved aside (to a new copy `<name>.unreadable`, `-2`, ... by
+ * [UnreadableCopies], never over an earlier copy) and reported by [load]; the list then starts
+ * empty. Records with an invalid package name are dropped, and [load] reports that too (once:
+ * the file is copied aside and saved without them).
  *
  * Plain blocking file work: call it from an IO thread.
  */
@@ -99,11 +101,13 @@ class ArchiveStore(private val file: File) {
 
     private fun setAside(): String {
         _records.value = emptyList()
-        val aside = File(file.parentFile, file.name + ".unreadable")
-        val moved = runCatching {
-            Files.move(file.toPath(), aside.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        }.isSuccess
-        return if (moved) "$UNREADABLE A copy was kept as ${aside.name}." else UNREADABLE
+        val aside = try {
+            UnreadableCopies.moveAside(file)
+        } catch (e: IOException) {
+            // The file stays where it is; the next start reads it again and says so again.
+            null
+        }
+        return if (aside != null) "$UNREADABLE A copy was kept as ${aside.name}." else UNREADABLE
     }
 
     /**
@@ -118,15 +122,13 @@ class ArchiveStore(private val file: File) {
         } else {
             "$count archived games could not be read from the list of archived games, so they are not shown."
         }
-        val aside = File(file.parentFile, file.name + ".unreadable")
-        val copied = try {
-            aside.writeText(original)
-            true
+        val aside = try {
+            UnreadableCopies.writeCopy(file, original)
         } catch (e: IOException) {
-            false
+            null
         }
         // Without a copy the file is left as it is, so nothing is lost; the user is told again next time.
-        if (!copied) return what
+        if (aside == null) return what
         try {
             save(_records.value)
         } catch (e: IOException) {

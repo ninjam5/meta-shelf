@@ -6,9 +6,15 @@ import dev.questshelf.data.RemoteFile
 import dev.questshelf.download.FileDownloader
 import dev.questshelf.install.ApkInstaller
 import dev.questshelf.install.InstalledApps
+import dev.questshelf.install.InstalledLedgerStore
 import dev.questshelf.install.ObbInstaller
 import dev.questshelf.tasks.GameTaskManager
 import dev.questshelf.tasks.TaskState
+import dev.questshelf.update.ApkFacts
+import dev.questshelf.update.DownloadFolderRecord
+import dev.questshelf.update.InstallRecordStore
+import dev.questshelf.update.InstalledFacts
+import dev.questshelf.update.PackageFacts
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -47,18 +53,31 @@ class GameTaskManagerTest {
     @Volatile
     private var deletesFail = false
 
-    private val manager = GameTaskManager(
+    // Built on first use, after the temporary folder exists.
+    private val manager by lazy {
+        GameTaskManager(
         context = app,
         scope = scope,
         downloader = FileDownloader(OkHttpClient()),
         apkInstaller = ApkInstaller(app),
         obbInstaller = ObbInstaller(obbRoot = { obbRoot }),
-        installedApps = InstalledApps(app, scope),
+        installedApps = InstalledApps(app, scope, InstalledLedgerStore(File(temp.root, "ledger.json"), report = {}), NoticeBoard()),
         isAppInForeground = { false },
         headersFor = { emptyMap() },
         notices = NoticeBoard(),
+        installRecords = InstallRecordStore(File(temp.root, "records/installed.json"), report = {}),
+        packageFacts = NoPackageFacts,
         deleteTree = { dir -> if (deletesFail) false else dir.deleteRecursively() },
-    )
+        )
+    }
+
+    /** Nothing is installed and no APK can be read; these tests never get that far. */
+    private object NoPackageFacts : PackageFacts {
+        override fun readApk(apk: File): ApkFacts? = null
+        override fun installed(packageName: String): InstalledFacts? = null
+        override fun installerOf(packageName: String): String? = null
+        override fun isInstalled(packageName: String): Boolean? = false
+    }
 
     @After
     fun tearDown() = scope.cancel()
@@ -123,7 +142,43 @@ class GameTaskManagerTest {
         val state = runBlocking {
             withTimeout(5_000) { manager.tasks.first { it.containsKey(game.id) } }[game.id]!!.state
         }
-        assertEquals(TaskState.ReadyToInstall, state)
+        assertEquals(TaskState.ReadyToInstall(), state)
+    }
+
+    @Test
+    fun aFolderLeftFromAnOlderVersionIsNeverRestoredAsReady() {
+        // Version 1 was downloaded completely; the catalog now lists version 2 under the same file name.
+        val old = RemoteFile(url = "http://h/v1/game.apk", name = "game.apk", size = 3)
+        val v1 = Game(id = "stale", title = "Stale Game", packageName = "com.example.stale", versionCode = 1, apks = listOf(old))
+        val v2 = v1.copy(versionCode = 2, apks = listOf(RemoteFile(url = "http://h/v2/game.apk", name = "game.apk", size = 3)))
+        val dir = File(manager.downloadRoot, v1.safeId).apply { mkdirs() }
+        File(dir, "game.apk").writeText("old")
+
+        manager.restore(listOf(v2))
+        // Give the restore time to run; it must neither offer the old file nor keep it.
+        Thread.sleep(1_000)
+        val state = manager.tasks.value[v2.id]?.state
+        assertTrue("the old version's file was offered as $state", state !is TaskState.ReadyToInstall)
+        assertFalse("the old version's file was kept", File(dir, "game.apk").exists())
+    }
+
+    @Test
+    fun gameDataOfTheRightSizeButUnknownContentIsNotTakenAsInPlace() {
+        // The catalog gives a checksum; a file of the same name and size is there, but nobody checked it.
+        val obb = RemoteFile(
+            url = "http://h/main.2.com.example.data.obb",
+            name = "main.2.com.example.data.obb",
+            size = 4,
+            sha256 = "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        val game = Game(id = "data-pack", title = "Data pack", packageName = "com.example.data", obbs = listOf(obb))
+        File(obbRoot, "com.example.data/${obb.name}").apply { parentFile!!.mkdirs(); writeText("old!") }
+        File(manager.downloadRoot, game.safeId).mkdirs()
+
+        manager.restore(listOf(game))
+        Thread.sleep(1_000)
+        val state = manager.tasks.value[game.id]?.state
+        assertTrue("unchecked game data counted as in place: $state", state !is TaskState.ReadyToInstall)
     }
 
     @Test
@@ -134,6 +189,9 @@ class GameTaskManagerTest {
             parentFile!!.mkdirs()
             writeText("partial")
         }
+        // A folder this version of the app started: it records which entry it belongs to.
+        File(manager.downloadRoot, "${game.safeId}/${DownloadFolderRecord.FILE_NAME}")
+            .writeText(DownloadFolderRecord.encode(DownloadFolderRecord.recordFor(game)))
         manager.restore(listOf(game))
         runBlocking { withTimeout(5_000) { manager.tasks.first { it.containsKey(game.id) } } }
 
@@ -143,5 +201,47 @@ class GameTaskManagerTest {
             withTimeout(5_000) { manager.tasks.first { it[game.id]?.state !is TaskState.Paused } }
         }[game.id]?.state
         assertTrue("state was $state", state is TaskState.Failed && state.message.startsWith("Could not delete"))
+    }
+
+    // ---- B20, B21: what a restored download says ----
+
+    @Test
+    fun aDownloadFoundAfterARestartSaysItWasInterruptedAndCountsGameDataToCheckApart() {
+        // The APK (10 bytes) is half downloaded; the game data (4 bytes) is already on the headset, unchecked.
+        val apk = RemoteFile(url = "http://h/game.apk", name = "game.apk", size = 10)
+        val obb = RemoteFile(
+            url = "http://h/main.1.com.example.half.obb",
+            name = "main.1.com.example.half.obb",
+            size = 4,
+            sha256 = "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        val game = Game(id = "half", title = "Half Game", packageName = "com.example.half", apks = listOf(apk), obbs = listOf(obb))
+        File(obbRoot, "com.example.half/${obb.name}").apply { parentFile!!.mkdirs(); writeText("data") }
+        File(manager.downloadRoot, "${game.safeId}/game.apk.part").apply { parentFile!!.mkdirs(); writeText("half!") }
+        File(manager.downloadRoot, "${game.safeId}/${DownloadFolderRecord.FILE_NAME}")
+            .writeText(DownloadFolderRecord.encode(DownloadFolderRecord.recordFor(game)))
+
+        manager.restore(listOf(game))
+        val state = runBlocking { withTimeout(5_000) { manager.tasks.first { it.containsKey(game.id) } } }[game.id]!!.state
+
+        // Nobody pressed Pause; and the total is what is left to download, not the data to check.
+        assertEquals(TaskState.Paused(doneBytes = 5, totalBytes = 10, toCheckBytes = 4, byUser = false), state)
+    }
+
+    @Test
+    fun pauseIsShownAtOnceAndEndsPausedByTheUser() {
+        val apk = RemoteFile(url = "http://h/slow.apk", name = "slow.apk", size = 100)
+        val game = Game(id = "slow", title = "Slow Game", packageName = "com.example.slow", apks = listOf(apk))
+        File(manager.downloadRoot, "${game.safeId}/slow.apk.part").apply { parentFile!!.mkdirs(); writeText("partial") }
+        File(manager.downloadRoot, "${game.safeId}/${DownloadFolderRecord.FILE_NAME}")
+            .writeText(DownloadFolderRecord.encode(DownloadFolderRecord.recordFor(game)))
+        manager.restore(listOf(game))
+        runBlocking { withTimeout(5_000) { manager.tasks.first { it.containsKey(game.id) } } }
+
+        manager.start(game)
+        assertTrue(manager.tasks.value[game.id]!!.state.isBusy)
+        manager.pause(game.id)
+        val state = runBlocking { withTimeout(5_000) { manager.tasks.first { it[game.id]?.state?.isBusy == false } } }[game.id]!!.state
+        assertTrue("$state", state is TaskState.Paused && state.byUser)
     }
 }

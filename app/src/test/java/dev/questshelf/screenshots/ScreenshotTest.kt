@@ -34,9 +34,35 @@ import dev.questshelf.storage.LeftoverData
 import dev.questshelf.storage.StorageSnapshot
 import dev.questshelf.tasks.GameTask
 import dev.questshelf.tasks.TaskState
+import dev.questshelf.archive.ArchiveProgress
+import dev.questshelf.archive.ArchiveWork
+import dev.questshelf.data.Game
+import dev.questshelf.data.RemoteFile
+import dev.questshelf.tasks.CheckKind
+import dev.questshelf.tasks.FailureKind
+import dev.questshelf.tasks.FinishStep
+import dev.questshelf.tasks.JobKind
+import dev.questshelf.tasks.JobStep
+import dev.questshelf.tasks.PrepStep
+import dev.questshelf.tasks.Retry
+import dev.questshelf.tasks.jobSteps
 import dev.questshelf.ui.AppRoot
+import dev.questshelf.ui.LocalClock
 import dev.questshelf.ui.LocalContainer
+import dev.questshelf.ui.LocalQuips
+import dev.questshelf.ui.LocalStillMotion
 import dev.questshelf.ui.QuestShelfTheme
+import dev.questshelf.ui.QuipConfig
+import dev.questshelf.Cheer
+import dev.questshelf.NoticeKind
+import dev.questshelf.data.Catalog
+import dev.questshelf.install.installStatusMessage
+import dev.questshelf.update.AvailableUpdate
+import dev.questshelf.update.UpdatesState
+import dev.questshelf.update.availableUpdates
+import dev.questshelf.update.planUpdate
+import android.content.pm.PackageInstaller
+import androidx.compose.ui.test.onNodeWithTag
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -211,6 +237,34 @@ class ScreenshotTest {
     }
 
     @Test
+    @Config(qualifiers = TALL_PANEL)
+    fun updates() {
+        show(UpdatesWorld.services())
+        composeRule.onNodeWithTag("rail-Updates").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Rhythm Forge").assertExists()
+        composeRule.onNodeWithText("Update all").assertExists()
+        capture("15-updates.png")
+    }
+
+    @Test
+    fun updatesEmpty() {
+        val catalog = demoCatalog()
+        val games = catalog.catalog!!.games
+        show(
+            FakeServices(
+                catalog = catalog,
+                versions = games.take(3).associate { it.packageName to it.versionCode },
+                updates = UpdatesState(lastCheckedAt = UpdatesWorld.checkedAt()),
+            ),
+        )
+        composeRule.onNodeWithTag("rail-Updates").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Everything is up to date").assertExists()
+        capture("16-updates-empty.png")
+    }
+
+    @Test
     fun settings() {
         show(libraryWorld())
         openTab("Settings")
@@ -226,13 +280,278 @@ class ScreenshotTest {
         capture("08-notice.png")
     }
 
+    @Test
+    fun firstRun() {
+        show(FakeServices(catalog = demoCatalog(), welcomeSeen = false, canInstall = false))
+        composeRule.onNodeWithText("Welcome to QuestShelf").assertExists()
+        capture("17-first-run.png")
+    }
+
+    @Test
+    fun libraryLoading() {
+        show(FakeServices(catalog = CatalogState(loading = true, sourceLabel = PC_CATALOG), catalogUrl = PC_CATALOG))
+        composeRule.onNodeWithText("Loading your library from 192.168.1.20…").assertExists()
+        capture("18-library-loading.png")
+    }
+
+    @Test
+    fun libraryLoadFailed() {
+        show(
+            FakeServices(
+                catalog = CatalogState(
+                    error = "Can't reach 192.168.1.20. Is the PC server running, on the same Wi-Fi as the headset?",
+                    sourceLabel = PC_CATALOG,
+                ),
+                catalogUrl = PC_CATALOG,
+            ),
+        )
+        composeRule.onNodeWithText("Couldn't load your library from 192.168.1.20").assertExists()
+        capture("19-library-load-failed.png")
+    }
+
+    @Test
+    fun librarySavedCopy() {
+        val demo = demoCatalog()
+        show(
+            FakeServices(
+                catalog = demo.copy(
+                    error = "192.168.1.20 did not answer in time. Is the PC server running, on the same Wi-Fi as the headset?",
+                    sourceLabel = PC_CATALOG,
+                    fromSavedCopy = true,
+                    checkedAt = System.currentTimeMillis() - 26 * 60 * 60_000,
+                ),
+                catalogUrl = PC_CATALOG,
+            ),
+        )
+        composeRule.onNodeWithText("Showing the copy saved", substring = true).assertExists()
+        capture("20-library-saved-copy.png")
+    }
+
+    @Test
+    fun updatesChecking() {
+        show(FakeServices(catalog = CatalogState(loading = true, sourceLabel = PC_CATALOG), updates = UpdatesState(checking = true)))
+        composeRule.onNodeWithTag("rail-Updates").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Checking for updates…").assertExists()
+        capture("21-updates-checking.png")
+    }
+
+    @Test
+    @Config(qualifiers = TALL_PANEL)
+    fun downloadPhases() {
+        val now = System.currentTimeMillis()
+        val steps = jobSteps(checksData = true, downloads = true, checksApp = true)
+        val tasks = listOf(
+            phaseTask("Starfall Racers", TaskState.Preparing(PrepStep.ClearingOldDownload)),
+            phaseTask("Echo Caverns", TaskState.Checking(1_200 * MB.toLong(), 3_700 * MB.toLong(), CheckKind.GameData), steps),
+            phaseTask("Orbit Golf", TaskState.Downloading(1_650 * MB.toLong(), 4_100 * MB.toLong(), 38 * MB.toLong()), steps),
+            phaseTask(
+                "Rhythm Forge",
+                TaskState.Downloading(900 * MB.toLong(), 1_229 * MB.toLong(), 0, retry = Retry(2, 5, now + 3_000)),
+                steps,
+            ),
+            phaseTask("Lumen Sketch", TaskState.Downloading(120 * MB.toLong(), 230 * MB.toLong(), 0, stalled = true), steps),
+            phaseTask("Puzzle Rift", TaskState.Verifying(2_100 * MB.toLong(), 3_700 * MB.toLong(), "main.31.com.lumenstudio.puzzlerift.obb"), steps),
+            phaseTask("Skyline Drift", TaskState.WaitingForDownload("Orbit Golf", 2)),
+        )
+        show(FakeServices(catalog = demoCatalog(), tasks = tasks.associateBy { it.game.id }))
+        openTab("Downloads")
+        composeRule.onNodeWithText("Connection dropped. Trying again in 3 s (retry 2 of 5)").assertExists()
+        capture("22-downloads-phases-download.png")
+    }
+
+    @Test
+    @Config(qualifiers = TALL_PANEL)
+    fun installPhases() {
+        val steps = jobSteps(checksData = false, downloads = true, checksApp = true)
+        val tasks = listOf(
+            phaseTask("Echo Caverns", TaskState.Installing, steps),
+            phaseTask("Orbit Golf", TaskState.HandingOver(300 * MB.toLong(), 1_200 * MB.toLong()), steps),
+            phaseTask("Starfall Racers", TaskState.WaitingForInstall("Echo Caverns"), steps),
+            phaseTask("Puzzle Rift", TaskState.PlacingData(1, 2, 1_100 * MB.toLong(), 3_700 * MB.toLong()), steps),
+            phaseTask("Lumen Sketch", TaskState.Finishing(FinishStep.ConfirmingInstall), steps),
+            phaseTask("Skyline Drift", TaskState.Paused(400 * MB.toLong(), 2_300 * MB.toLong(), byUser = false)),
+            phaseTask(
+                "Rhythm Forge",
+                TaskState.Failed("Not enough storage: 2.4 GB must be free, 1.1 GB is", kind = FailureKind.NotEnoughSpace),
+            ),
+        )
+        show(FakeServices(catalog = demoCatalog(), tasks = tasks.associateBy { it.game.id }))
+        openTab("Downloads")
+        composeRule.onNodeWithText("Confirm the install in the system prompt").assertExists()
+        capture("23-downloads-phases-install.png")
+    }
+
+    @Test
+    fun downloadsEmpty() {
+        show(FakeServices(catalog = demoCatalog()))
+        openTab("Downloads")
+        composeRule.onNodeWithText("Go to Library").assertExists()
+        capture("24-downloads-empty.png")
+    }
+
+    @Test
+    fun deleteDownloadDialog() {
+        show(downloadsWorld())
+        openTab("Downloads")
+        composeRule.onAllNodes(hasText("Delete download") and hasClickAction())[0].performClick()
+        composeRule.waitForIdle()
+        composeRule.onNode(hasText("Pause instead") and hasAnyAncestor(isDialog())).assertExists()
+        capture("25-delete-download-dialog.png")
+        assertTrue(services!!.calls.none { it.startsWith("cancel(") })
+    }
+
+    @Test
+    fun uninstallDialogOnAGamesPage() {
+        val world = FakeServices(
+            catalog = demoCatalog(),
+            versions = mapOf("org.fossify.filemanager" to 17L),
+            helperState = HelperState.Connected,
+            snapshot = StorageSnapshot(
+                totalBytes = (119.2 * GB).toLong(),
+                freeBytes = (78.5 * GB).toLong(),
+                appSizes = mapOf("org.fossify.filemanager" to AppSize((12 * MB).toLong(), 0, 0, exact = false)),
+                downloads = emptyList(),
+                leftovers = emptyList(),
+                exactSizes = false,
+            ),
+        )
+        show(world)
+        composeRule.onNodeWithText("Fossify File Manager").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNode(hasText("Uninstall") and hasClickAction()).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNode(hasText("Archive instead") and hasAnyAncestor(isDialog())).assertExists()
+        capture("26-uninstall-dialog-game-page.png")
+        assertTrue(world.calls.none { it.startsWith("uninstall(") })
+    }
+
+    @Test
+    fun activityWorking() {
+        val catalog = demoCatalog()
+        val gallery = game(catalog, "fossify-gallery")
+        show(
+            FakeServices(
+                catalog = catalog,
+                tasks = mapOf(
+                    gallery.id to GameTask(
+                        gallery,
+                        TaskState.Downloading(doneBytes = 15_400_000, totalBytes = gallery.totalBytes, bytesPerSecond = 2_350_000),
+                    ),
+                ),
+            ),
+        )
+        openTab("Settings")
+        composeRule.onNodeWithTag("activity-indicator").assertExists()
+        capture("27-activity-working.png")
+    }
+
+    @Test
+    fun activityFailed() {
+        val catalog = demoCatalog()
+        val gallery = game(catalog, "fossify-gallery")
+        val notes = game(catalog, "fossify-notes")
+        val world = FakeServices(
+            catalog = catalog,
+            tasks = mapOf(
+                gallery.id to GameTask(gallery, TaskState.Downloading(15_400_000, gallery.totalBytes, 2_350_000)),
+                notes.id to GameTask(notes, TaskState.Failed("The download kept failing: The server answered 503 for notes.apk")),
+            ),
+            updates = UpdatesState(lastCheckedAt = UpdatesWorld.checkedAt()),
+        )
+        world.notices.post(
+            "Fossify Notes did not finish: The download kept failing: The server answered 503 for notes.apk. The Downloads page has the details.",
+            NoticeKind.Problem,
+            action = dev.questshelf.NoticeAction.OpenDownloads,
+        )
+        show(world)
+        openTab("Updates")
+        composeRule.onNodeWithTag("activity-indicator").assertExists()
+        capture("28-activity-failed.png")
+    }
+
+    @Test
+    fun noticeSuccess() {
+        val world = libraryWorld()
+        world.notices.post("Echo Caverns is updated to 2.1.", NoticeKind.Success, cheer = Cheer.Updated)
+        show(world)
+        composeRule.onNodeWithText("Echo Caverns is updated to 2.1.").assertExists()
+        capture("29-notice-success.png")
+    }
+
+    @Test
+    @Config(qualifiers = TALL_PANEL)
+    fun settingsDisplay() {
+        show(libraryWorld())
+        openTab("Settings")
+        composeRule.onNodeWithText("Playful messages").assertExists()
+        capture("30-settings-display.png")
+    }
+
+    @Test
+    @Config(qualifiers = TALL_PANEL)
+    fun storageBusy() {
+        val base = archiveWorld(HelperState.Connected)
+        val catalog = demoCatalog()
+        val gallery = game(catalog, "fossify-gallery")
+        val world = FakeServices(
+            catalog = catalog,
+            versions = base.installedApps.versions.value,
+            apps = base.installedApps.apps.value,
+            snapshot = base.storage.snapshot.value,
+            archived = base.archive.archived.value,
+            helperState = HelperState.Connected,
+            measuring = true,
+            tasks = mapOf(gallery.id to GameTask(gallery, TaskState.Failed("Not enough storage to install"), job = JobKind.Restore)),
+            archiveProgress = mapOf("com.tinyplanet.orbitgolf" to ArchiveProgress(ArchiveWork.Archiving, "Orbit Golf", 6, 8)),
+        ).also { base.close() }
+        show(world)
+        openTab("Storage")
+        composeRule.onNodeWithText("Measuring storage…", substring = true).assertExists()
+        capture("31-storage-busy.png")
+    }
+
+    @Test
+    fun gameDetailUpdate() {
+        show(UpdatesWorld.services(tasks = emptyMap()))
+        composeRule.onNodeWithTag("rail-Updates").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNode(hasText("Starfall Racers") and hasClickAction()).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Skips 7.7 GB of unchanged game data", substring = true).assertExists()
+        capture("32-game-detail-update.png")
+    }
+
     // ---- helpers ----
 
+    /** A task in [state] for a made-up game called [title] (art is the letter tile). */
+    private fun phaseTask(title: String, state: TaskState, steps: List<JobStep> = emptyList()): GameTask {
+        val id = title.lowercase().replace(' ', '-')
+        val game = Game(
+            id = id,
+            title = title,
+            packageName = "com.example.${id.replace("-", "")}",
+            apks = listOf(RemoteFile(url = "http://192.168.1.20:8080/$id.apk", name = "$id.apk", size = 1)),
+        )
+        return GameTask(game, state, steps = if (state.isBusy) steps else emptyList())
+    }
+
+    /**
+     * Shows [world] inside [AppRoot]. For the same picture on every run, the clock is frozen when
+     * the screen is shown, busy indicators are drawn still, and playful lines appear at once from a
+     * fixed seed (they would otherwise wait 2 s and rotate).
+     */
     private fun show(world: FakeServices) {
         services = world
+        val frozen = System.currentTimeMillis()
         composeRule.setContent {
             QuestShelfTheme {
-                CompositionLocalProvider(LocalContainer provides world) {
+                CompositionLocalProvider(
+                    LocalContainer provides world,
+                    LocalClock provides { frozen },
+                    LocalStillMotion provides true,
+                    LocalQuips provides QuipConfig(delayMs = 0, rotateMs = 0, seed = 7),
+                ) {
                     AppRoot()
                 }
             }
@@ -241,7 +560,7 @@ class ScreenshotTest {
     }
 
     private fun openTab(label: String) {
-        composeRule.onNode(hasText(label) and hasClickAction()).performClick()
+        composeRule.onNodeWithTag("rail-$label").performClick()
         composeRule.waitForIdle()
     }
 
@@ -279,13 +598,20 @@ class ScreenshotTest {
     private fun libraryWorld(): FakeServices {
         val catalog = demoCatalog()
         val gallery = game(catalog, "fossify-gallery")
+        val versions = mapOf(
+            "org.fossify.filemanager" to 17L,
+            "org.fossify.musicplayer" to 18L,
+            "org.fossify.clock" to 10L,
+        )
+        // The Updates rail item counts the same update the Library shows.
+        val updates = availableUpdates(catalog.catalog!!.games, versions).map { game ->
+            val installed = versions.getValue(game.packageName)
+            AvailableUpdate(game, installed, "", planUpdate(game, installed, null, emptyList()), installedByAnotherApp = false)
+        }
         return FakeServices(
             catalog = catalog,
-            versions = mapOf(
-                "org.fossify.filemanager" to 17L,
-                "org.fossify.musicplayer" to 18L,
-                "org.fossify.clock" to 10L,
-            ),
+            versions = versions,
+            updates = UpdatesState(items = updates, lastCheckedAt = UpdatesWorld.checkedAt()),
             tasks = mapOf(
                 gallery.id to GameTask(
                     gallery,
@@ -310,13 +636,10 @@ class ScreenshotTest {
                     TaskState.Downloading(doneBytes = 15_400_000, totalBytes = gallery.totalBytes, bytesPerSecond = 2_350_000),
                 ),
                 task("fossify-file-manager", TaskState.Paused(doneBytes = 4_200_000, totalBytes = files.totalBytes)),
-                task("fossify-music-player", TaskState.ReadyToInstall),
+                task("fossify-music-player", TaskState.ReadyToInstall()),
                 task(
                     "fossify-notes",
-                    TaskState.Failed(
-                        "It conflicts with the version already installed (different signature or a downgrade). " +
-                            "Uninstall that one first",
-                    ),
+                    TaskState.Failed(installStatusMessage(PackageInstaller.STATUS_FAILURE_CONFLICT, null)),
                 ),
                 task("fossify-clock", TaskState.Done),
             ),
@@ -414,6 +737,9 @@ class ScreenshotTest {
         const val GB = 1024.0 * MB
     }
 }
+
+/** A catalog served from a PC on the home network. */
+private const val PC_CATALOG = "http://192.168.1.20:8000/catalog.json"
 
 /** A Quest 3 panel: 1280 x 800 dp, rendered at 1.5x (hdpi). */
 private const val PANEL = "w1280dp-h800dp-land-hdpi"

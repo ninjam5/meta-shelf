@@ -76,6 +76,18 @@ sealed interface ArchiveResult {
     data class KeptDataPartlyDeleted(override val message: String) : ArchiveResult
 }
 
+/** Which archive-mode operation an [ArchiveProgress] is about. */
+enum class ArchiveWork {
+    /** Archiving: 8 steps (`ArchiveManager.archive`). */
+    Archiving,
+
+    /** Deleting what an archived app kept: 4 steps (`ArchiveManager.deleteKeptData`). */
+    DeletingKept,
+}
+
+/** Where a running archive-mode operation on an app named [label] is: [step] of [of]. Worded by `archiveProgressText`. */
+data class ArchiveProgress(val work: ArchiveWork, val label: String, val step: Int, val of: Int)
+
 /** What screens may do with archives. Implemented by [ArchiveManager]. */
 interface ArchiveController {
     /** Apps that are archived now (finished archives only), oldest first. */
@@ -83,6 +95,9 @@ interface ArchiveController {
 
     /** Packages being archived, or having their kept data deleted, right now. */
     val busy: StateFlow<Set<String>>
+
+    /** The step each of [busy] is at, by package. */
+    val progress: StateFlow<Map<String, ArchiveProgress>>
 
     /** The saved icon of an archived app, if there is one. */
     fun iconFile(packageName: String): File?
@@ -125,6 +140,15 @@ class ArchiveManager(
 
     private val _busy = MutableStateFlow<Set<String>>(emptySet())
     override val busy: StateFlow<Set<String>> = _busy.asStateFlow()
+
+    private val _progress = MutableStateFlow<Map<String, ArchiveProgress>>(emptyMap())
+    override val progress: StateFlow<Map<String, ArchiveProgress>> = _progress.asStateFlow()
+
+    /** Shows that the operation on [packageName] is at [step]. Only a report: it decides nothing. */
+    private fun report(packageName: String, work: ArchiveWork, label: String, step: Int) {
+        val of = if (work == ArchiveWork.Archiving) ARCHIVE_STEPS else DELETE_KEPT_STEPS
+        _progress.update { it + (packageName to ArchiveProgress(work, label, step, of)) }
+    }
 
     /** One archive operation at a time, and no record clean-up while one runs. */
     private val mutex = Mutex()
@@ -189,6 +213,8 @@ class ArchiveManager(
      * 8. finish the record and refresh the lists.
      */
     override suspend fun archive(packageName: String): ArchiveResult = whileBusy(packageName) {
+        val shownAs = inventory.apps.value.firstOrNull { it.packageName == packageName }?.label ?: packageName
+        report(packageName, ArchiveWork.Archiving, shownAs, 1)
         mutex.withLock { archiveLocked(packageName) }
     }
 
@@ -201,9 +227,11 @@ class ArchiveManager(
         val name = listed.label
 
         // 2. The helper must be connected.
+        report(packageName, ArchiveWork.Archiving, name, 2)
         if (shell.state.value != HelperState.Connected) return ArchiveResult.Refused(NEEDS_HELPER)
 
         // 3. What Android knows now; after the uninstall it forgets the name and icon.
+        report(packageName, ArchiveWork.Archiving, name, 3)
         val details = withContext(io) { facts.details(packageName) }
             ?: return ArchiveResult.Refused("$name is not installed any more, so there is nothing to archive.")
         val iconTarget = store.iconFile(packageName)
@@ -241,6 +269,7 @@ class ArchiveManager(
         )
 
         // 4. Leave a trace before touching the app.
+        report(packageName, ArchiveWork.Archiving, label, 4)
         try {
             withContext(io) { store.put(record) }
         } catch (e: IOException) {
@@ -249,6 +278,7 @@ class ArchiveManager(
 
         try {
             // 5. Uninstall, keeping the data.
+            report(packageName, ArchiveWork.Archiving, label, 5)
             val uninstall = shell.run(ShellCommand.uninstallKeepingData(packageName, userId))
             if (!ShellAnswers.succeeded(uninstall)) {
                 dropRecord(packageName)
@@ -256,6 +286,7 @@ class ArchiveManager(
             }
 
             // 6. Check what Android did.
+            report(packageName, ArchiveWork.Archiving, label, 6)
             val installed = ShellAnswers.listsPackage(shell.run(ShellCommand.listPackages(packageName, userId, false)), packageName)
             val kept = ShellAnswers.listsPackage(shell.run(ShellCommand.listPackages(packageName, userId, true)), packageName)
             val dataFolder = checkOf(
@@ -284,6 +315,7 @@ class ArchiveManager(
             }
 
             // 7. Only now delete the large game files; they can be downloaded again.
+            report(packageName, ArchiveWork.Archiving, label, 7)
             val obbRemoved = try {
                 shell.run(ShellCommand.removeFolder(SharedFolder.Obb, packageName)).exitCode == 0
             } catch (e: CancellationException) {
@@ -294,6 +326,7 @@ class ArchiveManager(
             }
 
             // 8. Finish.
+            report(packageName, ArchiveWork.Archiving, label, 8)
             record = record.copy(
                 finished = true,
                 keptConfirmed = true,
@@ -349,6 +382,7 @@ class ArchiveManager(
             ?: return ArchiveResult.Refused("This app is not archived, so there is no kept data to delete.")
         val label = record.label
         if (shell.state.value != HelperState.Connected) return ArchiveResult.Refused(NEEDS_HELPER)
+        report(packageName, ArchiveWork.DeletingKept, label, 1)
         // A full uninstall of an app that is installed again would delete it and its saves.
         when (withContext(io) { facts.isInstalled(packageName) }) {
             false -> Unit
@@ -360,7 +394,9 @@ class ArchiveManager(
         }
         try {
             // The outcome of this one is not trusted on its own; the listing below says what happened.
+            report(packageName, ArchiveWork.DeletingKept, label, 2)
             shell.run(ShellCommand.uninstallFully(packageName, userId))
+            report(packageName, ArchiveWork.DeletingKept, label, 3)
             val obb = shell.run(ShellCommand.removeFolder(SharedFolder.Obb, packageName))
             val data = shell.run(ShellCommand.removeFolder(SharedFolder.Data, packageName))
             val failed = listOf(obb, data).firstOrNull { it.exitCode != 0 }
@@ -368,6 +404,7 @@ class ArchiveManager(
                 refresh()
                 return ArchiveResult.Failed("Some of the kept files of $label could not be deleted: ${outputOf(failed)}. Try again.")
             }
+            report(packageName, ArchiveWork.DeletingKept, label, 4)
             val stillListed = ShellAnswers.listsPackage(shell.run(ShellCommand.listPackages(packageName, userId, true)), packageName)
             refresh()
             return when (stillListed) {
@@ -416,6 +453,7 @@ class ArchiveManager(
             return block()
         } finally {
             _busy.update { it - packageName }
+            _progress.update { it - packageName }
         }
     }
 
@@ -433,5 +471,7 @@ class ArchiveManager(
         const val NEEDS_HELPER =
             "Archiving needs the archive helper, and it is not connected. Set it up on the Settings page."
         private const val MAX_OUTPUT = 200
+        const val ARCHIVE_STEPS = 8
+        const val DELETE_KEPT_STEPS = 4
     }
 }

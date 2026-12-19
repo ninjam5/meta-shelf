@@ -162,3 +162,22 @@ class ArchiveTextTest {
         assertEquals(emptyList<ArchivedSection>(), archivedSections(emptyList()))
     }
 }
+
+/** The step text of a running archive or "Delete kept data": plain, every step named, nothing promised (rule 10). */
+class ArchiveProgressTextTest {
+
+    @Test
+    fun everyStepIsNamedAndNothingIsPromised() {
+        val archiving = (1..8).map { archiveProgressText(ArchiveProgress(ArchiveWork.Archiving, "Echo Caverns", it, 8)) }
+        val deleting = (1..4).map { archiveProgressText(ArchiveProgress(ArchiveWork.DeletingKept, "Echo Caverns", it, 4)) }
+        assertEquals("Archiving Echo Caverns: checking what Android kept (step 6 of 8)", archiving[5])
+        assertEquals("Deleting the kept data of Echo Caverns: deleting its files on shared storage (step 3 of 4)", deleting[2])
+        assertEquals(8, archiving.toSet().size)
+        assertEquals(4, deleting.toSet().size)
+        for (text in archiving + deleting) {
+            for (word in listOf("safe", "guarantee", "always", "saves are kept", "restored")) {
+                assertFalse("'$word' in: $text", text.lowercase().contains(word))
+            }
+        }
+    }
+}

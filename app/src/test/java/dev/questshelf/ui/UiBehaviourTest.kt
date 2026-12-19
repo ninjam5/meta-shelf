@@ -2,6 +2,8 @@ package dev.questshelf.ui
 
 import android.app.Application
 import android.content.ComponentName
+import android.content.ContextWrapper
+import android.content.Intent
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
@@ -32,17 +34,20 @@ import dev.questshelf.data.AssetCatalogSource
 import dev.questshelf.data.CatalogState
 import dev.questshelf.install.InstallResult
 import dev.questshelf.install.InstalledApp
+import dev.questshelf.install.LedgerSource
 import dev.questshelf.screenshots.FakeServices
 import dev.questshelf.storage.AppSize
 import dev.questshelf.storage.LeftoverData
 import dev.questshelf.storage.StorageSnapshot
 import dev.questshelf.tasks.GameTask
 import dev.questshelf.tasks.TaskState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.RuleChain
@@ -185,7 +190,7 @@ class UiBehaviourTest {
         val notes = catalog.catalog!!.games.first { it.id == "fossify-notes" }
         val world = FakeServices(
             catalog = catalog,
-            tasks = mapOf(notes.id to GameTask(notes, TaskState.ReadyToInstall)),
+            tasks = mapOf(notes.id to GameTask(notes, TaskState.ReadyToInstall())),
             canInstall = false,
         )
         show(world)
@@ -226,6 +231,130 @@ class UiBehaviourTest {
         composeRule.onNode(hasText("Allow") and hasClickAction()).performClick()
 
         waitForText(usageScreenMissing)
+    }
+
+    @Test
+    fun anyOtherFailureToOpenASystemScreenIsExplainedToo() {
+        val world = FakeServices(catalog = demoCatalog())
+        services = world
+        val refusing = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
+            override fun startActivity(intent: Intent?) { throw IllegalArgumentException("Unknown URI") }
+        }
+
+        openSystemScreen(refusing, world, SystemScreen.UsageAccess)
+
+        val messages = world.notices.pending.value.map { it.message }
+        assertEquals(1, messages.size)
+        assertTrue(messages.single(), messages.single().startsWith(usageScreenMissing))
+    }
+
+    @Test
+    fun aCancellationWhileOpeningASystemScreenIsNotTurnedIntoANotice() {
+        val world = FakeServices(catalog = demoCatalog())
+        services = world
+        val cancelled = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
+            override fun startActivity(intent: Intent?) { throw CancellationException("stopped") }
+        }
+
+        try {
+            openSystemScreen(cancelled, world, SystemScreen.InstallUnknownApps)
+            fail("the cancellation was swallowed")
+        } catch (e: CancellationException) {
+            // Expected.
+        }
+        assertTrue(world.notices.pending.value.isEmpty())
+    }
+
+    // ---- an app that cannot be started ----
+
+    @Test
+    fun anAppThatCannotBeStartedSaysSoOnItsPage() {
+        val world = installedWorld(launchable = { false }) { InstallResult.Cancelled }
+        show(world)
+        composeRule.onNodeWithText("Fossify File Manager").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNode(hasText("Open") and hasClickAction()).performClick()
+
+        waitForText("Could not open Fossify File Manager")
+        assertTrue(world.calls.contains("launch(org.fossify.filemanager)"))
+    }
+
+    @Test
+    fun anAppThatCannotBeStartedSaysSoOnTheStoragePage() {
+        val world = storageWorld(launchable = { false })
+        show(world)
+        openTab("Storage")
+        composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("Alpha"))
+        composeRule.onNode(hasText("Open") and hasClickAction() and hasAnySibling(hasText("Alpha"))).performClick()
+
+        waitForText("Could not open Alpha")
+    }
+
+    @Test
+    fun anAppThatStartsSaysNothing() {
+        val world = storageWorld()
+        show(world)
+        openTab("Storage")
+        composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("Alpha"))
+        composeRule.onNode(hasText("Open") and hasClickAction() and hasAnySibling(hasText("Alpha"))).performClick()
+        composeRule.waitForIdle()
+
+        assertTrue(world.calls.contains("launch(com.example.alpha)"))
+        assertTrue(world.notices.pending.value.isEmpty())
+    }
+
+    // ---- rows from a list that was not checked in this run ----
+
+    @Test
+    fun uninstallFromTheSavedListSaysTheCheckIsStillRunning() {
+        val world = storageWorld(ledgerSource = LedgerSource.Saved)
+        show(world)
+        openTab("Storage")
+        composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("Alpha"))
+        composeRule.onNode(hasText("Uninstall") and hasClickAction() and hasAnySibling(hasText("Alpha"))).performClick()
+        composeRule.waitForIdle()
+
+        waitForText("still checking which apps are installed")
+        assertFalse("a dialog was opened", inDialog("Uninstall Alpha?"))
+        assertTrue(world.calls.none { it.startsWith("uninstall(") })
+    }
+
+    @Test
+    fun uninstallSelectedAfterAFailedCheckSaysHowToCheckAgain() {
+        val world = storageWorld(ledgerSource = LedgerSource.ScanFailed, scanError = "package service not answering")
+        show(world)
+        openTab("Storage")
+        tickApp("Echo Caverns")
+        composeRule.onNodeWithText("Uninstall selected").performClick()
+        composeRule.waitForIdle()
+
+        waitForText("could not check which apps are installed")
+        val notice = world.notices.pending.value.single().message
+        assertTrue(notice, notice.contains("(package service not answering)"))
+        assertTrue(notice, notice.contains("will not uninstall Echo Caverns"))
+        assertTrue(notice, notice.contains("refresh button"))
+        assertFalse(inDialog("Uninstall Echo Caverns?"))
+        assertTrue(world.calls.none { it.startsWith("uninstall(") })
+    }
+
+    @Test
+    fun uninstallOnAGamesPageFromTheSavedListSaysTheCheckIsStillRunning() {
+        val world = installedWorld(ledgerSource = LedgerSource.Saved) { InstallResult.Cancelled }
+        uninstallFileManagerFromItsPage(world)
+
+        waitForText("still checking which apps are installed")
+        assertTrue(world.calls.none { it.startsWith("uninstall(") })
+    }
+
+    @Test
+    fun uninstallFromAFreshListStillAsksFirst() {
+        show(storageWorld())
+        openTab("Storage")
+        composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("Alpha"))
+        composeRule.onNode(hasText("Uninstall") and hasClickAction() and hasAnySibling(hasText("Alpha"))).performClick()
+        composeRule.waitForIdle()
+
+        assertTrue(inDialog("Uninstall Alpha?"))
     }
 
     // ---- uninstall dialog names what goes ----
@@ -307,7 +436,8 @@ class UiBehaviourTest {
         composeRule.setContent {
             QuestShelfTheme {
                 Box(Modifier.width(400.dp).testTag("progress")) {
-                    TaskProgress(TaskState.Downloading(doneBytes = 25, totalBytes = 100, bytesPerSecond = 0))
+                    val game = dev.questshelf.data.Game(id = "g", title = "G", packageName = "com.example.g")
+                    TaskProgress(GameTask(game, TaskState.Downloading(doneBytes = 25, totalBytes = 100, bytesPerSecond = 0)))
                 }
             }
         }
@@ -366,6 +496,12 @@ class UiBehaviourTest {
         composeRule.waitForIdle()
         composeRule.onNode(hasText("Uninstall") and hasClickAction()).performClick()
         composeRule.waitForIdle()
+        // The game's page asks first, like the Storage page; confirm when it does.
+        val dialog = hasText("Uninstall") and hasAnyAncestor(isDialog()) and hasClickAction()
+        if (composeRule.onAllNodes(dialog).fetchSemanticsNodes().isNotEmpty()) {
+            composeRule.onNode(dialog).performClick()
+            composeRule.waitForIdle()
+        }
     }
 
     private fun demoCatalog(): CatalogState {
@@ -377,6 +513,8 @@ class UiBehaviourTest {
     private fun installedWorld(
         canInstall: Boolean = true,
         usageAccess: Boolean = false,
+        launchable: (String) -> Boolean = { true },
+        ledgerSource: LedgerSource = LedgerSource.Fresh,
         uninstall: (String) -> InstallResult,
     ): FakeServices {
         val catalog = demoCatalog()
@@ -388,12 +526,17 @@ class UiBehaviourTest {
             canInstall = canInstall,
             usageAccess = usageAccess,
             uninstallResult = uninstall,
+            launchable = launchable,
+            ledgerSource = ledgerSource,
         )
     }
 
     private fun storageWorld(
         uninstall: (String) -> InstallResult = { InstallResult.Cancelled },
         deleteLeftoverFailure: Exception? = null,
+        launchable: (String) -> Boolean = { true },
+        ledgerSource: LedgerSource = LedgerSource.Fresh,
+        scanError: String? = null,
     ): FakeServices {
         val mb = 1024L * 1024
         val apps = listOf(
@@ -424,6 +567,9 @@ class UiBehaviourTest {
             ),
             uninstallResult = uninstall,
             deleteLeftoverFailure = deleteLeftoverFailure,
+            launchable = launchable,
+            ledgerSource = ledgerSource,
+            scanError = scanError,
         )
     }
 }

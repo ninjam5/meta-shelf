@@ -25,6 +25,11 @@ sealed interface HelperState {
 
     /** The last attempt failed. [reason] is written for the user and says what to do. */
     data class Failed(val reason: String) : HelperState
+
+    companion object {
+        /** How long a connection attempt waits for the user to answer "Allow USB debugging?" before it gives up. */
+        const val APPROVAL_WINDOW_MS = 120_000L
+    }
 }
 
 /** Thrown by [PrivilegedShell.run] when there is no working connection. The message is for the user. */

@@ -9,13 +9,19 @@ import dev.questshelf.PackageActions
 import dev.questshelf.SettingsStore
 import dev.questshelf.StorageController
 import dev.questshelf.TaskController
+import dev.questshelf.UpdateController
+import dev.questshelf.update.UpdatesState
 import dev.questshelf.archive.ArchiveController
+import dev.questshelf.archive.ArchiveProgress
 import dev.questshelf.archive.ArchiveResult
 import dev.questshelf.archive.ArchivedApp
 import dev.questshelf.data.CatalogState
 import dev.questshelf.data.Game
 import dev.questshelf.install.InstallResult
 import dev.questshelf.install.InstalledApp
+import dev.questshelf.install.InstalledLedger
+import dev.questshelf.install.LedgerEntry
+import dev.questshelf.install.LedgerSource
 import dev.questshelf.privileged.HelperController
 import dev.questshelf.privileged.HelperState
 import dev.questshelf.storage.StorageSnapshot
@@ -54,6 +60,22 @@ class FakeServices(
     private val deleteKeptResult: (packageName: String) -> ArchiveResult = { ArchiveResult.Refused("Not prepared") },
     /** Saved icons of archived apps, by package name. */
     private val archivedIcons: Map<String, File> = emptyMap(),
+    /** What the Updates page shows. Nothing by default. */
+    updates: UpdatesState = UpdatesState(),
+    /** Where the installed-apps list comes from, when it was scanned, and why the latest scan failed. */
+    ledgerSource: LedgerSource = LedgerSource.Fresh,
+    scannedAt: Long? = System.currentTimeMillis() - 5 * 60_000,
+    scanError: String? = null,
+    /** Whether starting an installed app works. It does by default. */
+    private val launchable: (packageName: String) -> Boolean = { true },
+    /** The "Playful messages" setting. On, as in a fresh install. */
+    playful: Boolean = true,
+    /** The first-run welcome was dismissed. True by default, so most pictures show the page as it usually is. */
+    welcomeSeen: Boolean = true,
+    /** A storage measurement is running. */
+    measuring: Boolean = false,
+    /** Archive-mode operations running now, by package. */
+    archiveProgress: Map<String, ArchiveProgress> = emptyMap(),
 ) : AppServices {
     /** Recorded actions. Written from the UI thread and from the scope's threads. */
     val calls: MutableList<String> = Collections.synchronizedList(mutableListOf())
@@ -70,6 +92,20 @@ class FakeServices(
         override fun setCatalogUrl(value: String) {
             calls += "setCatalogUrl($value)"
         }
+
+        private val playfulState = MutableStateFlow(playful)
+        override val playfulMessages: StateFlow<Boolean> = playfulState
+        override fun setPlayfulMessages(on: Boolean) {
+            calls += "setPlayfulMessages($on)"
+            playfulState.value = on
+        }
+
+        private val welcomeState = MutableStateFlow(welcomeSeen)
+        override val welcomeSeen: StateFlow<Boolean> = welcomeState
+        override fun setWelcomeSeen() {
+            calls += "setWelcomeSeen"
+            welcomeState.value = true
+        }
     }
 
     override val catalog = object : CatalogStore {
@@ -82,9 +118,34 @@ class FakeServices(
     override val installedApps = object : AppInventory {
         override val versions: StateFlow<Map<String, Long>> = MutableStateFlow(versions)
         override val apps: StateFlow<List<InstalledApp>> = MutableStateFlow(apps.sortedBy { it.label.lowercase() })
+
+        /** Every package in [versions] and [apps], as the screens' ledger. */
+        override val ledger: StateFlow<InstalledLedger> = MutableStateFlow(
+            InstalledLedger(
+                entries = (versions.keys + apps.map { it.packageName }).map { pkg ->
+                    val app = apps.firstOrNull { it.packageName == pkg }
+                    LedgerEntry(
+                        packageName = pkg,
+                        label = app?.label ?: pkg,
+                        versionCode = versions[pkg] ?: app?.versionCode ?: 0,
+                        versionName = app?.versionName.orEmpty(),
+                        firstSeenAt = 0,
+                        versionChangedAt = 0,
+                    )
+                }.sortedBy { it.label.lowercase() },
+                scannedAt = scannedAt,
+                source = ledgerSource,
+                error = scanError,
+            ),
+        )
+
+        override fun refresh() {
+            calls += "installedApps.refresh"
+        }
+
         override fun launch(packageName: String): Boolean {
             calls += "launch($packageName)"
-            return true
+            return launchable(packageName)
         }
     }
 
@@ -118,7 +179,8 @@ class FakeServices(
 
     override val archive = object : ArchiveController {
         override val archived: StateFlow<List<ArchivedApp>> = MutableStateFlow(archived)
-        override val busy: StateFlow<Set<String>> = MutableStateFlow(emptySet())
+        override val busy: StateFlow<Set<String>> = MutableStateFlow(archiveProgress.keys)
+        override val progress: StateFlow<Map<String, ArchiveProgress>> = MutableStateFlow(archiveProgress)
         override fun iconFile(packageName: String): File? = archivedIcons[packageName]
         override suspend fun archive(packageName: String): ArchiveResult {
             calls += "archive($packageName)"
@@ -140,8 +202,16 @@ class FakeServices(
         }
     }
 
+    override val updates = object : UpdateController {
+        override val state: StateFlow<UpdatesState> = MutableStateFlow(updates)
+        override fun checkNow() {
+            calls += "updates.checkNow"
+        }
+    }
+
     override val storage = object : StorageController {
         override val snapshot: StateFlow<StorageSnapshot?> = MutableStateFlow(snapshot)
+        override val measuringNow: StateFlow<Boolean> = MutableStateFlow(measuring)
         override fun hasUsageAccess(): Boolean = usageAccess
         override fun usageAccessIntent(): Intent = Intent("dev.questshelf.screenshots.USAGE_ACCESS")
         override fun refresh() {
