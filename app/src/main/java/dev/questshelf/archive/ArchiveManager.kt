@@ -192,7 +192,17 @@ class ArchiveManager(
         }
     }
 
-    /** Removes the record of every archived app that [versions] shows as installed again. */
+    /**
+     * A record of a reinstalled app could not be dropped, and the user was told; no drop has worked
+     * since. Each scan tries again, but the same failure is told only once per streak (held under [mutex]).
+     */
+    private var forgetFailureTold = false
+
+    /**
+     * Removes the record of every archived app that [versions] shows as installed again. While the
+     * list cannot be saved, every scan fails the same way: that is told once, and again only after a
+     * drop has worked in between.
+     */
     private suspend fun forgetReinstalled(versions: Map<String, Long>) {
         if (versions.isEmpty()) return
         mutex.withLock {
@@ -200,7 +210,15 @@ class ArchiveManager(
                 if (!record.finished || record.packageName !in versions) continue
                 // The list can be a moment old; ask Android directly before dropping a record.
                 if (withContext(io) { facts.isInstalled(record.packageName) } != true) continue
-                saving("Could not update the list of archived games") { withContext(io) { store.remove(record.packageName) } }
+                try {
+                    withContext(io) { store.remove(record.packageName) }
+                    forgetFailureTold = false
+                } catch (e: IOException) {
+                    if (!forgetFailureTold) {
+                        forgetFailureTold = true
+                        notices.show("Could not update the list of archived games: ${e.message ?: "the file could not be written"}")
+                    }
+                }
             }
         }
     }

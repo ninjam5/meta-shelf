@@ -161,6 +161,54 @@ class ArchiveTextTest {
         assertDoesNotClaimSavesAreKept(notConfirmed.intro)
     }
 
+    // ---- K2: Android listed the data as kept, but the Android/data folder seen before is gone ----
+
+    private val folderGone = record.copy(dataFolder = Check.No)
+
+    @Test
+    fun aRecordWhoseDataFolderWentIsNotListedUnderSavesKept() {
+        val sections = archivedSections(listOf(record, folderGone, unconfirmed))
+        assertEquals(listOf("Archived, saves kept", "Removed, some saves may be lost", "Removed, saves not confirmed"), sections.map { it.title })
+        assertEquals(listOf(record), sections[0].records)
+        assertEquals(listOf(folderGone), sections[1].records)
+        val intro = sections[1].intro
+        assertTrue(intro, intro.contains("Android lists their data as kept"))
+        assertTrue(intro, intro.contains("Android/data folder"))
+        assertTrue(intro, intro.contains("may be lost"))
+        assertDoesNotClaimSavesAreKept(sections[1].title)
+        assertDoesNotClaimSavesAreKept(intro)
+    }
+
+    @Test
+    fun everyTextAboutARecordWhoseDataFolderWentSaysBothFacts() {
+        assertEquals("Removed, some saves may be lost", archivedStatusLabel(folderGone))
+        assertEquals("Removed 19 Dec 2025  ·  freed about 4.0 GB", archivedSummary(folderGone, ZoneOffset.UTC))
+        val detail = archivedDetailLine(folderGone)
+        assertEquals(
+            "Build 42 was removed. Android lists its data as kept, but its Android/data folder is gone, so some saves may be lost",
+            detail,
+        )
+        val notes = archivedNotes(folderGone)
+        assertEquals(
+            listOf("Android lists its data as kept, but its Android/data folder was gone after archiving (it was there before), so saves the game kept there may be lost."),
+            notes,
+        )
+        val notInCatalog = notInCatalogText(folderGone)
+        assertTrue(notInCatalog, notInCatalog.contains("gives back what Android kept"))
+        assertTrue(notInCatalog, notInCatalog.contains("may be lost"))
+        val older = olderCatalogText(folderGone, 13)
+        assertTrue(older, older.contains("older than the archived build 42"))
+        assertTrue(older, older.contains("gives back what it kept"))
+        for (text in listOf(archivedStatusLabel(folderGone), archivedSummary(folderGone, ZoneOffset.UTC), detail, notInCatalog, older) + notes) {
+            assertDoesNotClaimSavesAreKept(text)
+            assertFalse(text, text.contains("brings the saves back"))
+        }
+        // A record that checked out is worded as before.
+        assertEquals("Archived, saves kept", archivedStatusLabel(record))
+        assertEquals("Archived build 42, saves kept on the headset", archivedDetailLine(record))
+        assertEquals(NOT_IN_CATALOG_TEXT, notInCatalogText(record))
+    }
+
     @Test
     fun aListWithOnlyOneKindHasOnlyThatSection() {
         assertEquals(listOf("Archived, saves kept"), archivedSections(listOf(record)).map { it.title })

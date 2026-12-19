@@ -49,6 +49,17 @@ fun taskGroup(state: TaskState): TaskGroup = when (state) {
     TaskState.Done -> TaskGroup.Finished
 }
 
+/**
+ * The group of [task]. As [taskGroup] of its state, except a stop that waits for Android's answer
+ * after the hand-over (the prompt was up when Stop was pressed): that is not one to confirm, it is an
+ * install Android is answering about, which may still go in (`stoppingDetail`).
+ */
+fun taskGroup(task: GameTask): TaskGroup =
+    if (stopWaitsForAndroid(task)) TaskGroup.Installing else taskGroup(task.state)
+
+/** [task]'s Stop was pressed while the system prompt was up: QuestShelf waits for Android's answer to it. */
+fun stopWaitsForAndroid(task: GameTask): Boolean = task.stopping && task.state == TaskState.Installing
+
 /** How many tasks are in each [TaskGroup]. */
 data class TaskCounts(val byGroup: Map<TaskGroup, Int>) {
     operator fun get(group: TaskGroup): Int = byGroup[group] ?: 0
@@ -60,7 +71,7 @@ data class TaskCounts(val byGroup: Map<TaskGroup, Int>) {
     val paused: Int get() = this[TaskGroup.Paused]
 }
 
-fun taskCounts(tasks: Collection<GameTask>): TaskCounts = TaskCounts(tasks.groupingBy { taskGroup(it.state) }.eachCount())
+fun taskCounts(tasks: Collection<GameTask>): TaskCounts = TaskCounts(tasks.groupingBy { taskGroup(it) }.eachCount())
 
 /** "1 to confirm, 1 downloading, 2 in line, 1 failed": the groups that have tasks, in the page's order; null for none. */
 fun countsText(counts: TaskCounts): String? {

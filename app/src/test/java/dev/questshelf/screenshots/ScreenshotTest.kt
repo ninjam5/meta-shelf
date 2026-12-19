@@ -721,7 +721,15 @@ class ScreenshotTest {
         val base = storageWorld()
         val apps = base.installedApps.apps.value
         val icon = File(temp(), "puzzlerift.png").also { writeIcon(it) }
-        fun record(pkg: String, label: String, version: Long, freed: Double, daysAgo: Int, confirmed: Boolean = true) = ArchivedApp(
+        fun record(
+            pkg: String,
+            label: String,
+            version: Long,
+            freed: Double,
+            daysAgo: Int,
+            confirmed: Boolean = true,
+            dataFolderAfter: Check = Check.Yes,
+        ) = ArchivedApp(
             packageName = pkg,
             label = label,
             versionCode = version,
@@ -731,7 +739,7 @@ class ScreenshotTest {
             finished = true,
             keptConfirmed = confirmed,
             dataFolderBefore = Check.Yes,
-            dataFolder = Check.Yes,
+            dataFolder = dataFolderAfter,
             obbRemoved = true,
         )
         return FakeServices(
@@ -742,6 +750,8 @@ class ScreenshotTest {
             archived = listOf(
                 record("com.lumenstudio.puzzlerift", "Puzzle Rift", 31, 5.2 * GB, daysAgo = 12),
                 record("org.fossify.gallery", "Fossify Gallery", 50, 38 * MB, daysAgo = 3),
+                // Android listed its data as kept, but its Android/data folder went (archiveStanding: FolderLost).
+                record("com.skylinestudio.drift", "Skyline Drift", 12, 2.1 * GB, daysAgo = 2, dataFolderAfter = Check.No),
                 record("org.fossify.notes", "Fossify Notes", 20, 21 * MB, daysAgo = 1, confirmed = false),
             ),
             helperState = helper,
