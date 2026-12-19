@@ -3,6 +3,7 @@ package dev.questshelf
 import dev.questshelf.data.RemoteFile
 import dev.questshelf.download.FatalDownloadException
 import dev.questshelf.download.FileDownloader
+import dev.questshelf.download.FileSizeMismatchException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
@@ -10,16 +11,25 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
+import okio.BufferedSource
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -339,5 +349,298 @@ class FileDownloaderTest {
         val resumed = server.takeRequest()
         assertEquals("bytes=5-", resumed.getHeader("Range"))
         assertNull(resumed.getHeader("If-Range"))
+    }
+
+    @Test
+    fun aPartIsNotGivenTheValidatorOfAnotherFileBeforeItIsReplaced() = runBlocking {
+        val file = ServedFile(content, etag = "\"v1\"", lastModified = null)
+        server.dispatcher = file
+        interrupted(file, remote(size = 0), 5)
+        file.body = "HELLO WORLD, AGAIN"
+        file.etag = "\"v2\""
+        // The server answers with the whole new file, and the old part cannot be written to.
+        val part = FileDownloader.partFile(dest())
+        assertTrue(part.setReadOnly())
+        try {
+            downloader.download(remote(size = 0), dest())
+        } catch (e: IOException) {
+            // Allowed: the old part could not be replaced this time.
+        } finally {
+            part.setWritable(true)
+        }
+        if (!dest().exists()) downloader.download(remote(size = 0), dest())
+
+        // Not "hello" joined to the rest of the new file under the new file's name.
+        assertEquals("HELLO WORLD, AGAIN", dest().readText())
+    }
+
+    // ---- the file on the server is not the size the catalog gives ----
+
+    private val larger = "hello world, but longer" // 23 bytes; the catalog says 11
+    private val smaller = "hello" // 5 bytes
+
+    /** Every progress report, to check none goes past the total. */
+    private class Progress : (Long, Long) -> Unit {
+        val seen = mutableListOf<Pair<Long, Long>>()
+        override fun invoke(done: Long, total: Long) {
+            seen += done to total
+        }
+
+        fun assertNeverPast(limit: Long) {
+            for ((done, total) in seen) {
+                assertTrue("reported $done of $total", done <= limit && (total < 0 || done <= total))
+            }
+        }
+    }
+
+    private suspend fun mismatchOf(block: suspend () -> Unit): FileSizeMismatchException {
+        val caught = try {
+            block()
+            null
+        } catch (e: FileSizeMismatchException) {
+            e
+        }
+        assertNotNull("expected the download to stop because the sizes differ", caught)
+        return caught!!
+    }
+
+    /** Nothing of a mismatched file is left to be resumed or mistaken for the real one. */
+    private fun assertNothingKept() {
+        assertFalse("final file", dest().exists())
+        assertFalse("part file", FileDownloader.partFile(dest()).exists())
+        assertFalse("validator", FileDownloader.validatorFile(dest()).exists())
+    }
+
+    /** A body without Content-Length or chunking: only the end of the connection ends it. */
+    private fun unframed(body: String) =
+        MockResponse().setBody(body).removeHeader("Content-Length").setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+
+    @Test
+    fun aLargerFileWithItsLengthIsAPermanentMismatchAndNothingIsWritten() = runBlocking {
+        server.enqueue(MockResponse().setBody(larger))
+        val progress = Progress()
+
+        val e = mismatchOf { downloader.download(remote(), dest(), onProgress = progress) }
+
+        assertEquals(11L, e.expectedBytes)
+        assertEquals(larger.length.toLong(), e.serverBytes)
+        assertTrue(e.message!!, e.message!!.contains("does not match the catalog"))
+        assertTrue("a mismatch is permanent", e is FatalDownloadException)
+        assertNothingKept()
+        assertEquals(1, server.requestCount)
+        progress.assertNeverPast(11)
+    }
+
+    @Test
+    fun aLargerFileWithoutALengthStopsAtTheCatalogSize() = runBlocking {
+        server.enqueue(unframed(larger))
+        val progress = Progress()
+
+        val e = mismatchOf { downloader.download(remote(), dest(), onProgress = progress) }
+
+        assertNull("the real size is not known", e.serverBytes)
+        assertNothingKept()
+        progress.assertNeverPast(11)
+    }
+
+    @Test
+    fun aLargerChunkedFileStopsAtTheCatalogSize() = runBlocking {
+        server.enqueue(MockResponse().setChunkedBody(larger, 4))
+        val progress = Progress()
+
+        mismatchOf { downloader.download(remote(), dest(), onProgress = progress) }
+
+        assertNothingKept()
+        progress.assertNeverPast(11)
+    }
+
+    @Test
+    fun aSmallerFileWithItsLengthIsAPermanentMismatch() = runBlocking {
+        server.enqueue(MockResponse().setBody(smaller))
+
+        val e = mismatchOf { downloader.download(remote(), dest()) }
+
+        assertEquals(5L, e.serverBytes)
+        assertNothingKept()
+    }
+
+    @Test
+    fun aSmallerChunkedFileIsAPermanentMismatch() = runBlocking {
+        // A chunked answer has a definite end, so a short one is the whole file.
+        server.enqueue(MockResponse().setChunkedBody(smaller, 2))
+
+        val e = mismatchOf { downloader.download(remote(), dest()) }
+
+        assertEquals(5L, e.serverBytes)
+        assertNothingKept()
+    }
+
+    @Test
+    fun aSmallerFileWithoutALengthIsRetriedOnceThenCaughtByTheServersSize() = runBlocking {
+        // Without a length a short answer may be a dropped connection, so it is worth one more try...
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (request.getHeader("Range") == null) {
+                    unframed(smaller)
+                } else {
+                    // ...which asks for the rest, and the server says how long its file really is.
+                    MockResponse().setResponseCode(416).setHeader("Content-Range", "bytes */${smaller.length}")
+                }
+        }
+        try {
+            downloader.download(remote(), dest())
+            fail("a short file was accepted")
+        } catch (e: FatalDownloadException) {
+            fail("one short answer without a length is not proof yet: ${e.message}")
+        } catch (e: IOException) {
+            // Expected: retryable.
+        }
+
+        val e = mismatchOf { downloader.download(remote(), dest()) }
+
+        assertEquals(5L, e.serverBytes)
+        assertNothingKept()
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun a416NamingAnotherSizeIsAPermanentMismatch() = runBlocking {
+        FileDownloader.partFile(dest()).writeText("hello")
+        server.enqueue(MockResponse().setResponseCode(416).setHeader("Content-Range", "bytes */3"))
+
+        val e = mismatchOf { downloader.download(remote(), dest()) }
+
+        assertEquals(3L, e.serverBytes)
+        assertNothingKept()
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun a416WithoutASizeStartsOverAndTheWholeAnswerIsCompared() = runBlocking {
+        FileDownloader.partFile(dest()).writeText("hello")
+        server.enqueue(MockResponse().setResponseCode(416))
+        server.enqueue(MockResponse().setBody(larger))
+
+        val e = mismatchOf { downloader.download(remote(), dest()) }
+
+        assertEquals(larger.length.toLong(), e.serverBytes)
+        assertNothingKept()
+    }
+
+    @Test
+    fun resumingIntoAFileOfAnotherSizeIsAPermanentMismatch() = runBlocking {
+        FileDownloader.partFile(dest()).writeText("hello")
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 5-${larger.length - 1}/${larger.length}")
+                .setBody(larger.substring(5)),
+        )
+        val progress = Progress()
+
+        val e = mismatchOf { downloader.download(remote(), dest(), onProgress = progress) }
+
+        assertEquals(larger.length.toLong(), e.serverBytes)
+        assertNothingKept()
+        progress.assertNeverPast(11)
+    }
+
+    @Test
+    fun aServerIgnoringTheRangeWithAFileOfAnotherSizeIsAPermanentMismatch() = runBlocking {
+        FileDownloader.partFile(dest()).writeText("hello")
+        server.enqueue(MockResponse().setResponseCode(200).setBody(larger))
+
+        mismatchOf { downloader.download(remote(), dest()) }
+
+        assertNothingKept()
+    }
+
+    @Test
+    fun aPartialAnswerForAnotherOffsetIsNotJoined() = runBlocking {
+        FileDownloader.partFile(dest()).writeText("hello")
+        // This server answers every Range with the whole file as a 206; a plain request gets a 200.
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (request.getHeader("Range") != null) {
+                    MockResponse().setResponseCode(206).setHeader("Content-Range", "bytes 0-10/11").setBody(content)
+                } else {
+                    MockResponse().setBody(content)
+                }
+        }
+
+        downloader.download(remote(), dest())
+
+        assertEquals(content, dest().readText())
+    }
+
+    @Test
+    fun aPartReachesTheCatalogSizeOnlyOnceTheAnswerHasEnded() = runBlocking {
+        // The server's file is longer, sent without a length, and the connection breaks right after
+        // the catalog's 11 bytes: those 11 bytes must not later pass as the whole file.
+        val breaksAfterElevenBytes = OkHttpClient.Builder().addInterceptor { chain ->
+            val source = object : Source {
+                private var sent = false
+                override fun read(sink: Buffer, byteCount: Long): Long {
+                    if (sent) throw IOException("connection reset")
+                    sent = true
+                    sink.writeUtf8(larger.substring(0, 11))
+                    return 11
+                }
+
+                override fun timeout() = Timeout.NONE
+                override fun close() = Unit
+            }
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(
+                    object : ResponseBody() {
+                        override fun contentType(): MediaType? = null
+                        override fun contentLength() = -1L
+                        override fun source(): BufferedSource = source.buffer()
+                    },
+                ).build()
+        }.build()
+        try {
+            FileDownloader(breaksAfterElevenBytes).download(remote(), dest())
+            fail("a broken connection was not reported")
+        } catch (e: FatalDownloadException) {
+            fail("a broken connection is retryable: ${e.message}")
+        } catch (e: IOException) {
+            // Expected.
+        }
+        assertTrue(FileDownloader.partFile(dest()).length() < 11)
+
+        // The next attempt asks for the rest and learns the real size.
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 10-${larger.length - 1}/${larger.length}")
+                .setBody(larger.substring(10)),
+        )
+        mismatchOf { downloader.download(remote(), dest()) }
+        assertNothingKept()
+    }
+
+    @Test
+    fun withoutACatalogSizeChunkedAndUnframedAnswersStillWork() = runBlocking {
+        server.enqueue(MockResponse().setChunkedBody(larger, 4))
+        val progress = Progress()
+        downloader.download(remote(size = 0), dest(), onProgress = progress)
+        assertEquals(larger, dest().readText())
+        assertEquals(larger.length.toLong(), progress.seen.last().first)
+
+        dest().delete()
+        server.enqueue(unframed(larger))
+        downloader.download(remote(size = 0), dest())
+        assertEquals(larger, dest().readText())
+    }
+
+    @Test
+    fun withoutACatalogSizeProgressStaysWithinTheAnnouncedLength() = runBlocking {
+        server.enqueue(MockResponse().setBody(larger))
+        val progress = Progress()
+
+        downloader.download(remote(size = 0), dest(), onProgress = progress)
+
+        assertEquals(larger, dest().readText())
+        assertTrue(progress.seen.all { (_, total) -> total == larger.length.toLong() })
+        progress.assertNeverPast(larger.length.toLong())
     }
 }

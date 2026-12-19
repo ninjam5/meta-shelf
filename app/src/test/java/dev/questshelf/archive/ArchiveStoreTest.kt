@@ -1,5 +1,6 @@
 package dev.questshelf.archive
 
+import dev.questshelf.util.UnreadableCopies
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -192,6 +193,85 @@ class ArchiveStoreTest {
         val again = ArchiveStore(file)
         assertNull(again.load())
         assertEquals(listOf(record()), again.records.value)
+    }
+
+    // ---- a file that cannot be read is never saved over: it holds the only names and icons ----
+
+    /** Writes a file with two records, the way an earlier run would have; returns its text. */
+    private fun twoSaved(): String {
+        val store = ArchiveStore(file)
+        store.load()
+        store.put(record())
+        store.put(record("com.tinyplanet.orbitgolf"))
+        return file.readText()
+    }
+
+    /** A reader that fails [times] times, then reads normally. */
+    private fun failing(times: Int): (File) -> String {
+        var left = times
+        return { f -> if (left-- > 0) throw IOException("I/O error") else f.readText() }
+    }
+
+    private fun assertRefused(what: String, change: () -> Unit) {
+        try {
+            change()
+            fail("$what saved over a file that could not be read")
+        } catch (e: IOException) {
+            assertTrue(e.message!!, e.message!!.contains("could not be read"))
+        }
+    }
+
+    private fun packagesOnDisk() = ArchiveStore(file).let { it.load(); it.records.value.map { r -> r.packageName } }
+
+    @Test
+    fun aReadErrorNeverLeadsToTheFileBeingSavedOver() {
+        val before = twoSaved()
+        val store = ArchiveStore(file, read = failing(Int.MAX_VALUE))
+
+        val problem = store.load()
+        assertTrue(problem.orEmpty(), problem.orEmpty().contains("could not be read"))
+        assertEquals(emptyList<ArchivedApp>(), store.records.value)
+        assertRefused("put") { store.put(record("com.new.game")) }
+
+        assertEquals(before, file.readText())
+        assertEquals(listOf("com.deepwell.echocaverns", "com.tinyplanet.orbitgolf"), packagesOnDisk())
+        assertFalse("a read error is not a damaged file", File(file.parentFile, "archived.json.unreadable").exists())
+    }
+
+    @Test
+    fun aReadErrorThatClearsIsReadAgainBeforeAChange() {
+        twoSaved()
+        val store = ArchiveStore(file, read = failing(1))
+        store.load()
+
+        store.put(record("com.new.game"))
+
+        assertEquals(listOf("com.deepwell.echocaverns", "com.tinyplanet.orbitgolf", "com.new.game"), packagesOnDisk())
+        assertEquals(3, store.records.value.size)
+    }
+
+    @Test
+    fun aChangeBeforeTheFirstLoadKeepsTheRecordsOnDisk() {
+        twoSaved()
+        val store = ArchiveStore(file)
+
+        store.put(record("com.new.game"))
+
+        assertEquals(listOf("com.deepwell.echocaverns", "com.tinyplanet.orbitgolf", "com.new.game"), packagesOnDisk())
+    }
+
+    @Test
+    fun aDamagedFileThatCannotBeSetAsideIsNeverSavedOver() {
+        file.parentFile!!.mkdirs()
+        file.writeText("{ damaged")
+        // Every copy name is taken, so the damaged file cannot be moved aside.
+        while (true) UnreadableCopies.nextFor(file)?.createNewFile() ?: break
+        val store = ArchiveStore(file)
+
+        assertTrue(store.load().orEmpty().contains("could not be read"))
+        assertRefused("put") { store.put(record()) }
+
+        assertEquals("{ damaged", file.readText())
     }
 
     @Test

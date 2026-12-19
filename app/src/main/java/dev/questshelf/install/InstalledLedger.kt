@@ -187,27 +187,44 @@ private data class LedgerFile(val version: Int = 1, val scannedAt: Long? = null,
 
 /**
  * Keeps the ledger in one JSON file in the app's private storage. A missing file is an empty
- * ledger. A file that cannot be read is moved aside (a new copy `<name>.unreadable`, `-2`, ...,
+ * ledger. A damaged file is moved aside (a new copy `<name>.unreadable`, `-2`, ...,
  * [UnreadableCopies]); entries with an invalid
  * package name are dropped (the original kept aside). Either is reported once through [report].
+ * A file that could not be read (a read error, or a damaged file that could not be moved aside) is
+ * moved aside by the next save instead of being replaced; if that fails the save throws.
  * Every save rewrites the file under a temporary name and moves it over the old one.
  *
  * Plain blocking file work: call it from an IO thread.
  */
-class InstalledLedgerStore(private val file: File, private val report: (String) -> Unit) {
+class InstalledLedgerStore(
+    private val file: File,
+    private val report: (String) -> Unit,
+    /** Reads the whole file; throws an [IOException] if it cannot. Replaced in tests. */
+    private val read: (File) -> String = { it.readText() },
+) {
+
+    /**
+     * The file on disk could not be read at [load] (a read error, or a damaged file that could not be
+     * moved aside). The next [save] then moves it aside first instead of replacing it: the scan that
+     * follows rebuilds the list, but what the old file held (first-seen dates) is not destroyed.
+     */
+    private var keepBeforeSaving = false
 
     /** The saved entries and when they were scanned. */
     @Synchronized
     fun load(): Pair<List<LedgerEntry>, Long?> {
+        keepBeforeSaving = false
         if (!file.exists()) return emptyList<LedgerEntry>() to null
         return try {
-            val text = file.readText()
+            val text = read(file)
             val parsed = JSON.decodeFromString(LedgerFile.serializer(), text)
             val valid = parsed.entries.filter { PackageNames.isValid(it.packageName) }.distinctBy { it.packageName }
             if (valid.size != parsed.entries.size) reportDropped(text, valid, parsed.scannedAt)
             valid to parsed.scannedAt
         } catch (e: IOException) {
-            report(UNREADABLE)
+            // Not a damaged file: it may be whole. It is kept as a copy when the new list is saved.
+            keepBeforeSaving = true
+            report(READ_FAILED)
             emptyList<LedgerEntry>() to null
         } catch (e: SerializationException) {
             setAside()
@@ -218,9 +235,18 @@ class InstalledLedgerStore(private val file: File, private val report: (String) 
         }
     }
 
+    /** Saves the list. Throws if it cannot, or if a file that could not be read cannot be kept aside first. */
     @Synchronized
     @Throws(IOException::class)
     fun save(entries: List<LedgerEntry>, scannedAt: Long?) {
+        if (keepBeforeSaving && file.exists()) {
+            try {
+                UnreadableCopies.moveAside(file)
+            } catch (e: IOException) {
+                throw IOException("the saved list could not be read or kept aside, so it was not replaced")
+            }
+        }
+        keepBeforeSaving = false
         val dir = file.parentFile
         if (dir != null && !dir.isDirectory && !dir.mkdirs()) throw IOException("could not create the folder for the list of installed apps")
         val temp = File(dir, file.name + ".tmp")
@@ -232,7 +258,8 @@ class InstalledLedgerStore(private val file: File, private val report: (String) 
         val aside = try {
             UnreadableCopies.moveAside(file)
         } catch (e: IOException) {
-            // The file stays where it is; the next start reads it again and says so again.
+            // The file stays where it is and the next save tries again to keep it aside before replacing it.
+            keepBeforeSaving = true
             null
         }
         report(if (aside != null) "$UNREADABLE A copy was kept as ${aside.name}." else UNREADABLE)
@@ -257,5 +284,8 @@ class InstalledLedgerStore(private val file: File, private val report: (String) 
         }
         const val UNREADABLE =
             "The saved list of installed apps could not be read. It is rebuilt by scanning the headset."
+        const val READ_FAILED =
+            "The saved list of installed apps could not be read. It is rebuilt by scanning the headset, and the " +
+                "file that could not be read is kept as a copy next to it."
     }
 }

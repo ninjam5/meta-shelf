@@ -1,5 +1,6 @@
 package dev.questshelf.update
 
+import dev.questshelf.util.UnreadableCopies
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -146,5 +147,73 @@ class InstallRecordStoreTest {
         assertTrue("installed", store.find("com.still.there") != null)
         assertTrue("Android could not tell", store.find("com.unknown.state") != null)
         assertTrue("never installed by QuestShelf, only checked", store.find("com.only.checked") != null)
+    }
+
+    // ---- a file that cannot be read is never saved over ----
+
+    private val other = InstallRecord("com.other.game", versionCode = 3)
+
+    /** Writes a file with two records, the way an earlier run would have. */
+    private fun twoSaved(): String {
+        store().put(record)
+        store().put(other)
+        return file().readText()
+    }
+
+    /** A reader that fails [times] times, then reads normally. */
+    private fun failing(times: Int): (File) -> String {
+        var left = times
+        return { f -> if (left-- > 0) throw IOException("I/O error") else f.readText() }
+    }
+
+    private fun assertRefused(what: String, change: () -> Unit) {
+        try {
+            change()
+            fail("$what saved over a file that could not be read")
+        } catch (e: IOException) {
+            assertTrue(e.message!!, e.message!!.contains("could not be read"))
+        }
+    }
+
+    @Test
+    fun aReadErrorNeverLeadsToTheFileBeingSavedOverWithFewerRecords() {
+        val before = twoSaved()
+        val store = InstallRecordStore(file(), report = { reports += it }, read = failing(Int.MAX_VALUE))
+
+        assertTrue(store.all().isEmpty())
+        assertNull(store.find("com.beat.game"))
+        assertRefused("put") { store.put(InstallRecord("com.new.game", 1)) }
+        assertRefused("update") { store.update("com.new.game") { it.copy(versionCode = 2) } }
+
+        assertEquals(before, file().readText())
+        assertEquals(setOf("com.beat.game", "com.other.game"), store().all().keys)
+        assertEquals("told once, not at every look", 1, reports.size)
+        assertFalse("a read error is not a damaged file", File(file().path + ".unreadable").exists())
+    }
+
+    @Test
+    fun aReadErrorThatClearsIsReadAgainBeforeAChange() {
+        twoSaved()
+        val store = InstallRecordStore(file(), report = { reports += it }, read = failing(1))
+
+        assertTrue(store.all().isEmpty())
+        store.put(InstallRecord("com.new.game", 1))
+
+        assertEquals(setOf("com.beat.game", "com.other.game", "com.new.game"), store().all().keys)
+        assertEquals(record, store.find("com.beat.game"))
+    }
+
+    @Test
+    fun aDamagedFileThatCannotBeSetAsideIsNeverSavedOver() {
+        file().apply { parentFile!!.mkdirs(); writeText("{ damaged") }
+        // Every copy name is taken, so the damaged file cannot be moved aside.
+        while (true) UnreadableCopies.nextFor(file())?.createNewFile() ?: break
+        val store = store()
+
+        assertTrue(store.all().isEmpty())
+        assertRefused("put") { store.put(InstallRecord("com.new.game", 1)) }
+
+        assertEquals("{ damaged", file().readText())
+        assertEquals(1, reports.size)
     }
 }

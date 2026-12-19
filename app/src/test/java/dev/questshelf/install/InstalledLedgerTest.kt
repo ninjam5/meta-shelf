@@ -1,14 +1,17 @@
 package dev.questshelf.install
 
+import dev.questshelf.util.UnreadableCopies
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import java.time.LocalDateTime
 import java.time.ZoneOffset
 
@@ -211,5 +214,39 @@ class InstalledLedgerTest {
         reports.clear()
         assertEquals(listOf("com.a") to 5L, store().load().let { (e, at) -> e.map { it.packageName } to at })
         assertTrue(reports.isEmpty())
+    }
+
+    @Test
+    fun aLedgerThatCouldNotBeReadIsKeptAsACopyBeforeANewOneIsSaved() {
+        val old = listOf(entry("com.a", 1, first = 10), entry("com.b", 2, first = 20))
+        store().save(old, 777)
+        val before = file().readText()
+        val store = InstalledLedgerStore(file(), report = { reports += it }, read = { throw IOException("I/O error") })
+
+        assertEquals(emptyList<LedgerEntry>() to null, store.load())
+        assertEquals(1, reports.size)
+        // The scan that follows saves what it found; the list it could not read is not lost.
+        store.save(listOf(entry("com.a", 1, first = 900)), 900)
+
+        assertEquals(listOf(entry("com.a", 1, first = 900)) to 900L, store().load())
+        val copy = File(file().path + ".unreadable")
+        assertEquals(before, copy.readText())
+    }
+
+    @Test
+    fun aDamagedLedgerThatCannotBeSetAsideIsNeverSavedOver() {
+        file().apply { parentFile!!.mkdirs(); writeText("[[[ damaged") }
+        // Every copy name is taken, so the damaged file cannot be moved aside.
+        while (true) UnreadableCopies.nextFor(file())?.createNewFile() ?: break
+        val store = store()
+        store.load()
+
+        try {
+            store.save(listOf(entry("com.a", 1)), 900)
+            fail("saved over a file that could not be read or kept")
+        } catch (e: IOException) {
+            assertTrue(e.message!!, e.message!!.contains("could not be read"))
+        }
+        assertEquals("[[[ damaged", file().readText())
     }
 }
