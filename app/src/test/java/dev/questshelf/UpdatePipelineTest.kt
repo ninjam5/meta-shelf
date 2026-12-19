@@ -154,6 +154,9 @@ class UpdatePipelineTest {
             }
             return result
         }
+
+        // Each install is answered before it returns: nothing stays with Android.
+        override fun hasOpenInstall(packageName: String): Boolean? = false
     }
 
     /** False: Android cannot be asked about a single package either (both readers say "cannot tell"). */
@@ -767,10 +770,9 @@ class UpdatePipelineTest {
         )
         try {
             val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
-            again.restore(listOf(v11))
-            val state = runBlocking { withTimeout(10_000) { again.tasks.first { it.containsKey(v11.id) } } }[v11.id]!!.state
-            assertEquals(TaskState.ReadyToInstall(ReadyWhy.Downloaded), state)
-            Thread.sleep(300)
+            // Wait for the whole restore, including its sweep of pending game data.
+            runBlocking { again.restore(listOf(v11)).join() }
+            assertEquals(TaskState.ReadyToInstall(ReadyWhy.Downloaded), again.tasks.value[v11.id]?.state)
             assertTrue(File(obbDir, main11).isFile)
             assertEquals(1, records.find(pkg)!!.pending.size)
         } finally {
@@ -796,19 +798,24 @@ class UpdatePipelineTest {
     }
 
     @Test
-    fun cancellingWhileTheSystemPromptMayStillBeOpenRemovesNothingYet() {
+    fun deletingWhileTheSystemPromptIsOpenIsRefusedAndStopThenDeleteRemovesTheDataOnlyOnceAndroidAnswered() {
         placedEarlier(main10, "old main data")
         val prompt = kotlinx.coroutines.CompletableDeferred<InstallResult>()
         val waiting = object : AppInstaller {
             override fun canInstall() = true
             override suspend fun install(packageName: String, apks: List<File>, progress: InstallProgress): InstallResult {
                 events += "install"
-                // As Android does: the APK is handed over, then the system prompt is shown.
+                // As Android does: the APK is handed over and committed, then the system prompt is
+                // shown. Cancelling QuestShelf's side would not withdraw it; only an answer ends it.
                 val size = apks.sumOf { it.length() }
                 progress.copied(size, size)
+                if (!progress.mayCommit()) return InstallResult.Cancelled
+                progress.committed { /* This Android ignores a late abandon. */ }
                 progress.promptShown()
                 return prompt.await()
             }
+
+            override fun hasOpenInstall(packageName: String): Boolean? = !prompt.isCompleted
         }
         val promptManager = GameTaskManager(
             context = app, scope = scope, downloader = FileDownloader(OkHttpClient()), apkInstaller = waiting,
@@ -819,11 +826,26 @@ class UpdatePipelineTest {
         promptManager.start(v11)
         runBlocking { withTimeout(10_000) { promptManager.tasks.first { it[v11.id]?.state == TaskState.Installing } } }
 
+        // Stop install, then Delete download, while the prompt is open: the delete is refused, the data stays.
+        promptManager.pause(v11.id)
+        promptManager.cancel(v11.id)
+        assertTrue(notices.pending.value.any { it.message.contains("Android has the install now") && it.message.contains("Nothing was deleted") })
+        assertEquals(TaskState.Installing, promptManager.tasks.value[v11.id]?.state)
+        assertEquals("new main data", File(obbDir, main11).readText())
+        assertEquals(1, records.find(pkg)!!.pending.size)
+
+        // The user closes the prompt: now it is known the update did not go in.
+        prompt.complete(InstallResult.Cancelled)
+        assertEquals(
+            TaskState.ReadyToInstall(ReadyWhy.Stopped),
+            runBlocking { withTimeout(10_000) { promptManager.tasks.first { it[v11.id]?.state?.isBusy == false } } }[v11.id]!!.state,
+        )
         promptManager.cancel(v11.id)
         runBlocking { withTimeout(10_000) { promptManager.tasks.first { it[v11.id] == null } } }
 
-        assertEquals("new main data", File(obbDir, main11).readText())
-        assertEquals(1, records.find(pkg)!!.pending.size)
+        assertFalse(File(obbDir, main11).exists())
+        assertEquals("old main data", File(obbDir, main10).readText())
+        assertEquals(10L, records.find(pkg)!!.versionCode)
     }
 
     // ---- Done only once the installed list shows it ----

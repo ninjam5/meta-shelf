@@ -23,6 +23,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -37,6 +41,8 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -154,9 +160,8 @@ class GameTaskManagerTest {
         val dir = File(manager.downloadRoot, v1.safeId).apply { mkdirs() }
         File(dir, "game.apk").writeText("old")
 
-        manager.restore(listOf(v2))
-        // Give the restore time to run; it must neither offer the old file nor keep it.
-        Thread.sleep(1_000)
+        runBlocking { manager.restore(listOf(v2)).join() }
+        // The restore has run: it must neither offer the old file nor keep it.
         val state = manager.tasks.value[v2.id]?.state
         assertTrue("the old version's file was offered as $state", state !is TaskState.ReadyToInstall)
         assertFalse("the old version's file was kept", File(dir, "game.apk").exists())
@@ -175,8 +180,7 @@ class GameTaskManagerTest {
         File(obbRoot, "com.example.data/${obb.name}").apply { parentFile!!.mkdirs(); writeText("old!") }
         File(manager.downloadRoot, game.safeId).mkdirs()
 
-        manager.restore(listOf(game))
-        Thread.sleep(1_000)
+        runBlocking { manager.restore(listOf(game)).join() }
         val state = manager.tasks.value[game.id]?.state
         assertTrue("unchecked game data counted as in place: $state", state !is TaskState.ReadyToInstall)
     }
@@ -230,18 +234,37 @@ class GameTaskManagerTest {
 
     @Test
     fun pauseIsShownAtOnceAndEndsPausedByTheUser() {
-        val apk = RemoteFile(url = "http://h/slow.apk", name = "slow.apk", size = 100)
-        val game = Game(id = "slow", title = "Slow Game", packageName = "com.example.slow", apks = listOf(apk))
-        File(manager.downloadRoot, "${game.safeId}/slow.apk.part").apply { parentFile!!.mkdirs(); writeText("partial") }
-        File(manager.downloadRoot, "${game.safeId}/${DownloadFolderRecord.FILE_NAME}")
-            .writeText(DownloadFolderRecord.encode(DownloadFolderRecord.recordFor(game)))
-        manager.restore(listOf(game))
-        runBlocking { withTimeout(5_000) { manager.tasks.first { it.containsKey(game.id) } } }
+        // A server that has been asked for the file and has not answered yet: the download is under way.
+        val asked = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                asked.countDown()
+                release.await(30, TimeUnit.SECONDS)
+                return MockResponse().setResponseCode(503)
+            }
+        }
+        server.start()
+        try {
+            val apk = RemoteFile(url = server.url("/slow.apk").toString(), name = "slow.apk", size = 100)
+            val game = Game(id = "slow", title = "Slow Game", packageName = "com.example.slow", apks = listOf(apk))
+            File(manager.downloadRoot, "${game.safeId}/slow.apk.part").apply { parentFile!!.mkdirs(); writeText("partial") }
+            File(manager.downloadRoot, "${game.safeId}/${DownloadFolderRecord.FILE_NAME}")
+                .writeText(DownloadFolderRecord.encode(DownloadFolderRecord.recordFor(game)))
+            runBlocking { manager.restore(listOf(game)).join() }
 
-        manager.start(game)
-        assertTrue(manager.tasks.value[game.id]!!.state.isBusy)
-        manager.pause(game.id)
-        val state = runBlocking { withTimeout(5_000) { manager.tasks.first { it[game.id]?.state?.isBusy == false } } }[game.id]!!.state
-        assertTrue("$state", state is TaskState.Paused && state.byUser)
+            manager.start(game)
+            assertTrue(asked.await(10, TimeUnit.SECONDS))
+            manager.pause(game.id)
+            // Shown at once, before the job has stopped.
+            assertTrue(manager.tasks.value[game.id]!!.stopping)
+            val state = runBlocking { withTimeout(5_000) { manager.tasks.first { it[game.id]?.state?.isBusy == false } } }[game.id]!!
+            assertTrue("${state.state}", state.state is TaskState.Paused && (state.state as TaskState.Paused).byUser)
+            assertFalse(state.stopping)
+        } finally {
+            release.countDown()
+            server.shutdown()
+        }
     }
 }

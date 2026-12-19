@@ -46,6 +46,20 @@ interface InstallProgress {
     /** Android showed its install prompt: the user has to answer it now. */
     fun promptShown() {}
 
+    /**
+     * Asked once, just before the APK is committed to Android. False means a stop came first: the
+     * session is dropped uncommitted and the install ends as [InstallResult.Cancelled]. Once this
+     * returned true the install is Android's: QuestShelf can no longer call it back on its own.
+     */
+    fun mayCommit(): Boolean = true
+
+    /**
+     * The APK is committed. From now on only Android's answer ends the install; [abandon] asks
+     * Android to drop the session, which it may ignore (the prompt can then still be confirmed),
+     * so the answer must still be awaited.
+     */
+    fun committed(abandon: () -> Unit) {}
+
     companion object {
         val None = object : InstallProgress {}
     }
@@ -56,8 +70,20 @@ interface AppInstaller {
     /** True once the user has allowed this app under "Install unknown apps". */
     fun canInstall(): Boolean
 
-    /** Installs [apks] (a base APK plus optional splits) as [packageName] and waits for the outcome. */
+    /**
+     * Installs [apks] (a base APK plus optional splits) as [packageName] and waits for the outcome.
+     * Cancelling it stops it only until the APK is committed ([InstallProgress.mayCommit]); after
+     * that the caller must not cancel it but ask Android to drop it ([InstallProgress.committed])
+     * and wait for the answer.
+     */
     suspend fun install(packageName: String, apks: List<File>, progress: InstallProgress = InstallProgress.None): InstallResult
+
+    /**
+     * True if Android still holds an install of [packageName] that QuestShelf committed and that has
+     * no answer yet (for example a system prompt still open after QuestShelf was closed and started
+     * again): it may still go in. False if there is none; null if it cannot be told.
+     */
+    fun hasOpenInstall(packageName: String): Boolean?
 }
 
 /**
@@ -67,12 +93,13 @@ interface AppInstaller {
  */
 fun installStatusMessage(status: Int, detail: String?): String {
     val downgrade = detail.orEmpty().contains("VERSION_DOWNGRADE", ignoreCase = true)
+    // Not "nothing was changed": game data for an update may already be in place next to the old.
     val reason = when {
-        downgrade -> "Android does not install an older version over a newer one, so nothing was changed"
+        downgrade -> "Android does not install an older version over a newer one, so the installed app was not changed"
         status == PackageInstaller.STATUS_FAILURE_BLOCKED -> "The system blocked this install"
         status == PackageInstaller.STATUS_FAILURE_CONFLICT ->
             "Android refused it because it does not fit what is already on the headset for this app (a different " +
-                "publisher's signature, or an older version). Nothing was changed"
+                "publisher's signature, or an older version). The installed app was not changed"
         status == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> "This APK is not compatible with the headset"
         status == PackageInstaller.STATUS_FAILURE_INVALID -> "The APK is damaged or does not match the catalog entry"
         status == PackageInstaller.STATUS_FAILURE_STORAGE -> "Not enough storage to install"
@@ -99,7 +126,13 @@ class ApkInstaller(private val context: Context) : PackageActions, AppInstaller 
         Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
-    /** Installs [apks] (a base APK plus optional splits) as [packageName] and waits for the outcome. */
+    /**
+     * Installs [apks] (a base APK plus optional splits) as [packageName] and waits for the outcome.
+     * Copying into the session stops at the next block when the caller is cancelled. Once the
+     * session is committed, Android has the install: a stop is passed on as a request to abandon
+     * the session ([InstallProgress.committed]), and the answer that follows (installed, refused,
+     * or dropped) is what this returns.
+     */
     override suspend fun install(packageName: String, apks: List<File>, progress: InstallProgress): InstallResult {
         apks.firstOrNull { !it.isFile }?.let {
             return InstallResult.Failure("${it.name} is missing, download it again")
@@ -108,7 +141,7 @@ class ApkInstaller(private val context: Context) : PackageActions, AppInstaller 
         val sessionId = try {
             withContext(Dispatchers.IO) {
                 val active = coroutineContext
-                writeSession(packageName, apks, requestId) { done, total ->
+                writeSession(packageName, apks, requestId, progress::mayCommit) { done, total ->
                     // Stop between blocks when the job is stopped, so a large APK does not hold it up.
                     active.ensureActive()
                     progress.copied(done, total)
@@ -121,13 +154,30 @@ class ApkInstaller(private val context: Context) : PackageActions, AppInstaller 
             InstallStatusReceiver.forget(requestId)
             return InstallResult.Failure(e.message ?: "Could not hand the APK to the system")
         }
+        if (sessionId == null) {
+            // A stop came before the commit: the session was dropped and nothing reached Android.
+            InstallStatusReceiver.forget(requestId)
+            return InstallResult.Cancelled
+        }
+        // Abandoning is only a request: Android may ignore it once the session is committed.
+        progress.committed { runCatching { installer.abandonSession(sessionId) } }
         return try {
             result.await()
         } catch (e: CancellationException) {
+            // The task manager never cancels a committed install; only the end of the whole app's
+            // scope does. Ask Android to drop it, as nobody will hear its answer.
             runCatching { installer.abandonSession(sessionId) }
             InstallStatusReceiver.forget(requestId)
             throw e
         }
+    }
+
+    override fun hasOpenInstall(packageName: String): Boolean? = try {
+        // A committed session stays in this list until Android has finished it.
+        installer.mySessions.any { it.appPackageName == packageName && it.isCommitted }
+    } catch (e: RuntimeException) {
+        // The package manager failed: cannot tell.
+        null
     }
 
     override suspend fun uninstall(packageName: String): InstallResult {
@@ -146,8 +196,19 @@ class ApkInstaller(private val context: Context) : PackageActions, AppInstaller 
         }
     }
 
-    /** Copies [apks] into a new session and commits it. [onCopied] gets the bytes copied so far, of all of them. */
-    private fun writeSession(packageName: String, apks: List<File>, requestId: Int, onCopied: (Long, Long) -> Unit): Int {
+    /**
+     * Copies [apks] into a new session and commits it, if [mayCommit] still allows it then. Returns
+     * the committed session, or null if [mayCommit] said no (the session is dropped). [onCopied] gets
+     * the bytes copied so far, of all of them, and may throw to stop; it is never called after the
+     * commit, and a committed session is never abandoned here.
+     */
+    private fun writeSession(
+        packageName: String,
+        apks: List<File>,
+        requestId: Int,
+        mayCommit: () -> Boolean,
+        onCopied: (Long, Long) -> Unit,
+    ): Int? {
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
         params.setAppPackageName(packageName)
         val total = apks.sumOf { it.length() }
@@ -161,6 +222,7 @@ class ApkInstaller(private val context: Context) : PackageActions, AppInstaller 
         }
 
         val sessionId = installer.createSession(params)
+        var committed = false
         try {
             installer.openSession(sessionId).use { session ->
                 var copied = 0L
@@ -180,12 +242,21 @@ class ApkInstaller(private val context: Context) : PackageActions, AppInstaller 
                         session.fsync(out)
                     }
                 }
-                session.commit(InstallStatusReceiver.sender(context, requestId))
                 onCopied(total, total)
+                if (mayCommit()) {
+                    session.commit(InstallStatusReceiver.sender(context, requestId))
+                    committed = true
+                }
             }
         } catch (e: Exception) {
+            // After the commit the session is Android's (only closing our handle failed): keep it.
+            if (committed) return sessionId
             runCatching { installer.abandonSession(sessionId) }
             throw e
+        }
+        if (!committed) {
+            runCatching { installer.abandonSession(sessionId) }
+            return null
         }
         return sessionId
     }

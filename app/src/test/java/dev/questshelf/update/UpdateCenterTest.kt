@@ -115,6 +115,25 @@ class UpdateCenterTest {
     }
 
     @Test
+    fun gameDataWithoutAnAppFileIsNotOfferedForAGameQuestShelfDidNotInstall() {
+        // "Beat" was installed by QuestShelf (its record says version 10); "No version" was not.
+        val beatData = beat.copy(id = "beat-data", apks = emptyList(), versionCode = 12)
+        val otherData = Game(
+            id = "other-data", title = "Other data", packageName = "com.nover", versionCode = 4,
+            obbs = listOf(RemoteFile(url = "http://pc/main.4.com.nover.obb", name = "main.4.com.nover.obb", size = 5)),
+        )
+        catalogState.value = catalogState.value.copy(catalog = Catalog(games = listOf(beatData, otherData)))
+        val center = center()
+
+        val state = runBlocking { withTimeout(5_000) { center.state.first { it.items.isNotEmpty() } } }
+
+        assertEquals(listOf("beat-data"), state.items.map { it.game.id })
+        // The page can say why the other one is not offered.
+        assertEquals(listOf("other-data"), state.notOffered.map { it.game.id })
+        assertTrue(state.notOffered.single().reason.contains("did not install Other data"))
+    }
+
+    @Test
     fun checkNowLoadsTheCatalogAndScansTheInstalledApps() {
         center().checkNow()
         assertEquals(1, refreshes)

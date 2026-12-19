@@ -44,6 +44,19 @@ class TaskStateTest {
     }
 
     @Test
+    fun handingOverPlacingDataAndFinishingKeepTheServiceRunning() {
+        // A multi-gigabyte copy must not be suspended when the headset is taken off.
+        assertTrue(TaskState.HandingOver(0, 1).keepsServiceRunning)
+        assertTrue(TaskState.PlacingData(1, 1, 0, 1).keepsServiceRunning)
+        for (step in FinishStep.entries) assertTrue(TaskState.Finishing(step).keepsServiceRunning)
+        // Waiting on the user is not work.
+        assertFalse(TaskState.ReadyToInstall().keepsServiceRunning)
+        assertFalse(TaskState.Paused(0, 1).keepsServiceRunning)
+        assertFalse(TaskState.Done.keepsServiceRunning)
+        assertFalse(TaskState.Failed("x").keepsServiceRunning)
+    }
+
+    @Test
     fun nothingStopsOnceTheAppIsInstalledOrDataIsBeingMoved() {
         assertFalse(TaskState.PlacingData(1, 1, 0, 1).canStop)
         for (step in FinishStep.entries) assertFalse(TaskState.Finishing(step).canStop)

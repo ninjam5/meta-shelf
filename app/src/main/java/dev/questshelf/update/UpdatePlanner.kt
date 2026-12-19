@@ -89,6 +89,10 @@ data class UpdatePlan(
  * `patch.<n>.<package>.obb`) for this package when the new entry has the same kind with another
  * number. Nothing the new entry lists is ever chosen. Files placed for an unfinished update
  * ([InstallRecord.pending]) are never "placed" here; their recorded hashes only save hashing again.
+ * And none at all unless the job installs the entry's APK ([needsApkStep]: the pre-install check
+ * and Android's signature check then vouch that it is the same game) or QuestShelf itself installed
+ * the version that is installed now ([installedByQuestShelf]): an entry with game data and no APK
+ * for a game installed some other way could otherwise delete that game's own data.
  *
  * [installedVersionConfirmed] is false when [installedVersion] does not come from a successful scan
  * of the installed apps (Android was asked about this one package instead): the order of an update
@@ -127,9 +131,50 @@ fun planUpdate(
         toCheck = toCheck,
         placeBeforeApk = before,
         placeAfterApk = after,
-        superfluous = if (isUpdate && installedVersionConfirmed) superfluous(game, record, obbFolder) else emptyList(),
+        superfluous = if (
+            isUpdate && installedVersionConfirmed &&
+            (needsApkStep(game, installedVersion) || installedByQuestShelf(record, installedVersion))
+        ) {
+            superfluous(game, record, obbFolder)
+        } else {
+            emptyList()
+        },
     )
 }
+
+/**
+ * True if installing [game] hands its APK to Android: it has one, and that exact catalog version
+ * is not the one installed ([installedVersion], null if not installed). Without a catalog version
+ * code it cannot be told, so the APK is installed. The one rule for "the app step is needed".
+ */
+fun needsApkStep(game: Game, installedVersion: Long?): Boolean =
+    game.apks.isNotEmpty() && !(game.versionCode > 0 && installedVersion == game.versionCode)
+
+/**
+ * True if [record] says QuestShelf itself installed the version of the package that is installed
+ * now ([installedVersion]). Only then is game data it placed known to belong to the installed game.
+ */
+fun installedByQuestShelf(record: InstallRecord?, installedVersion: Long?): Boolean =
+    installedVersion != null && record != null && record.versionCode > 0 && record.versionCode == installedVersion
+
+/**
+ * Why [game]'s game data may not be put on the headset, or null if it may. An entry with game data
+ * and no APK has nothing that Android or QuestShelf could check against the installed game (no
+ * signature, no package name), so its data goes only into a game QuestShelf installed itself
+ * ([installedByQuestShelf]); otherwise it could replace or delete another game's data. Never
+ * suggests uninstalling.
+ */
+fun dataOnlyRefusal(game: Game, installedVersion: Long?, record: InstallRecord?): String? {
+    if (game.apks.isNotEmpty() || game.obbs.isEmpty() || installedByQuestShelf(record, installedVersion)) return null
+    return dataOnlyRefusedText(game.title)
+}
+
+/** The reason for [dataOnlyRefusal]; its first sentence says the whole of it (a notice may quote only that). */
+fun dataOnlyRefusedText(title: String): String =
+    "The library entry for $title has game data but no app file, and QuestShelf did not install $title, so nothing " +
+        "was changed. QuestShelf puts game data without an app file only into a game it installed itself: nothing " +
+        "else can check that the data belongs to the game on the headset, and it could replace that game's own " +
+        "files. An entry that includes the app file can update it."
 
 private enum class InPlace { Yes, No, Check }
 

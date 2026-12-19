@@ -61,6 +61,17 @@ private fun fraction(done: Long, total: Long): Bar =
 private fun amount(done: Long, total: Long): String =
     if (total > 0) "${formatBytes(done)} of ${formatBytes(total)}" else formatBytes(done)
 
+/** " (file 2 of 3)" when a job reads several files; nothing for one. */
+private fun fileOf(file: Int, files: Int): String = if (files > 1) " (file $file of $files)" else ""
+
+/**
+ * A file being checked keeps the bar where the whole download is (as while downloading), so it
+ * does not jump back to 0 for each file; only when the job's total is not known does it measure
+ * the file itself.
+ */
+private fun verifyingBar(state: TaskState.Verifying): Bar =
+    if (state.jobTotalBytes > 0) fraction(state.jobDoneBytes, state.jobTotalBytes) else fraction(state.doneBytes, state.totalBytes)
+
 private fun ordinal(n: Int): String = when {
     n % 100 in 11..13 -> "${n}th"
     n % 10 == 1 -> "${n}st"
@@ -104,7 +115,7 @@ private fun stateStatus(task: GameTask, now: Long, inStateMs: Long): TaskStatus 
     )
     is TaskState.Checking -> when (state.kind) {
         CheckKind.GameData -> TaskStatus(
-            line = "Checking the game data already on the headset" +
+            line = "Checking the game data already on the headset" + fileOf(state.file, state.files) +
                 (if (state.totalBytes > 0) "  ·  ${amount(state.doneBytes, state.totalBytes)}" else ""),
             detail = "If it is unchanged, it is not downloaded again.",
             bar = fraction(state.doneBytes, state.totalBytes),
@@ -149,9 +160,10 @@ private fun stateStatus(task: GameTask, now: Long, inStateMs: Long): TaskStatus 
         }
     }
     is TaskState.Verifying -> TaskStatus(
-        line = "Checking the downloaded file  ·  ${amount(state.doneBytes, state.totalBytes)}",
+        // The words follow the file being read; the bar stays on the whole download (verifyingBar).
+        line = "Checking the downloaded file" + fileOf(state.file, state.files) + "  ·  ${amount(state.doneBytes, state.totalBytes)}",
         detail = "Making sure ${state.fileName} matches the catalog's checksum.",
-        bar = fraction(state.doneBytes, state.totalBytes),
+        bar = verifyingBar(state),
         quip = QuipSituation.Verifying,
     )
     is TaskState.Paused -> {
@@ -258,7 +270,8 @@ fun shortTaskLabel(state: TaskState?): String? = when (state) {
         state.totalBytes > 0 -> "Downloading" + percent(state.doneBytes, state.totalBytes)
         else -> "Downloading ${formatBytes(state.doneBytes)}"
     }
-    is TaskState.Verifying -> "Verifying" + percent(state.doneBytes, state.totalBytes)
+    // The same words as the status line ("Checking the downloaded file"); the number is the file's.
+    is TaskState.Verifying -> "Checking file" + percent(state.doneBytes, state.totalBytes)
     is TaskState.Paused -> if (state.byUser) "Paused" else "Stopped"
     is TaskState.ReadyToInstall -> "Ready to install"
     is TaskState.WaitingForInstall -> "Waiting to install"
@@ -277,7 +290,7 @@ fun measuredFraction(state: TaskState): Float? = (taskStatusBar(state) as? Bar.M
 private fun taskStatusBar(state: TaskState): Bar = when (state) {
     is TaskState.Checking -> if (state.kind == CheckKind.GameData) fraction(state.doneBytes, state.totalBytes) else Bar.Busy
     is TaskState.Downloading -> fraction(state.doneBytes, state.totalBytes)
-    is TaskState.Verifying -> fraction(state.doneBytes, state.totalBytes)
+    is TaskState.Verifying -> verifyingBar(state)
     is TaskState.HandingOver -> fraction(state.doneBytes, state.totalBytes)
     is TaskState.PlacingData -> fraction(state.doneBytes, state.totalBytes)
     is TaskState.Paused -> fraction(state.doneBytes, state.totalBytes)

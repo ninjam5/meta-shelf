@@ -22,6 +22,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -74,7 +75,7 @@ class TaskPhasesTest {
     /** What the server answers, by path; a path missing here is a 404. */
     private val answers = Collections.synchronizedMap(mutableMapOf<String, (RecordedRequest) -> MockResponse>())
 
-    /** Every state each task went through, in order (a collector sees each change, as it is slow to change here). */
+    /** Every state each task was set to, in order, as the manager reports it (nothing is dropped, unlike a flow collector). */
     private val seen = Collections.synchronizedList(mutableListOf<Pair<String, TaskState>>())
 
     private val installed = object : InstalledVersions {
@@ -100,6 +101,9 @@ class TaskPhasesTest {
         override fun canInstall() = true
         override suspend fun install(packageName: String, apks: List<File>, progress: InstallProgress): InstallResult =
             onInstall(packageName, apks, progress)
+
+        // These tests leave no install with Android between jobs.
+        override fun hasOpenInstall(packageName: String): Boolean? = false
     }
 
     private val facts = object : PackageFacts {
@@ -130,11 +134,8 @@ class TaskPhasesTest {
         installedListTimeoutMs = 3_000,
         retryDelayMs = retryDelayMs,
         stallAfterMs = stallAfterMs,
-    ).also { m ->
-        scope.launch(Dispatchers.Unconfined) {
-            m.tasks.collect { all -> all.forEach { (id, task) -> if (seen.lastOrNull { it.first == id }?.second != task.state) seen += id to task.state } }
-        }
-    }
+        onStateChange = { id, state -> seen += id to state },
+    )
 
     @Before
     fun setUp() {
@@ -180,7 +181,10 @@ class TaskPhasesTest {
         m.start(g)
 
         val end = finalState(m, g.id)
-        assertTrue("$end", end is TaskState.Failed && end.message.startsWith("The download kept failing"))
+        // Said plainly, with what to check, not as "Failed to connect to /127.0.0.1:port".
+        assertTrue("$end", end is TaskState.Failed && end.message.contains("could not reach the server"))
+        assertTrue("$end", (end as TaskState.Failed).message.contains("same Wi-Fi"))
+        assertFalse(end.message, end.message.contains("127.0.0.1"))
         // Each retry was shown, counting up to the last one.
         val retries = states(g.id).mapNotNull { (it as? TaskState.Downloading)?.retry?.retry }.distinct()
         assertTrue("$retries", retries.size >= 3 && retries == retries.sorted() && retries.last() == 5)
@@ -261,8 +265,8 @@ class TaskPhasesTest {
         val m = manager()
 
         m.start(first)
-        assertEquals(TaskState.Preparing(PrepStep.CheckingInstalled), m.tasks.value[first.id]!!.state)
         awaitState(m, first.id) { it is TaskState.Downloading }
+        assertEquals(TaskState.Preparing(PrepStep.CheckingInstalled), states(first.id).first())
 
         m.start(second)
         val waiting = awaitState(m, second.id) { it is TaskState.WaitingForDownload }
@@ -314,10 +318,11 @@ class TaskPhasesTest {
         m.start(g)
         awaitState(m, g.id) { it == TaskState.Finishing(FinishStep.ConfirmingInstall) }
         // Nothing on screen offers it now, but a delete from the Storage page (or a stop pressed at the
-        // last moment) must wait for the install to be recorded, not cut it off.
+        // last moment) must not cut the install off: it is refused, with the reason.
         assertFalse(m.tasks.value[g.id]!!.state.canStop)
         m.cancel(g.id)
-        runBlocking { withTimeout(10_000) { m.tasks.first { it[g.id] == null } } }
+        assertTrue(notices.pending.value.toString(), notices.pending.value.any { it.message.contains("Nothing was deleted") })
+        assertEquals(TaskState.Done, finalState(m, g.id))
         assertEquals(1L, records.find(g.packageName)?.versionCode)
     }
 
@@ -355,16 +360,23 @@ class TaskPhasesTest {
     // ---- Stop install keeps the download ----
 
     @Test
-    fun stopDuringThePromptKeepsTheDownloadReadyToInstall() {
-        val abandoned = CompletableDeferred<Unit>()
+    fun stopDuringThePromptAsksAndroidToDropItAndKeepsTheDownloadReadyToInstall() {
+        // As Android after the commit: cancelling the caller does not withdraw the session; only
+        // Android's answer ends it. This Android drops the session when asked.
+        val answer = CompletableDeferred<InstallResult>()
+        val abandoned = AtomicInteger(0)
         onInstall = { _, apks, progress ->
             val size = apks.sumOf { it.length() }
             progress.copied(size, size)
-            progress.promptShown()
-            try {
-                CompletableDeferred<InstallResult>().await()
-            } finally {
-                abandoned.complete(Unit)
+            if (!progress.mayCommit()) {
+                InstallResult.Cancelled
+            } else {
+                progress.committed {
+                    abandoned.incrementAndGet()
+                    answer.complete(InstallResult.Cancelled)
+                }
+                progress.promptShown()
+                answer.await()
             }
         }
         val g = game("stop", "Stop Game", serve("/stop.apk", "APK"))
@@ -375,9 +387,33 @@ class TaskPhasesTest {
         m.pause(g.id)
         assertTrue("stopping is shown at once", m.tasks.value[g.id]!!.stopping)
         assertEquals(TaskState.ReadyToInstall(ReadyWhy.Stopped), finalState(m, g.id))
-        runBlocking { withTimeout(5_000) { abandoned.await() } }
+        assertEquals(1, abandoned.get())
+        // Never said before Android answered: the prompt was still up while it stopped.
+        assertTrue(states(g.id).none { it == TaskState.ReadyToInstall(ReadyWhy.PromptClosed) })
         assertTrue(File(m.downloadRoot, "${g.safeId}/stop.apk").isFile)
         assertFalse(m.tasks.value[g.id]!!.stopping)
+    }
+
+    @Test
+    fun stopWhileTheAppIsStillCopiedIntoTheInstallerNeverReachesAndroid() {
+        val copying = CompletableDeferred<Unit>()
+        onInstall = { _, apks, progress ->
+            val size = apks.sumOf { it.length() }
+            progress.copied(size / 2, size)
+            copying.complete(Unit)
+            // The copy goes on until the job is stopped (each block checks for it, as the real one does).
+            awaitCancellation()
+        }
+        val g = game("copying", "Copying Game", serve("/copying.apk", "0123456789"))
+        val m = manager()
+
+        m.start(g)
+        runBlocking { withTimeout(10_000) { copying.await() } }
+        m.pause(g.id)
+
+        // Not committed yet: the job was cancelled at once, and the download is kept.
+        assertEquals(TaskState.ReadyToInstall(ReadyWhy.Stopped), finalState(m, g.id))
+        assertTrue(File(m.downloadRoot, "${g.safeId}/copying.apk").isFile)
     }
 
     // ---- B22: a stalled download is shown as waiting, not with an old speed ----

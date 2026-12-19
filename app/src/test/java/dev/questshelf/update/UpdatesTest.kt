@@ -182,12 +182,22 @@ class UpdatesTest {
     @Test
     fun thePageSaysWhatAnUpdateDoesWithoutPromises() {
         val text = UPDATES_EXPLANATION
-        for (part in listOf("in full", "skipped", "keeps a game's saves", "closes the game", "different publisher", "older", "nothing changes")) {
+        for (part in listOf("in full", "skipped", "normally keeps", "does not make a copy", "closes the game", "different publisher", "older", "stays as it is")) {
             assertTrue(part, text.contains(part))
         }
-        // Android keeps the saves; QuestShelf does not promise it on its own authority (B24).
+        // What Android normally does is said as that, not promised (B24, F32).
         assertFalse(text.contains("Your saves are kept"))
+        assertFalse(text, text.contains("Android keeps a game's saves when"))
+        // Game data for the new version may already be in place when Android refuses the app.
+        assertFalse(text, text.contains("nothing changes"))
         assertFalse(text.contains("uninstall", ignoreCase = true))
         assertTrue(INSTALLED_ELSEWHERE_NOTE.contains("same publisher signature"))
+    }
+
+    @Test
+    fun theNoteForAGameInstalledElsewherePromisesTheCheckOnlyForAnAppFile() {
+        // An entry with only game data has no file whose signature could be checked.
+        assertTrue(INSTALLED_ELSEWHERE_NOTE, INSTALLED_ELSEWHERE_NOTE.contains("includes the app file"))
+        assertFalse(INSTALLED_ELSEWHERE_NOTE, INSTALLED_ELSEWHERE_NOTE.contains("before anything is installed"))
     }
 }
