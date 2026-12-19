@@ -35,7 +35,7 @@ On first start the Library shows a short welcome card (what the app is, that it 
 until you add your own catalog address, and the one permission it needs). Pages that load, are empty or
 fail say so in plain words instead of showing a blank space.
 
-Screenshots of the screens and their states (33 of them: Library, details, Downloads, Updates, Storage,
+Screenshots of the screens and their states (34 of them: Library, details, Downloads, Updates, Storage,
 Settings, first start, loading, errors, dialogs and the activity panel) are in `docs/screenshots/`.
 
 ## Build and check
@@ -46,6 +46,16 @@ it for you.
 ```powershell
 .\scripts\verify.ps1        # unit tests, screenshot tests, debug APK and lint; ends with RESULT: OK or FAILED
 .\scripts\screenshots.ps1   # re-draw the screenshots in docs\screenshots
+```
+
+If the check fails with "not enough free space" or timeouts in the pipeline tests, look at drive C: on
+this PC: the tests' temp folders live there by default and need a few hundred MB free. Point Java's temp
+folder at the project for that run (create the folder first), without changing any test, the build or the script:
+
+```powershell
+New-Item -ItemType Directory -Force app\build\tmp-tests
+$env:JAVA_TOOL_OPTIONS = '-Djava.io.tmpdir="<project>\app\build\tmp-tests"'
+.\scripts\verify.ps1
 ```
 
 To build only the APK yourself:
@@ -107,10 +117,13 @@ updates" and, while the app is open, about every three hours.
   Without a `sha256` it goes by name and size only. A file with neither a size nor a `sha256` is downloaded again.
 - **Your saves are kept.** An update installs over the installed game the way any app update does. Android
   still asks you to confirm. Updating closes the game if it is running. QuestShelf does not back saves up.
-- **A catalog entry with game data and no app file is only used for a game QuestShelf installed itself.**
-  For a game that came from elsewhere it is not offered as an update, and pressing Download or Update
-  explains that nothing was changed; such data could replace files of a game QuestShelf cannot check it
-  against. Give the entry its APK to update that game.
+- **Game data without installing an app is only put into a game QuestShelf installed itself.** That is
+  the case for a catalog entry with game data and no app file, and for an entry whose app file is the
+  build that is already installed. For a game that came from elsewhere (or that Android says another
+  installer put there) such an entry is not offered as an update: the Updates tab lists it under "Not
+  offered as updates" with the reason, and pressing Download or Update explains that nothing was changed.
+  Such data could replace files of a game QuestShelf cannot check it against. Give the entry a newer app
+  file to update that game.
 - **Old game data is removed last,** and only data QuestShelf itself placed that the new version no longer
   lists, or an older numbered expansion file (`main.<n>...` / `patch.<n>...`) of that game. New-named game
   data is put in place before the update starts, so a cancelled or refused update leaves a working game.
