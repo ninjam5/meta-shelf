@@ -274,6 +274,59 @@ class ArchiveStoreTest {
         assertEquals("{ damaged", file.readText())
     }
 
+    // ---- a file with dropped records is never saved over unless its original was kept aside ----
+
+    /** Takes every `.unreadable` copy name, so no copy of the file can be written. */
+    private fun fillCopyNames() {
+        file.parentFile!!.mkdirs()
+        while (true) UnreadableCopies.nextFor(file)?.writeText("x") ?: break
+    }
+
+    private val lostAndOk = """{"version":1,"apps":[{"packageName":"bad name!","label":"Lost Game","versionCode":1,"archivedAt":1},""" +
+        """{"packageName":"com.ok.app","label":"Ok","versionCode":1,"archivedAt":1,"finished":true}]}"""
+
+    @Test
+    fun anArchiveFileWithADroppedRecordIsNotSavedOverWithoutACopy() {
+        fillCopyNames()
+        file.writeText(lostAndOk)
+        val store = ArchiveStore(file)
+
+        val problem = store.load().orEmpty()
+        assertTrue(problem, problem.contains("One archived game could not be read"))
+        assertTrue(problem, problem.contains("No copy of the list could be kept"))
+        // What could be read is still shown.
+        assertEquals(listOf("com.ok.app"), store.records.value.map { it.packageName })
+        assertRefused("put") { store.put(store.records.value.single().copy(label = "Ok again")) }
+        assertRefused("remove") { store.remove("com.ok.app") }
+
+        assertEquals("the original was saved over without a copy", lostAndOk, file.readText())
+        val stillSomewhere = file.parentFile!!.listFiles()!!.any { it.isFile && it.readText().contains("Lost Game") }
+        assertTrue("the dropped record was saved over without a copy", stillSomewhere)
+        assertEquals(listOf("com.ok.app"), store.records.value.map { it.packageName })
+    }
+
+    @Test
+    fun aDroppedRecordIsKeptAsideOnceACopyCanBeWrittenAndThenTheChangeGoesAhead() {
+        fillCopyNames()
+        file.writeText(lostAndOk)
+        val store = ArchiveStore(file)
+        store.load()
+        assertRefused("put") { store.put(record()) }
+
+        // Room for a copy again: the next change keeps the original first and says so, once.
+        val freed = File(file.path + ".unreadable-7").apply { delete() }
+        try {
+            store.put(record())
+            fail("the copy made by this change was not told")
+        } catch (e: IOException) {
+            assertTrue(e.message!!, e.message!!.contains("A copy of the list was kept as archived.json.unreadable-7."))
+        }
+        assertEquals(lostAndOk, freed.readText())
+        store.put(record())
+
+        assertEquals(listOf("com.ok.app", "com.deepwell.echocaverns"), packagesOnDisk())
+    }
+
     @Test
     fun iconFilesOnlyForValidNames() {
         val store = ArchiveStore(file)

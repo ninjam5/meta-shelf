@@ -62,7 +62,9 @@ private data class ArchiveFile(val version: Int = 1, val apps: List<ArchivedApp>
  * empty. Records with an invalid package name are dropped, and [load] reports that too (once:
  * the file is copied aside and saved without them). A file that exists but cannot be read (a read
  * error, or a damaged file that cannot be moved aside) is never saved over: a change reads it again
- * first and throws if that still fails. A change before the first [load] reads the file first too.
+ * first and throws if that still fails. The same holds for a file with dropped records whose copy
+ * cannot be written, except that the records that could be read are shown. A change before the
+ * first [load] reads the file first too.
  *
  * Plain blocking file work: call it from an IO thread.
  */
@@ -81,10 +83,11 @@ class ArchiveStore(
     val iconDir: File get() = File(file.parentFile, "icons")
 
     /**
-     * Whether [_records] holds what is in [file]. False before the first [load] and while the file
-     * exists but could not be read (or was damaged and could not be set aside): then nothing is
-     * saved, because a save would replace every archived game's record, the only place its name
-     * and icon are kept, with the few made since.
+     * Whether [_records] holds what is in [file] and the file may be saved over. False before the
+     * first [load], while the file exists but could not be read (or was damaged and could not be set
+     * aside), and while it holds left-out records of which no copy could be kept: then nothing is
+     * saved, because a save would replace archived games' records, the only place their names and
+     * icons are kept, for good.
      */
     private var loaded = false
 
@@ -102,9 +105,13 @@ class ArchiveStore(
             // The names go into helper commands; a file changed on disk must not smuggle anything in.
             val valid = parsed.apps.filter { PackageNames.isValid(it.packageName) }
             _records.value = valid.distinctBy { it.packageName }
-            loaded = true
             val dropped = parsed.apps.size - valid.size
-            if (dropped == 0) null else reportDropped(dropped, text)
+            if (dropped == 0) {
+                loaded = true
+                null
+            } else {
+                reportDropped(dropped, text)
+            }
         } catch (e: IOException) {
             // Not a damaged file: it may be whole and readable next time, so it is left as it is. A list
             // read earlier in this run is still what the file holds (only this store writes it) and stays.
@@ -144,9 +151,12 @@ class ArchiveStore(
 
     /**
      * Some records had a package name that fails validation and were left out, so those games
-     * would vanish from the archived list without a word. The original file ([original]) is kept
-     * aside like an unreadable one, and the list is saved without them, so the user is told once,
-     * not at every start. If the copy or the save fails, the message comes again next time.
+     * would vanish from the archived list without a word. The file may be saved over only once its
+     * original ([original]) is kept aside like an unreadable one; then [loaded] is set and the list is
+     * saved without them, so the user is told once, not at every start. If no copy can be written
+     * (every copy name taken, no space, a write error), [loaded] stays false: the records that could
+     * be read are shown, but every change reads the file again first and throws while the copy still
+     * cannot be made, so the file is left exactly as it is.
      */
     private fun reportDropped(count: Int, original: String): String {
         val what = if (count == 1) {
@@ -157,14 +167,15 @@ class ArchiveStore(
         val aside = try {
             UnreadableCopies.writeCopy(file, original)
         } catch (e: IOException) {
-            null
+            loaded = false
+            return "$what $NO_COPY"
         }
-        // Without a copy the file is left as it is, so nothing is lost; the user is told again next time.
-        if (aside == null) return what
+        loaded = true
         try {
             save(_records.value)
         } catch (e: IOException) {
-            // The list in memory is right; the file still holds the bad records, so the message repeats next time.
+            // The copy is kept and the list in memory is right; the file still holds the bad records,
+            // so the next start keeps another copy and says so again.
         }
         return "$what A copy of the list was kept as ${aside.name}."
     }
@@ -219,5 +230,8 @@ class ArchiveStore(
             "The list of archived games could not be read, so archived games are not shown for now. The file was " +
                 "left as it is, nothing is saved over it, and QuestShelf reads it again at the next start."
         const val NOT_CHANGED = "the list of archived games could not be read, so it was left unchanged"
+        const val NO_COPY =
+            "No copy of the list could be kept, so the file was left as it is. Until a copy can be kept, no game " +
+                "can be archived and no change to the list is saved; QuestShelf tries again each time."
     }
 }
