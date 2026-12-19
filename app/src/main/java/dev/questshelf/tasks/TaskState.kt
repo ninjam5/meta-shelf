@@ -154,10 +154,12 @@ sealed interface TaskState {
     data object Done : TaskState
 
     /**
-     * [blocked]: the downloaded file cannot go over what is installed (the pre-install check blocked
-     * it, or Android refused it as another publisher's or an older version), so trying the same
-     * catalog entry again fails the same way unless what is installed changes. "Update all" leaves
-     * such a task out. [kind] says whether a screen can offer something for it.
+     * [blocked]: trying the same catalog entry again fails the same way unless what is installed,
+     * the catalog entry or the server changes: the downloaded file cannot go over what is installed
+     * (the pre-install check blocked it, or Android refused it as another publisher's or an older
+     * version), its game data may not go into the installed game, or the file on the server is not
+     * the size the entry gives. "Update all" leaves such a task out. [kind] says whether a screen
+     * can offer something for it.
      */
     data class Failed(val message: String, val blocked: Boolean = false, val kind: FailureKind = FailureKind.Other) : TaskState
 

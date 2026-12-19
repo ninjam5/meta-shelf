@@ -66,8 +66,10 @@ class UpdateCenter(
         for (game in availableUpdates(catalog.catalog?.games.orEmpty(), ledger.versions)) {
             val entry = installed.getValue(game.packageName)
             val record = records.find(game.packageName)
-            // Game data without an app file, for a game QuestShelf did not install: the job would refuse it.
-            dataOnlyRefusal(game, entry.versionCode, record)?.let { reason ->
+            val installer = packageFacts.installerOf(game.packageName)
+            val otherInstaller = installedByAnother(installer, ownPackage)
+            // Game data the job would refuse to put on the headset: the same rule the job uses.
+            gameDataRefusal(game, entry.versionCode, needsApkStep(game, entry.versionCode), record, otherInstaller)?.let { reason ->
                 notOffered += NotOfferedUpdate(game, reason)
                 continue
             }
@@ -81,8 +83,8 @@ class UpdateCenter(
                 game = game,
                 installedVersionCode = entry.versionCode,
                 installedVersionName = entry.versionName,
-                plan = planUpdate(game, entry.versionCode, record, folder),
-                installedByAnotherApp = packageFacts.installerOf(game.packageName) != ownPackage,
+                plan = planUpdate(game, entry.versionCode, record, folder, otherInstaller = otherInstaller),
+                installedByAnotherApp = installer != ownPackage,
             )
         }
         return UpdatesState(

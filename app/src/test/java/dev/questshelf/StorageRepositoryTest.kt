@@ -55,6 +55,9 @@ class StorageRepositoryTest {
             writeText("game data")
         }
 
+    /** Packages a QuestShelf job is working on right now. */
+    private val inUse = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
     private fun repository(installed: Map<String, Long>, deletesFail: Boolean = false): StorageRepository {
         sentinel.parentFile!!.mkdirs()
         sentinel.writeText("other data")
@@ -72,8 +75,28 @@ class StorageRepositoryTest {
             installedApps = inventory,
             obbInstaller = ObbInstaller(obbRoot = { obbRoot }),
             downloadRoot = { File(temp.root, "downloads") },
+            gameJobs = { it in inUse },
             deleteTree = { dir -> if (deletesFail) false else dir.deleteRecursively() },
         )
+    }
+
+    // ---- S5: a first install placing its data is not "leftover" before the next scan ----
+
+    @Test
+    fun refusesWhileAJobOfThatGameRunsOrJustFinished() {
+        // Android installed it, its data is being placed, and no scan has listed it yet.
+        val repo = repository(installed = mapOf("com.example.other" to 1L))
+        val data = leftover("com.example.new")
+        inUse += "com.example.new"
+
+        val refusal = expectRefusal { repo.deleteLeftover("com.example.new") }
+
+        assertTrue(data.isFile)
+        assertTrue(refusal.message.orEmpty(), refusal.message.orEmpty().contains("nothing was deleted"))
+        // Once the job is over and a scan shows the package gone, it is leftover again.
+        inUse -= "com.example.new"
+        runBlocking { repo.deleteLeftover("com.example.new") }
+        assertFalse(data.parentFile!!.exists())
     }
 
     private fun expectRefusal(action: suspend () -> Unit): IOException {
@@ -169,6 +192,7 @@ class StorageRepositoryTest {
             installedApps = inventory,
             obbInstaller = ObbInstaller(obbRoot = { obbRoot }),
             downloadRoot = { File(temp.root, "downloads") },
+            gameJobs = { false },
         )
         repo.refresh()
         val first = runBlocking { withTimeout(5_000) { repo.snapshot.first { it != null } } }!!

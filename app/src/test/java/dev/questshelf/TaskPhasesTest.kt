@@ -190,6 +190,26 @@ class TaskPhasesTest {
         assertTrue("$retries", retries.size >= 3 && retries == retries.sorted() && retries.last() == 5)
     }
 
+    // ---- E3: a file of another size on the server is refused for this catalog entry ----
+
+    @Test
+    fun aServerFileOfAnotherSizeEndsBlockedForThisEntryWithoutRetrying() {
+        // The catalog says 9 bytes; the server's file is 5.
+        answers["/wrong.apk"] = { MockResponse().setBody("12345") }
+        val apk = RemoteFile(url = server.url("/wrong.apk").toString(), name = "wrong.apk", size = 9)
+        val g = game("wrong", "Wrong Game", apk)
+        val m = manager(retryDelayMs = 5)
+
+        m.start(g)
+
+        val end = finalState(m, g.id)
+        assertTrue("$end", end is TaskState.Failed && end.blocked)
+        assertTrue((end as TaskState.Failed).message, end.message.contains("does not match the catalog"))
+        // Refused at once, never retried.
+        assertTrue(states(g.id).toString(), states(g.id).none { (it as? TaskState.Downloading)?.retry != null })
+        assertEquals(1, states(g.id).count { it is TaskState.Failed })
+    }
+
     // ---- B2: the bar does not jump back while it retries ----
 
     @Test

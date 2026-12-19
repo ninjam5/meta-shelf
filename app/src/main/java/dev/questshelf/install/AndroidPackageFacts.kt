@@ -51,7 +51,12 @@ class AndroidPackageFacts(private val context: Context) : PackageFacts {
         } catch (e: RuntimeException) {
             return null
         }
-        return InstalledFacts(PackageInfoCompat.getLongVersionCode(info), signingOf(info))
+        return InstalledFacts(
+            versionCode = PackageInfoCompat.getLongVersionCode(info),
+            signing = signingOf(info),
+            // 0 means the package manager did not say.
+            updatedAt = info.lastUpdateTime.takeIf { it > 0 },
+        )
     }
 
     override fun installerOf(packageName: String): String? = try {

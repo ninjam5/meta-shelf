@@ -210,6 +210,7 @@ class InstalledAppsTest {
         installedApps = inventory,
         obbInstaller = ObbInstaller(obbRoot = { obbRoot }),
         downloadRoot = { File(temp.root, "downloads") },
+        gameJobs = { false },
     )
 
     @Test

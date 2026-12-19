@@ -1,6 +1,7 @@
 package dev.questshelf.tasks
 
 import dev.questshelf.install.InstallResult
+import dev.questshelf.update.InstalledNow
 import dev.questshelf.update.olderVersionText
 
 /**
@@ -73,3 +74,24 @@ fun isRefusedForGood(failure: InstallResult.Failure, facts: InstallFacts = Insta
 }
 
 private fun isOlder(newVersion: Long?, than: Long): Boolean = newVersion != null && newVersion in 1 until than
+
+/**
+ * What a job says when what is installed of [title] changed between deciding what to do
+ * ([before]) and installing ([now]), for example while it waited for another game's install: it
+ * stopped before placing, installing or removing anything. Never suggests uninstalling.
+ */
+fun installedChangedText(title: String, before: InstalledNow, now: InstalledNow): String {
+    fun what(state: InstalledNow) = when (state) {
+        is InstalledNow.Version -> "build ${state.code}"
+        InstalledNow.NotInstalled -> "not installed"
+        InstalledNow.Unknown -> "not known"
+    }
+    val untouched = if (before is InstalledNow.Version || now is InstalledNow.Version) {
+        " The installed game and its saves are untouched."
+    } else {
+        ""
+    }
+    return "$title changed on the headset while QuestShelf waited to install it, so nothing was installed or changed. " +
+        "It was ${what(before)} when QuestShelf decided what to do, and it is ${what(now)} now.$untouched Press Try " +
+        "again to start from what is installed now."
+}

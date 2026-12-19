@@ -7,8 +7,11 @@ import dev.questshelf.download.FileDownloader
 import dev.questshelf.install.AppInstaller
 import dev.questshelf.install.InstallProgress
 import dev.questshelf.install.InstallResult
+import dev.questshelf.install.InstalledApp
+import dev.questshelf.install.InstalledLedger
 import dev.questshelf.install.InstalledVersions
 import dev.questshelf.install.ObbInstaller
+import dev.questshelf.storage.StorageRepository
 import dev.questshelf.tasks.FailureKind
 import dev.questshelf.tasks.FinishStep
 import dev.questshelf.tasks.GameTask
@@ -120,6 +123,16 @@ class PipelineSafetyTest {
 
     private val installed = FakeVersions()
 
+    /**
+     * When Android last installed or updated each package (`PackageInfo.lastUpdateTime`). Version 10
+     * was installed long before any file of a test was written.
+     */
+    private val updatedAt = ConcurrentHashMap<String, Long>(mapOf(pkg to 1_000L))
+
+    /** The installer Android names for every package; QuestShelf unless a test says otherwise. */
+    @Volatile
+    private var installerName: String? = null
+
     /** The version each package's new APK installs as (what the downloaded file says about itself). */
     private val newVersion = ConcurrentHashMap<String, Long>()
 
@@ -149,6 +162,10 @@ class PipelineSafetyTest {
         @Volatile
         var honoursAbandon = false
 
+        /** Runs after the session is committed and before QuestShelf is told how to ask Android to drop it. */
+        @Volatile
+        var betweenCommitAndAbandonHandle: (() -> Unit)? = null
+
         override suspend fun install(packageName: String, apks: List<File>, progress: InstallProgress): InstallResult {
             val size = apks.sumOf { it.length() }
             progress.copied(size, size)
@@ -157,6 +174,7 @@ class PipelineSafetyTest {
             val answer = CompletableDeferred<Boolean>()
             open[packageName] = answer
             handedOver += packageName
+            betweenCommitAndAbandonHandle?.invoke()
             progress.committed {
                 abandonRequests.update { it + 1 }
                 if (honoursAbandon) open.remove(packageName)?.complete(false)
@@ -168,8 +186,14 @@ class PipelineSafetyTest {
 
         override fun hasOpenInstall(packageName: String): Boolean? = open.containsKey(packageName)
 
+        /** The user closes the prompt: Android drops the install, nothing changes. */
+        fun decline(packageName: String = pkg) {
+            open.remove(packageName)!!.complete(false)
+        }
+
         /** The user confirms the prompt (or a silent update completes): the app is installed, whoever still listens. */
         fun confirm(packageName: String = pkg) {
+            updatedAt[packageName] = System.currentTimeMillis()
             installed.actual = installed.actual + (packageName to (newVersion[packageName] ?: 1L))
             open.remove(packageName)!!.complete(true)
         }
@@ -193,9 +217,9 @@ class PipelineSafetyTest {
         }
 
         override fun installed(packageName: String): InstalledFacts? =
-            installed.actual[packageName]?.let { InstalledFacts(it, SigningFacts(setOf("aaaa"), setOf("aaaa"))) }
+            installed.actual[packageName]?.let { InstalledFacts(it, SigningFacts(setOf("aaaa"), setOf("aaaa")), updatedAt[packageName]) }
 
-        override fun installerOf(packageName: String): String? = app.packageName
+        override fun installerOf(packageName: String): String? = installerName ?: app.packageName
         override fun isInstalled(packageName: String): Boolean? = packageName in installed.actual
     }
 
@@ -249,6 +273,13 @@ class PipelineSafetyTest {
     @Volatile
     private var onScreen = true
 
+    /** While set, the next folder delete waits for it (a large download being deleted); [deleteStarted] says it began. */
+    @Volatile
+    private var holdDelete: CountDownLatch? = null
+
+    @Volatile
+    private var deleteStarted: CountDownLatch? = null
+
     private fun newManager(scope: CoroutineScope) = GameTaskManager(
         context = app,
         scope = scope,
@@ -263,6 +294,11 @@ class PipelineSafetyTest {
         packageFacts = facts,
         deleteTree = { dir ->
             recordWhenFolderDeleted += records.find(pkg)
+            holdDelete?.let { hold ->
+                holdDelete = null
+                deleteStarted?.countDown()
+                hold.await(30, TimeUnit.SECONDS)
+            }
             dir.deleteRecursively()
         },
         hash = { file, progress -> checkHash(file, progress) },
@@ -861,5 +897,368 @@ class PipelineSafetyTest {
         m.pause(g.id)
 
         assertEquals(TaskState.ReadyToInstall(ReadyWhy.Downloaded), finalState(g.id))
+    }
+
+    // ---- M2: a job that installs no APK touches only the data of a game QuestShelf installed ----
+
+    @Test
+    fun anEntryWhoseAppStepIsSkippedCannotReplaceTheDataOfAGameQuestShelfDidNotInstall() {
+        // Version 10 is installed by another app, with its own data; QuestShelf has no record. A
+        // download of the catalog's build 10 sits ready; the user presses Install.
+        installerName = "com.oculus.store"
+        File(obbDir, main10).apply { parentFile!!.mkdirs(); writeText("the store game's own data") }
+        val entry = game(10, apks = listOf(serve("/beat.apk", "APK 10")), obbs = listOf(serve("/$main10", "catalog data, other build")))
+
+        m.start(entry)
+        val end = finalState(entry.id)
+
+        assertEquals("the store game's own data", File(obbDir, main10).readText())
+        assertTrue("$end", end is TaskState.Failed && end.blocked)
+        val message = (end as TaskState.Failed).message
+        assertTrue(message, message.startsWith("Beat Game build 10 is already installed, and QuestShelf did not install it, so nothing was changed."))
+        assertFalse(message, message.contains("uninstall", ignoreCase = true))
+        assertTrue("touched the headset: $events", events.isEmpty())
+        assertTrue(android.handedOver.isEmpty())
+        assertTrue("downloaded anyway: $requested", requested.isEmpty())
+    }
+
+    @Test
+    fun aRecordOfTheSameVersionDoesNotCountWhenAndroidSaysAnotherAppInstalledIt() {
+        // QuestShelf installed version 10 once, but the game was installed again from the store since
+        // (same version, while QuestShelf was not running): Android names the store as the installer.
+        placedEarlier(main10, "old main data")
+        installerName = "com.oculus.store"
+        val entry = game(10, apks = listOf(serve("/beat.apk", "APK 10")), obbs = listOf(serve("/$main10", "other main data!")))
+
+        m.start(entry)
+        val end = finalState(entry.id)
+
+        assertTrue("$end", end is TaskState.Failed && end.blocked)
+        assertEquals("old main data", File(obbDir, main10).readText())
+        assertTrue(events.isEmpty())
+        assertTrue(requested.isEmpty())
+    }
+
+    @Test
+    fun aJobWithoutAnApkStepStillPutsDataIntoAGameQuestShelfInstalled() {
+        // A retry after QuestShelf installed build 10 but its game data did not go in.
+        placedEarlier(main10, "old main data")
+        val entry = game(10, apks = listOf(serve("/beat.apk", "APK 10")), obbs = listOf(serve("/$main10", "fixed main data")))
+
+        m.start(entry)
+
+        assertEquals(TaskState.Done, finalState(entry.id))
+        assertEquals("fixed main data", File(obbDir, main10).readText())
+        assertTrue("the APK was installed again", android.handedOver.isEmpty())
+    }
+
+    // ---- M1: what is installed changed while the job waited for the install lock ----
+
+    @Test
+    fun aJobWithoutAnApkForAGameQuestShelfDidNotInstallIsRefusedBeforeItWaitsForAnotherInstall() {
+        android.answerAtOnce = false
+        newVersion["com.example.first"] = 1
+        File(obbDir, main10).apply { parentFile!!.mkdirs(); writeText("store data v10") }
+        val first = game(1, apks = listOf(serve("/first.apk", "FIRST")), id = "first", packageName = "com.example.first")
+        val entry = game(10, apks = listOf(serve("/beat.apk", "APK 10")), obbs = listOf(serve("/$main10", "store data v10")))
+
+        m.start(first)
+        task(first.id) { it?.state == TaskState.Installing }
+        m.start(entry)
+        val end = finalState(entry.id)
+        // The store updates the game to version 11 and adds its new main file; the other install ends.
+        File(obbDir, main11).writeText("store data v11")
+        installed.actual = installed.actual + (pkg to 11L)
+        android.confirm("com.example.first")
+        assertEquals(TaskState.Done, finalState(first.id))
+
+        assertTrue("$end", end is TaskState.Failed && end.blocked)
+        assertTrue("the store version's data was deleted (events: $events)", File(obbDir, main11).isFile)
+        assertEquals("store data v10", File(obbDir, main10).readText())
+    }
+
+    @Test
+    fun aVersionChangeWhileWaitingForTheInstallLockStopsAJobWithoutAnApkAndDeletesNothing() {
+        android.answerAtOnce = false
+        newVersion["com.example.first"] = 1
+        // QuestShelf installed version 10 and its data, so a job without an APK may go ahead.
+        placedEarlier(main10, "store data v10")
+        val first = game(1, apks = listOf(serve("/first.apk", "FIRST")), id = "first", packageName = "com.example.first")
+        val entry = game(10, apks = listOf(serve("/beat.apk", "APK 10")), obbs = listOf(serve("/$main10", "store data v10")))
+
+        m.start(first)
+        task(first.id) { it?.state == TaskState.Installing }
+        m.start(entry)
+        task(entry.id) { it?.state is TaskState.WaitingForInstall }
+
+        // Meanwhile the store updates the game to version 11 and adds its new main file.
+        File(obbDir, main11).writeText("store data v11")
+        installed.actual = installed.actual + (pkg to 11L)
+        android.confirm("com.example.first")
+
+        val end = finalState(entry.id)
+        assertTrue("the store version's data was deleted by a job that installed no APK (end: $end, events: $events)", File(obbDir, main11).isFile)
+        assertTrue("$end", end is TaskState.Failed && end.message.contains("changed on the headset"))
+        assertFalse("Try again must work", (end as TaskState.Failed).blocked)
+        assertEquals("store data v10", File(obbDir, main10).readText())
+        assertTrue(events.toString(), events.none { it.contains(pkg) })
+        assertEquals(listOf("com.example.first"), android.handedOver.toList())
+    }
+
+    @Test
+    fun aVersionChangeWhileWaitingForTheInstallLockStopsAnUpdateBeforeItsAppIsHandedOver() {
+        android.answerAtOnce = false
+        newVersion["com.example.first"] = 1
+        placedEarlier(main10, "old main data")
+        val first = game(1, apks = listOf(serve("/first.apk", "FIRST")), id = "first", packageName = "com.example.first")
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+
+        m.start(first)
+        task(first.id) { it?.state == TaskState.Installing }
+        m.start(v11)
+        task(v11.id) { it?.state is TaskState.WaitingForInstall }
+        // The store installs version 12 meanwhile.
+        installed.actual = installed.actual + (pkg to 12L)
+        android.confirm("com.example.first")
+
+        val end = finalState(v11.id)
+        assertTrue("$end", end is TaskState.Failed && end.message.contains("changed on the headset"))
+        assertEquals("handed over on a stale check", listOf("com.example.first"), android.handedOver.toList())
+        assertFalse(File(obbDir, main11).exists())
+        assertEquals("old main data", File(obbDir, main10).readText())
+        assertEquals(12L, installed.actual[pkg])
+    }
+
+    // ---- S3: the same version code does not prove the update never went in ----
+
+    @Test
+    fun afterARestartDataOfAnInstallAndroidAcceptedWithTheSameVersionCodeIsKept() {
+        val file = File(obbDir, main10).apply { parentFile!!.mkdirs(); writeText("old main data") }
+        records.update(pkg) { it.copy(versionCode = 10, placed = listOf(RecordedFile(main10, file.length(), sha("old main data"), file.lastModified()))) }
+        android.answerAtOnce = false
+        newVersion[pkg] = 10
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK")), obbs = listOf(serve("/$main11", "new main data")))
+        // The APK cannot be read on the headset; the catalog says 11, the APK really is 10.
+        games.remove(v11.safeId)
+
+        m.start(v11)
+        task(v11.id) { it?.state == TaskState.Installing }
+        assertTrue(File(obbDir, main11).isFile)
+        // QuestShelf is closed with the prompt open; the user confirms it later.
+        scope.cancel()
+        val restarted = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val again = newManager(restarted)
+            android.confirm()
+            runBlocking { again.restore(listOf(v11)).join() }
+            runBlocking { again.deleteDownloadFolder(v11.safeId) }
+            assertTrue("the accepted install's data was deleted (events: $events)", File(obbDir, main11).isFile)
+            assertEquals("new main data", File(obbDir, main11).readText())
+            val record = records.find(pkg)!!
+            assertTrue(record.pending.isEmpty())
+            assertTrue(record.placed.any { it.name == main11 })
+        } finally {
+            restarted.cancel()
+        }
+    }
+
+    @Test
+    fun afterARestartDataOfAnUpdateThatNeverWentInIsStillRemoved() {
+        placedEarlier(main10, "old main data")
+        android.answerAtOnce = false
+        newVersion[pkg] = 10
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK")), obbs = listOf(serve("/$main11", "new main data")))
+        games.remove(v11.safeId)
+
+        m.start(v11)
+        task(v11.id) { it?.state == TaskState.Installing }
+        scope.cancel()
+        val restarted = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val again = newManager(restarted)
+            // The user closes the old prompt: Android never installed anything.
+            android.decline()
+            runBlocking { again.restore(listOf(v11)).join() }
+            runBlocking { again.deleteDownloadFolder(v11.safeId) }
+            assertFalse(File(obbDir, main11).exists())
+            assertEquals("old main data", File(obbDir, main10).readText())
+            assertTrue(records.find(pkg)!!.pending.isEmpty())
+        } finally {
+            restarted.cancel()
+        }
+    }
+
+    // ---- adoptPending: data placed before the app is the installed app's once Android took it ----
+
+    @Test
+    fun dataPlacedBeforeTheAppIsTheInstalledGamesOnceAndroidAcceptsItEvenIfTheJobFailsAfterwards() {
+        placedEarlier(main10, "old main data")
+        placedEarlier("levels.pak", "old levels")
+        // The APK cannot be read; the catalog says 11, the APK really is 10: the new-named data goes in
+        // first, as pending, and the version code will not show that the update went in.
+        newVersion[pkg] = 10
+        failPlacing = "levels.pak"
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK")), obbs = listOf(serve("/$main11", "new main data"), serve("/levels.pak", "new levels")))
+        games.remove(v11.safeId)
+
+        m.start(v11)
+        assertTrue(finalState(v11.id) is TaskState.Failed)
+        assertEquals(listOf("com.beat.game"), android.handedOver.toList())
+
+        val record = records.find(pkg)!!
+        assertTrue("still pending after Android accepted the app: ${record.pending}", record.pending.isEmpty())
+        assertTrue(record.placed.any { it.name == main11 })
+
+        m.cancel(v11.id)
+        task(v11.id) { it == null }
+        assertEquals("new main data", File(obbDir, main11).readText())
+        assertEquals("old levels", File(obbDir, "levels.pak").readText())
+    }
+
+    // ---- S1: progress counts against the content being downloaded now ----
+
+    @Test
+    fun aDownloadThatProgressesOnEveryAttemptAfterItStartedOverFinishes() {
+        newVersion["com.example.slow"] = 1
+        val attempts = AtomicInteger()
+        val manager = managerWithFetch { file, dest, _, _, onProgress ->
+            val n = attempts.incrementAndGet()
+            val part = File(dest.path + ".part")
+            if (n == 1) part.delete() // the downloader started the file over
+            val start = part.takeIf { it.isFile }?.length() ?: 0L
+            val end = minOf(start + 100, file.size)
+            part.appendText("x".repeat((end - start).toInt()))
+            onProgress(start, file.size)
+            onProgress(end, file.size)
+            if (end < file.size) throw IOException("connection dropped")
+            part.renameTo(dest)
+        }
+        val g = Game(id = "slow", title = "Slow Game", packageName = "com.example.slow", versionCode = 1, apks = listOf(RemoteFile(url = server.url("/slow.apk").toString(), name = "slow.apk", size = 1_000)))
+            .also { games[it.safeId] = it }
+        val dir = File(manager.downloadRoot, g.safeId).apply { mkdirs() }
+        File(dir, "slow.apk.part").writeText("y".repeat(900))
+        File(dir, DownloadFolderRecord.FILE_NAME).writeText(DownloadFolderRecord.encode(DownloadFolderRecord.recordFor(g)))
+
+        manager.start(g)
+
+        val end = runBlocking { withTimeout(20_000) { manager.tasks.first { it[g.id]?.state?.isBusy == false } } }[g.id]!!.state
+        assertEquals("gave up after ${attempts.get()} attempts that each got further", TaskState.Done, end)
+    }
+
+    @Test
+    fun aServerThatStartsOverEveryOtherAttemptStillRunsOutOfRetries() {
+        val attempts = AtomicInteger()
+        val manager = managerWithFetch { file, dest, _, _, onProgress ->
+            val n = attempts.incrementAndGet()
+            val part = File(dest.path + ".part")
+            // Odd attempts start the file over; even ones resume and get a little further. It never finishes.
+            if (n % 2 == 1) part.delete()
+            val start = part.takeIf { it.isFile }?.length() ?: 0L
+            part.appendText("x".repeat(100))
+            onProgress(start, file.size)
+            onProgress(start + 100, file.size)
+            throw IOException("connection dropped")
+        }
+        val g = game(1, apks = listOf(RemoteFile(url = server.url("/flip.apk").toString(), name = "flip.apk", size = 1_000)), id = "flip", packageName = "com.example.flip")
+        val dir = File(manager.downloadRoot, g.safeId).apply { mkdirs() }
+        File(dir, "flip.apk.part").writeText("y".repeat(500))
+        File(dir, DownloadFolderRecord.FILE_NAME).writeText(DownloadFolderRecord.encode(DownloadFolderRecord.recordFor(g)))
+
+        manager.start(g)
+
+        val end = runBlocking { withTimeout(20_000) { manager.tasks.first { it[g.id]?.state?.isBusy == false } } }[g.id]!!.state
+        assertTrue("$end", end is TaskState.Failed)
+        assertTrue("${attempts.get()} attempts", attempts.get() <= 2 * (GameTaskManager.MAX_RETRIES + 1))
+    }
+
+    // ---- S2: a catalog change never deletes the folder of a job that is starting ----
+
+    @Test
+    fun installPressedWhileACatalogChangeDeletesTheDownloadDoesNotStartAJobOnIt() {
+        newVersion[pkg] = 11
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+        downloaded(v11, mapOf("beat.apk" to "APK 11", main11 to "new main data"))
+        runBlocking { m.restore(listOf(v11)).join() }
+        assertEquals(TaskState.ReadyToInstall(ReadyWhy.Downloaded), m.tasks.value[v11.id]?.state)
+
+        // The catalog now lists version 12; deleting the old download takes a while.
+        val started = CountDownLatch(1)
+        deleteStarted = started
+        val hold = CountDownLatch(1)
+        holdDelete = hold
+        val v12 = game(12, apks = listOf(serve("/v12/beat.apk", "APK 12")))
+        val restoring = m.restore(listOf(v12))
+        assertTrue(started.await(10, TimeUnit.SECONDS))
+
+        // The user presses Install on the old download right then.
+        m.start(v11)
+        hold.countDown()
+        runBlocking { withTimeout(10_000) { restoring.join() } }
+
+        assertTrue("a job started on a folder being deleted: ${states(v11.id)}", states(v11.id).none { it is TaskState.Preparing })
+        assertEquals(null, m.tasks.value[v11.id])
+        assertTrue(android.handedOver.isEmpty())
+        assertTrue("downloaded the old version again: $requested", requested.isEmpty())
+        assertFalse(File(m.downloadRoot, v11.safeId).exists())
+    }
+
+    // ---- S5: the Storage page cannot delete the data of a game being installed as "leftover" ----
+
+    @Test
+    fun leftoverDataOfAGameWhoseFirstInstallIsPlacingItsDataCannotBeDeleted() {
+        installed.actual = mapOf("android" to 34L)
+        installed.visible.value = installed.actual
+        newVersion[pkg] = 1
+        val first = game(1, apks = listOf(serve("/beat.apk", "APK 1")), obbs = listOf(serve("/main.1.$pkg.obb", "data one"), serve("/extra.pak", "extra data")))
+        val gate = CountDownLatch(1)
+        holdPlacing = gate
+        // The Storage page's view: a scan of this run that does not list the game yet.
+        val inventory = object : AppInventory {
+            override val versions: StateFlow<Map<String, Long>> = MutableStateFlow(mapOf("android" to 34L))
+            override val apps: StateFlow<List<InstalledApp>> = MutableStateFlow(emptyList())
+            override val ledger: StateFlow<InstalledLedger> = MutableStateFlow(InstalledLedger())
+            override fun refresh() = Unit
+            override fun launch(packageName: String) = false
+        }
+        val storage = StorageRepository(app, scope, inventory, obbInstaller, downloadRoot = { m.downloadRoot }, gameJobs = m)
+        try {
+            m.start(first)
+            task(first.id) { it?.state is TaskState.PlacingData }
+
+            val refused = runCatching { runBlocking { storage.deleteLeftover(pkg) } }.exceptionOrNull()
+
+            assertTrue("$refused", refused is IOException && refused.message.orEmpty().contains("nothing was deleted"))
+        } finally {
+            gate.countDown()
+        }
+        assertEquals(TaskState.Done, finalState(first.id))
+        assertEquals("data one", File(obbDir, "main.1.$pkg.obb").readText())
+        assertEquals("extra data", File(obbDir, "extra.pak").readText())
+    }
+
+    // ---- a stop that lands between the commit and the way to drop the install ----
+
+    @Test
+    fun aStopBetweenTheCommitAndTheAbandonHandleStillAsksAndroidToDropTheInstall() {
+        android.answerAtOnce = false
+        android.honoursAbandon = true
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")))
+        val committed = CountDownLatch(1)
+        val go = CountDownLatch(1)
+        android.betweenCommitAndAbandonHandle = {
+            committed.countDown()
+            go.await(10, TimeUnit.SECONDS)
+        }
+
+        m.start(v11)
+        assertTrue(committed.await(10, TimeUnit.SECONDS))
+        // Stop now: the job is past its point of no return, and QuestShelf has no way yet to ask Android.
+        m.pause(v11.id)
+        task(v11.id) { it?.stopping == true }
+        go.countDown()
+
+        assertEquals(TaskState.ReadyToInstall(ReadyWhy.Stopped), finalState(v11.id))
+        assertEquals("Android was not asked to drop the install", 1, android.abandonRequests.value)
+        assertEquals(10L, installed.actual[pkg])
     }
 }

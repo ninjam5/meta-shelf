@@ -25,7 +25,7 @@ data class PendingOutcome(
     val delete: List<String>,
     /** Abandoned entries resolved now (deleted, adopted or let go); their pending entries are removed. */
     val resolved: List<PendingUpdate>,
-    /** Files adopted as [InstallRecord.placed]: the installed version changed since they were placed. */
+    /** Files adopted as [InstallRecord.placed]: the package was installed or updated since they were placed. */
     val promoted: List<RecordedFile>,
     /** Abandoned entries kept as they are, because it could not be told safely what to do. */
     val kept: List<PendingUpdate>,
@@ -58,21 +58,26 @@ data class PendingOutcome(
  * selects (the user deleted the download or cancelled, or the catalog entry changed).
  *
  * The installed game's own data is never touched. A file is deleted only if all of these hold:
- * - the installed version is known from a successful scan of this run ([freshScan]) and is still
- *   the one that was installed when the file was placed ([PendingUpdate.installedVersion]), or the
- *   package is not installed at all: the update never went in, and that version ran without the file;
+ * - the update never went in: the package is not installed at all, or the installed version is
+ *   known from a successful scan of this run ([freshScan]), is still the one that was installed
+ *   when the file was placed ([PendingUpdate.installedVersion]), and Android says it was last
+ *   installed or updated ([installedUpdatedAt]) before the update's files were written (the
+ *   earliest recorded modified time of the entry's files, which is no later than when they were
+ *   placed). A version code alone cannot tell: an APK of the same version code may have gone in;
  * - the file is on disk with exactly the size and modified time recorded when it was placed (so it
  *   is that file, not one written since by the game or anything else);
  * - its name is a single plain file name and is not among the files the record says belong to the
  *   installed version ([InstallRecord.placed], [InstallRecord.checked]) or to another pending update.
  *
  * Otherwise:
- * - installed version not known ([InstalledNow.Unknown]), or known only from asking Android about
- *   the one package ([freshScan] false) while it says the update never went in: nothing is decided,
- *   the entry is [PendingOutcome.kept];
- * - the installed version changed since the files were placed (the update went in after all, or
- *   something else was installed): nothing is deleted; files still as placed are adopted as
- *   [InstallRecord.placed], like any game data QuestShelf placed for an installed version;
+ * - installed version not known ([InstalledNow.Unknown]), known only from asking Android about the
+ *   one package ([freshScan] false), or the same version with no time from Android
+ *   ([installedUpdatedAt] null) or no recorded time for the files: nothing is decided, the entry
+ *   is [PendingOutcome.kept];
+ * - the installed version changed since the files were placed, or the same version was installed
+ *   or updated after they were written (the update went in after all, or something else was
+ *   installed): nothing is deleted; files still as placed are adopted as [InstallRecord.placed],
+ *   like any game data QuestShelf placed for an installed version;
  * - a file that is gone, changed, or has a name listed above: no longer tracked, left as it is.
  */
 fun resolveAbandoned(
@@ -81,6 +86,7 @@ fun resolveAbandoned(
     installed: InstalledNow,
     freshScan: Boolean,
     disk: List<DiskFile>,
+    installedUpdatedAt: Long?,
 ): PendingOutcome {
     val chosen = record.pending.filter(abandoned)
     val onDisk = disk.associateBy { it.name.lowercase() }
@@ -98,15 +104,21 @@ fun resolveAbandoned(
     val resolved = mutableListOf<PendingUpdate>()
     val kept = mutableListOf<PendingUpdate>()
     for (item in chosen) {
-        val neverWentIn = installed == InstalledNow.NotInstalled ||
-            (installed is InstalledNow.Version && installed.code == item.installedVersion)
+        val sameVersion = installed is InstalledNow.Version && installed.code == item.installedVersion
+        // No later than the moment the files were placed (a move keeps the time they were written).
+        val writtenAt = item.files.map { it.modifiedAt }.filter { it > 0 }.minOrNull()
+        val installedSince = sameVersion && installedUpdatedAt != null && writtenAt != null && installedUpdatedAt >= writtenAt
+        val wentIn = (installed is InstalledNow.Version && !sameVersion) || installedSince
         when {
             installed == InstalledNow.Unknown -> kept += item
-            !neverWentIn -> {
+            wentIn -> {
                 promoted += item.files.filter { asPlaced(it) && it.name.lowercase() !in protectedNames }
                 resolved += item
             }
             !freshScan -> kept += item
+            // Same version, and Android did not say when it was installed: cannot tell. (Files with no
+            // recorded time are never deleted anyway, below.)
+            sameVersion && installedUpdatedAt == null && writtenAt != null -> kept += item
             else -> {
                 val removable = item.files.filter {
                     SafePaths.isSingleSegment(it.name) && it.name.lowercase() !in protectedNames && asPlaced(it)

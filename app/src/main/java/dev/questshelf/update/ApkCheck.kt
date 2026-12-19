@@ -14,8 +14,11 @@ data class SigningFacts(val current: Set<String>, val history: Set<String>)
 /** What the downloaded APK says about itself. */
 data class ApkFacts(val packageName: String, val versionCode: Long, val signing: SigningFacts?)
 
-/** The installed copy of a package. */
-data class InstalledFacts(val versionCode: Long, val signing: SigningFacts?)
+/**
+ * The installed copy of a package. [updatedAt] is when Android last installed or updated it
+ * (`PackageInfo.lastUpdateTime`, wall-clock milliseconds); null if it did not say.
+ */
+data class InstalledFacts(val versionCode: Long, val signing: SigningFacts?, val updatedAt: Long? = null)
 
 /** Reads package facts from Android. Blocking; call from an IO thread. */
 interface PackageFacts {
