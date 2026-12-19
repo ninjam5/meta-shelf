@@ -17,8 +17,13 @@ sealed interface HelperState {
 
     data object Connecting : HelperState
 
-    /** The headset is showing "Allow USB debugging?" and waits for the user to answer it. */
-    data object WaitingForApproval : HelperState
+    /**
+     * The headset is showing "Allow USB debugging?" and waits for the user to answer it. [sinceMs]
+     * is when this connection attempt began (wall clock, ms since 1970): the headset's wait, and
+     * [APPROVAL_WINDOW_MS], run from then. The Settings page counts down from it, so the countdown
+     * does not start again when the page is opened again.
+     */
+    data class WaitingForApproval(val sinceMs: Long) : HelperState
 
     /** Connected, and checked to be running as the shell user. */
     data object Connected : HelperState

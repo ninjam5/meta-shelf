@@ -16,6 +16,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import dev.questshelf.NoticeKind
 import dev.questshelf.archive.ArchiveResult
 import dev.questshelf.archive.ArchivedApp
 import dev.questshelf.archive.Check
@@ -141,6 +142,25 @@ class ArchiveUiTest {
 
         waitForText("Echo Caverns is archived. Its saves are kept on the headset.")
         assertTrue(world.calls.contains("archive(com.deepwell.echocaverns)"))
+        // A success looks like one (not a warning), and is never joked about (rule 18).
+        val notice = world.notices.pending.value.single()
+        assertEquals(NoticeKind.Success, notice.kind)
+        assertEquals(null, notice.cheer)
+    }
+
+    @Test
+    fun anArchiveThatRemovedTheAppButCouldNotCheckIsAProblem() {
+        val world = storageWorld(
+            helper = HelperState.Connected,
+            archive = { ArchiveResult.Unverified("Echo Caverns was removed, but QuestShelf could not confirm that its saves were kept.") },
+        )
+        show(world)
+        openTab("Storage")
+        clickRowButton("Echo Caverns", "Archive")
+        composeRule.onNode(hasText("Archive") and hasAnyAncestor(isDialog()) and hasClickAction()).performClick()
+
+        waitForText("could not confirm that its saves were kept")
+        assertEquals(NoticeKind.Problem, world.notices.pending.value.single().kind)
     }
 
     @Test
@@ -234,6 +254,9 @@ class ArchiveUiTest {
         composeRule.onNode(hasText("Delete") and hasAnyAncestor(isDialog()) and hasClickAction()).performClick()
         waitForText("The kept data of Puzzle Rift is deleted.")
         assertTrue(world.calls.contains("deleteKeptData(com.lumenstudio.puzzlerift)"))
+        val notice = world.notices.pending.value.single()
+        assertEquals(NoticeKind.Success, notice.kind)
+        assertEquals(null, notice.cheer)
     }
 
     @Test
@@ -339,8 +362,8 @@ class ArchiveUiTest {
     @Test
     fun theHelperStateIsSpelledOut() {
         assertEquals("Not connected.", helperStatusText(HelperState.NotConnected))
-        assertTrue(helperStatusText(HelperState.WaitingForApproval).contains("Allow USB debugging?"))
-        assertTrue(helperStatusText(HelperState.WaitingForApproval).contains("Always allow"))
+        assertTrue(helperStatusText(HelperState.WaitingForApproval(0)).contains("Allow USB debugging?"))
+        assertTrue(helperStatusText(HelperState.WaitingForApproval(0)).contains("Always allow"))
         assertEquals(
             "Not connected. ${AdbShellHelper.NOT_LISTENING}",
             helperStatusText(HelperState.Failed(AdbShellHelper.NOT_LISTENING)),

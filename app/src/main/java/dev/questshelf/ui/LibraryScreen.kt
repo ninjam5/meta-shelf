@@ -76,6 +76,9 @@ fun LibraryScreen(onOpen: (Game) -> Unit) {
     val versions = rememberInstalledVersions()
     val archived = rememberArchivedVersions()
     val archivedRecords = rememberArchivedRecords()
+    // Until a list of installed apps is known, cards and status filters do not guess "not installed".
+    val ledger by container.installedApps.ledger.collectAsStateWithLifecycle()
+    val unknownLabel = unknownInstallLabel(ledger)
 
     var query by rememberSaveable { mutableStateOf("") }
     var genre by rememberSaveable { mutableStateOf<String?>(null) }
@@ -127,7 +130,11 @@ fun LibraryScreen(onOpen: (Game) -> Unit) {
         }
     }
 
-    val view = libraryView(state, games.size, results.size, query, status, genre, ownCatalog = catalogUrl.isNotBlank())
+    val view = libraryView(
+        state, games.size, results.size, query, status, genre,
+        ownCatalog = catalogUrl.isNotBlank(),
+        filterNeedsList = filterNeedsListText(ledger),
+    )
 
     Column(Modifier.fillMaxSize().padding(horizontal = 24.dp)) {
         Spacer(Modifier.height(16.dp))
@@ -268,6 +275,17 @@ fun LibraryScreen(onOpen: (Game) -> Unit) {
                     },
                 ) { Text(view.clearLabel) }
             }
+            // Plain only: it may be about a failed scan (rule 18).
+            is LibraryView.FilterNeedsList -> CenteredMessage {
+                Text(
+                    view.text,
+                    modifier = Modifier.widthIn(max = 720.dp),
+                    style = MaterialTheme.typography.titleMedium,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(16.dp))
+                SecondaryButton(onClick = { status = null }) { Text("Show all titles") }
+            }
             LibraryView.Grid -> LazyVerticalGrid(
                 columns = GridCells.Adaptive(minSize = 230.dp),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -275,7 +293,7 @@ fun LibraryScreen(onOpen: (Game) -> Unit) {
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
                 items(results, key = { it.id }) { game ->
-                    GameCard(game, versions, archived, archivedRecords[game.packageName], onClick = { onOpen(game) })
+                    GameCard(game, versions, archived, archivedRecords[game.packageName], unknownLabel, onClick = { onOpen(game) })
                 }
             }
         }
@@ -398,6 +416,8 @@ private fun GameCard(
     archived: Map<String, Long>,
     /** This title's archive record, if it is archived. */
     record: ArchivedApp?,
+    /** Shown instead of "Installed" / "Not installed" while no list of installed apps is known ([unknownInstallLabel]). */
+    unknownLabel: String?,
     onClick: () -> Unit,
 ) {
     val container = LocalContainer.current
@@ -440,13 +460,22 @@ private fun GameCard(
                 val (label, color) = when {
                     taskState is TaskState.Failed -> taskLabel.orEmpty() to MaterialTheme.colorScheme.error
                     taskLabel != null -> taskLabel to MaterialTheme.colorScheme.primary
-                    else -> when (statusOf(game, versions, archived)) {
-                        InstallStatus.Installed -> "Installed" to MaterialTheme.colorScheme.secondary
-                        InstallStatus.UpdateAvailable -> "Update available" to MaterialTheme.colorScheme.tertiary
-                        InstallStatus.NotInstalled -> "Not installed" to MaterialTheme.colorScheme.onSurfaceVariant
-                        InstallStatus.Archived, InstallStatus.ArchivedCatalogOlder ->
-                            // statusOf only says Archived when there is a record.
-                            (record?.let(::archivedStatusLabel) ?: "Archived") to MaterialTheme.colorScheme.primary
+                    else -> {
+                        val installStatus = statusOf(game, versions, archived)
+                        val archivedNow = installStatus == InstallStatus.Archived || installStatus == InstallStatus.ArchivedCatalogOlder
+                        if (unknownLabel != null && !archivedNow) {
+                            // No list of installed apps is known yet: say that rather than guess.
+                            unknownLabel to MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            when (installStatus) {
+                                InstallStatus.Installed -> "Installed" to MaterialTheme.colorScheme.secondary
+                                InstallStatus.UpdateAvailable -> "Update available" to MaterialTheme.colorScheme.tertiary
+                                InstallStatus.NotInstalled -> "Not installed" to MaterialTheme.colorScheme.onSurfaceVariant
+                                InstallStatus.Archived, InstallStatus.ArchivedCatalogOlder ->
+                                    // statusOf only says Archived when there is a record.
+                                    (record?.let(::archivedStatusLabel) ?: "Archived") to MaterialTheme.colorScheme.primary
+                            }
+                        }
                     }
                 }
                 Text(label, style = MaterialTheme.typography.labelMedium, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)

@@ -259,7 +259,7 @@ class ArchiveManagerTest {
 
     @Test
     fun withoutTheHelperNothingRuns() {
-        for (state in listOf(HelperState.NotConnected, HelperState.Connecting, HelperState.WaitingForApproval, HelperState.Failed("x"))) {
+        for (state in listOf(HelperState.NotConnected, HelperState.Connecting, HelperState.WaitingForApproval(0), HelperState.Failed("x"))) {
             shell.state.value = state
             val result = archive()
             assertEquals(ArchiveResult.Refused(ArchiveManager.NEEDS_HELPER), result)

@@ -114,4 +114,34 @@ class InstalledScanUiTest {
         show(world(LedgerSource.Saved), "Updates")
         line().assertTextContains("the saved list from", substring = true)
     }
+
+    // ---- the Library before any list of installed apps is known ----
+
+    /** No saved list, and the first scan failed: nothing is known about what is installed. */
+    private fun unknownWorld() = FakeServices(
+        catalog = UpdatesWorld.services().catalog.state.value,
+        ledgerSource = LedgerSource.ScanFailed,
+        scannedAt = null,
+        scanError = "package service not answering",
+    )
+
+    private fun count(text: String) = composeRule.onAllNodes(hasText(text, substring = true)).fetchSemanticsNodes().size
+
+    @Test
+    fun libraryCardsDoNotSayNotInstalledWhenTheFirstScanFailed() {
+        show(unknownWorld(), "Library")
+        assertTrue(count("Orbit Golf") > 0)
+        // The card is one merged node holding all its texts.
+        val notInstalledCards = composeRule.onAllNodes(hasText("Orbit Golf") and hasText("Not installed")).fetchSemanticsNodes().size
+        assertTrue("a card says Not installed", notInstalledCards == 0)
+    }
+
+    @Test
+    fun aStatusFilterDoesNotAnswerWhenTheFirstScanFailed() {
+        show(unknownWorld(), "Library")
+        composeRule.onNode(hasText("Installed") and hasClickAction()).performClick()
+        composeRule.waitForIdle()
+        assertTrue("claimed no titles are installed", count("No titles are installed.") == 0)
+        assertTrue(count("could not check which apps are installed") > 0)
+    }
 }

@@ -36,9 +36,9 @@ fun interface AdbLinkOpener {
  * The archive helper. Every decision lives here, so it can be tested without a headset;
  * [opener] is the only part that touches real ADB ([DadbLinkOpener] in the app).
  *
- * Connecting: [HelperState.Connecting], then [HelperState.WaitingForApproval] if it takes longer
- * than [approvalHintDelayMs] (on the headset's own loopback the only slow part is the user
- * answering the prompt), then [HelperState.Connected] only after `id` proved the shell runs as
+ * Connecting: [HelperState.Connecting], then [HelperState.WaitingForApproval] (carrying when the
+ * attempt began) if it takes longer than [approvalHintDelayMs] (on the headset's own loopback the
+ * only slow part is the user answering the prompt), then [HelperState.Connected] only after `id` proved the shell runs as
  * the shell user. A failure becomes [HelperState.Failed] with advice ([describeConnectFailure]),
  * except after the quiet try at start-up ([connectQuietly]), which leaves
  * [HelperState.NotConnectedAtStart]. Commands run one at a time.
@@ -48,6 +48,8 @@ class AdbShellHelper(
     private val opener: AdbLinkOpener,
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val approvalHintDelayMs: Long = APPROVAL_HINT_DELAY_MS,
+    /** The wall clock, for when an attempt began ([HelperState.WaitingForApproval.sinceMs]). */
+    private val clock: () -> Long = System::currentTimeMillis,
 ) : PrivilegedShell {
 
     private val _state = MutableStateFlow<HelperState>(HelperState.NotConnected)
@@ -73,6 +75,8 @@ class AdbShellHelper(
 
     private fun connect(quiet: Boolean) {
         val generation: Long
+        // The headset starts waiting for an answer when the connection is opened, which is now.
+        val startedAt = clock()
         synchronized(lock) {
             val now = _state.value
             if (now is HelperState.Connected || now is HelperState.Connecting || now is HelperState.WaitingForApproval) return
@@ -84,7 +88,7 @@ class AdbShellHelper(
                 delay(approvalHintDelayMs)
                 synchronized(lock) {
                     if (attempt == generation && _state.value == HelperState.Connecting) {
-                        _state.value = HelperState.WaitingForApproval
+                        _state.value = HelperState.WaitingForApproval(startedAt)
                     }
                 }
             }

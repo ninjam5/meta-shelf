@@ -128,6 +128,12 @@ class ArchiveTextTest {
         val notInCatalog = notInCatalogText(unconfirmed)
         assertTrue(notInCatalog, notInCatalog.contains("cannot reinstall it"))
         assertDoesNotClaimSavesAreKept(notInCatalog)
+
+        // Its row under "Removed, saves not confirmed" says when it was removed, not "Archived".
+        val summary = archivedSummary(unconfirmed, ZoneOffset.UTC)
+        assertEquals("Removed 19 Dec 2025  ·  freed about 4.0 GB", summary)
+        assertFalse(summary, summary.contains("Archived"))
+        assertDoesNotClaimSavesAreKept(summary)
     }
 
     @Test
@@ -179,5 +185,16 @@ class ArchiveProgressTextTest {
                 assertFalse("'$word' in: $text", text.lowercase().contains(word))
             }
         }
+    }
+
+    @Test
+    fun theBarCountsOnlyFinishedSteps() {
+        assertEquals(0f, archiveProgressFraction(ArchiveProgress(ArchiveWork.Archiving, "Echo Caverns", 1, 8)), 0f)
+        assertEquals(0.75f, archiveProgressFraction(ArchiveProgress(ArchiveWork.DeletingKept, "Echo Caverns", 4, 4)), 0f)
+        assertEquals(0.625f, archiveProgressFraction(ArchiveProgress(ArchiveWork.Archiving, "Echo Caverns", 6, 8)), 0f)
+        // Never outside the bar, whatever a report says.
+        assertEquals(0f, archiveProgressFraction(ArchiveProgress(ArchiveWork.Archiving, "Echo Caverns", 0, 8)), 0f)
+        assertEquals(1f, archiveProgressFraction(ArchiveProgress(ArchiveWork.Archiving, "Echo Caverns", 12, 8)), 0f)
+        assertEquals(0f, archiveProgressFraction(ArchiveProgress(ArchiveWork.Archiving, "Echo Caverns", 1, 0)), 0f)
     }
 }

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -58,12 +59,12 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.questshelf.AppServices
-import dev.questshelf.Cheer
 import dev.questshelf.NoticeKind
 import dev.questshelf.archive.ArchiveProgress
 import dev.questshelf.archive.ArchiveWork
 import dev.questshelf.archive.ArchivedApp
 import dev.questshelf.archive.RestoreOption
+import dev.questshelf.archive.archiveProgressFraction
 import dev.questshelf.archive.archiveProgressText
 import dev.questshelf.archive.archivedNotes
 import dev.questshelf.archive.archivedSections
@@ -71,6 +72,7 @@ import dev.questshelf.archive.archivedSummary
 import dev.questshelf.archive.notInCatalogText
 import dev.questshelf.archive.restoreOption
 import dev.questshelf.data.Game
+import dev.questshelf.install.InstallResult
 import dev.questshelf.install.InstalledApp
 import dev.questshelf.install.LedgerSource
 import dev.questshelf.install.listNotCheckedProblem
@@ -115,17 +117,23 @@ private sealed interface PendingArchive {
 private data class UninstallRun(val index: Int, val of: Int, val label: String)
 
 /**
- * Starts archiving [packageName] (shown as [label]) and reports the outcome as a notice. The list
- * of installed apps may have failed its latest check while the dialog was open: then it says why
- * and does nothing.
+ * Starts archiving [packageName] (shown as [label]) and reports the outcome as a notice of the
+ * kind the outcome is ([archiveNoticeKind]): a success is not shown as a problem. The list of
+ * installed apps may have failed its latest check while the dialog was open: then it says why and
+ * does nothing.
  */
 internal fun startArchive(container: AppServices, packageName: String, label: String) {
     whenListChecked(container, "archive $label") {
         container.scope.launchReporting(container.notices, "Could not archive $label") {
-            container.notices.show(container.archive.archive(packageName).message)
+            val result = container.archive.archive(packageName)
+            container.notices.post(result.message, archiveNoticeKind(result))
         }
     }
 }
+
+/** The task downloading into the download folder [folder], if there is one. */
+private fun taskForFolder(tasks: Map<String, GameTask>, folder: String): GameTask? =
+    tasks.values.firstOrNull { it.game.safeId == folder }
 
 /** [onOpenHelperSetup] goes to the archive helper's setup (on the Settings page). */
 @Composable
@@ -156,6 +164,11 @@ fun StorageScreen(onOpenHelperSetup: () -> Unit = {}) {
     // Rows being deleted right now ("download:<folder>", "leftover:<package>"), and a running uninstall of several.
     var deleting by remember { mutableStateOf(setOf<String>()) }
     var uninstalling by remember { mutableStateOf<UninstallRun?>(null) }
+    // The app whose uninstall the system is asked about now, and the apps Android said are
+    // uninstalled, each with the scan time of the list then shown: its row says so until the list is
+    // scanned again (and if that scan still lists it, its buttons come back).
+    var uninstallingNow by remember { mutableStateOf<String?>(null) }
+    var uninstalledAt by remember { mutableStateOf(mapOf<String, Long?>()) }
     val helperReady = helperState == HelperState.Connected
     val listState = rememberLazyListState()
 
@@ -270,13 +283,15 @@ fun StorageScreen(onOpenHelperSetup: () -> Unit = {}) {
 
             if (snapshot != null && downloads.isEmpty() && leftovers.isEmpty()) {
                 item(key = "tidy") {
+                    // Leftovers are only looked for once the installed apps were checked: no "nothing to clean up" before.
+                    val empty = cleanupEmpty(ledger.source)
                     Column {
                         Text(
-                            "No unfinished downloads or leftover game data to clean up.",
+                            empty.text,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        Quip(QuipSituation.StorageTidy, key = "tidy")
+                        if (empty.mayJoke) Quip(QuipSituation.StorageTidy, key = "tidy")
                     }
                 }
             }
@@ -291,13 +306,23 @@ fun StorageScreen(onOpenHelperSetup: () -> Unit = {}) {
                     )
                 }
                 items(downloads, key = { "download:" + it.name }) { folder ->
-                    val title = games.firstOrNull { it.safeId == folder.name }?.title
+                    val task = taskForFolder(tasks, folder.name)
+                    val title = games.firstOrNull { it.safeId == folder.name }?.title ?: task?.game?.title
+                    // What is offered follows the folder's task: no Delete while the install uses it.
+                    val offer = folderOffer(task)
                     CleanupRow(
                         title = title ?: folder.name,
-                        note = if (title == null) "(not in your library)" else null,
+                        note = listOfNotNull(if (title == null) "(not in your library)" else null, offer.status)
+                            .joinToString("  ·  ").ifEmpty { null },
                         detail = formatBytes(folder.bytes),
                         deleting = "download:${folder.name}" in deleting,
-                        onDelete = { pending = PendingDelete.Download(folder.name, title ?: folder.name, folder.bytes) },
+                        busy = offer.busy,
+                        whyNoDelete = offer.whyNoDelete,
+                        onDelete = if (offer.canDelete) {
+                            { pending = PendingDelete.Download(folder.name, title ?: folder.name, folder.bytes) }
+                        } else {
+                            null
+                        },
                     )
                 }
             }
@@ -325,7 +350,7 @@ fun StorageScreen(onOpenHelperSetup: () -> Unit = {}) {
             }
 
             items(archivingGone.entries.toList(), key = { "archiving:" + it.key }) { (_, work) ->
-                ArchivingRow(archiveProgressText(work), work.step.toFloat() / work.of)
+                ArchivingRow(archiveProgressText(work), archiveProgressFraction(work))
             }
 
             // Confirmed archives and unconfirmed ones are headed and described apart (archivedSections).
@@ -408,7 +433,12 @@ fun StorageScreen(onOpenHelperSetup: () -> Unit = {}) {
                 AppRow(
                     app = app,
                     size = sizes[app.packageName],
-                    sizePending = measuring || ledger.source != LedgerSource.Fresh,
+                    missingSize = missingSizeText(measuring, ledger.scanning, ledger.source),
+                    uninstall = when {
+                        uninstallingNow == app.packageName -> UninstallMark.Uninstalling
+                        app.packageName in uninstalledAt && uninstalledAt[app.packageName] == ledger.scannedAt -> UninstallMark.Uninstalled
+                        else -> null
+                    },
                     largest = largest,
                     checked = app.packageName in selected,
                     onCheckedChange = { on ->
@@ -465,7 +495,8 @@ fun StorageScreen(onOpenHelperSetup: () -> Unit = {}) {
                     )
                     QuietButton(onClick = { selected = emptySet() }) { Text("Clear") }
                     Spacer(Modifier.width(DangerGap))
-                    DangerConfirmButton(
+                    // It only opens the confirmation; the filled red button is the dialog's (rule 20).
+                    DangerButton(
                         onClick = {
                             val what = if (selectedApps.size == 1) selectedApps.single().label else "these apps"
                             whenListChecked(container, "uninstall $what") {
@@ -480,6 +511,17 @@ fun StorageScreen(onOpenHelperSetup: () -> Unit = {}) {
         }
     }
 
+    // A delete confirmation for a download folder that the install started using while it was open
+    // no longer applies: it closes, and the user is told why (rather than a press that does nothing).
+    val pendingDownload = pending as? PendingDelete.Download
+    val pendingOffer = pendingDownload?.let { folderOffer(taskForFolder(tasks, it.folder)) }
+    LaunchedEffect(pendingDownload, pendingOffer?.inUseByInstall) {
+        if (pendingDownload != null && pendingOffer != null && pendingOffer.inUseByInstall) {
+            pending = null
+            container.notices.post(folderNotDeletedText(pendingDownload.title, pendingOffer), NoticeKind.Info)
+        }
+    }
+
     pending?.let { request ->
         val confirm: () -> Unit = confirm@{
             pending = null
@@ -489,6 +531,14 @@ fun StorageScreen(onOpenHelperSetup: () -> Unit = {}) {
                 val problem = listNotCheckedProblem(container.installedApps.ledger.value, "uninstall $what")
                 if (problem != null) {
                     container.notices.show(problem)
+                    return@confirm
+                }
+            }
+            if (request is PendingDelete.Download) {
+                // The task may have moved on since the dialog opened.
+                val now = folderOffer(taskForFolder(container.tasks.tasks.value, request.folder))
+                if (!now.canDelete) {
+                    container.notices.post(folderNotDeletedText(request.title, now), NoticeKind.Info)
                     return@confirm
                 }
             }
@@ -508,18 +558,33 @@ fun StorageScreen(onOpenHelperSetup: () -> Unit = {}) {
                     when (request) {
                         is PendingDelete.Apps -> {
                             // One at a time: the system asks for confirmation on each.
-                            request.apps.forEachIndexed { i, app ->
-                                if (request.apps.size > 1) uninstalling = UninstallRun(i + 1, request.apps.size, app.label)
-                                val result = container.apkInstaller.uninstall(app.packageName)
-                                uninstallProblem(app.label, result)?.let(container.notices::show)
+                            val done = mutableListOf<String>()
+                            try {
+                                request.apps.forEachIndexed { i, app ->
+                                    if (request.apps.size > 1) uninstalling = UninstallRun(i + 1, request.apps.size, app.label)
+                                    uninstallingNow = app.packageName
+                                    val result = container.apkInstaller.uninstall(app.packageName)
+                                    if (result == InstallResult.Success) {
+                                        done += app.label
+                                        uninstalledAt = uninstalledAt + (app.packageName to container.installedApps.ledger.value.scannedAt)
+                                    }
+                                    uninstallProblem(app.label, result)?.let(container.notices::show)
+                                }
+                            } finally {
+                                uninstallingNow = null
+                                // Android said yes: say so, plainly (Info, no playful line), and look again.
+                                if (done.isNotEmpty()) {
+                                    container.notices.post(uninstalledText(done), NoticeKind.Info)
+                                    container.installedApps.refresh()
+                                }
                             }
                         }
                         is PendingDelete.Download -> {
                             container.tasks.deleteDownloadFolder(request.folder)
+                            // Plain: a delete is never joked about (rule 18).
                             container.notices.post(
                                 "Deleted the download of ${request.title}: ${formatBytes(request.bytes)} freed.",
                                 NoticeKind.Success,
-                                cheer = Cheer.Freed,
                             )
                         }
                         is PendingDelete.Leftover -> container.storage.deleteLeftover(request.packageName)
@@ -550,12 +615,29 @@ fun StorageScreen(onOpenHelperSetup: () -> Unit = {}) {
                     onConfirm = confirm,
                 )
             }
-            is PendingDelete.Download -> ConfirmDelete(
-                title = "Delete the download of ${request.title}?",
-                body = "This frees ${formatBytes(request.bytes)}. Nothing that is installed is touched. You can download it again later.",
-                onDismiss = { pending = null },
-                onConfirm = confirm,
-            )
+            is PendingDelete.Download -> {
+                // The same confirmation and words as a game's own "Delete download", from the task as it is now.
+                val task = taskForFolder(tasks, request.folder)
+                val offer = folderOffer(task)
+                DeleteDownloadDialog(
+                    title = request.title,
+                    text = deleteDownloadText(
+                        downloadedBytes(task?.state) ?: request.bytes,
+                        canPause = offer.canPause,
+                        isUpdate = offer.isUpdate,
+                    ),
+                    onPause = if (offer.canPause && task != null) {
+                        {
+                            pending = null
+                            container.tasks.pause(task.game.id)
+                        }
+                    } else {
+                        null
+                    },
+                    onDismiss = { pending = null },
+                    onConfirm = confirm,
+                )
+            }
             is PendingDelete.Leftover -> ConfirmDelete(
                 title = "Delete leftover data?",
                 body = "This deletes ${formatBytes(request.bytes)} from Android/obb/${request.packageName}. The app it belonged " +
@@ -591,7 +673,8 @@ fun StorageScreen(onOpenHelperSetup: () -> Unit = {}) {
                                 container.notices,
                                 "Could not delete the kept data of ${request.record.label}",
                             ) {
-                                container.notices.show(container.archive.deleteKeptData(request.record.packageName).message)
+                                val result = container.archive.deleteKeptData(request.record.packageName)
+                                container.notices.post(result.message, archiveNoticeKind(result))
                             }
                         },
                     ) { Text("Delete") }
@@ -723,22 +806,59 @@ private fun UsageCard(snapshot: StorageSnapshot, measuring: Boolean) {
     }
 }
 
+/**
+ * A download folder or leftover data: [note] under the title, [detail] (its size) and Delete.
+ * [busy]: a task is working on it (marked with a spinner). [onDelete] null: no Delete, and
+ * [whyNoDelete] says why under the title.
+ */
 @Composable
-private fun CleanupRow(title: String, note: String?, detail: String, deleting: Boolean, onDelete: () -> Unit) {
+private fun CleanupRow(
+    title: String,
+    note: String?,
+    detail: String,
+    deleting: Boolean,
+    onDelete: (() -> Unit)?,
+    busy: Boolean = false,
+    whyNoDelete: String? = null,
+) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
-        Row(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.heightIn(min = TargetHeight + 20.dp).padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Column(Modifier.weight(1f)) {
                 Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                note?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                note?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (busy) MaterialTheme.colorScheme.primary else muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                whyNoDelete?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = muted) }
             }
-            Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(detail, color = muted)
             Spacer(Modifier.width(16.dp))
-            if (deleting) {
-                Spinner()
-                Spacer(Modifier.width(10.dp))
-                Text("Deleting…", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else {
-                DangerButton(onClick = onDelete) { Text("Delete") }
+            when {
+                deleting -> {
+                    Spinner()
+                    Spacer(Modifier.width(10.dp))
+                    Text("Deleting…", color = muted)
+                }
+                onDelete != null -> {
+                    if (busy) {
+                        Spinner()
+                        Spacer(Modifier.width(DangerGap))
+                    }
+                    DangerButton(onClick = onDelete) { Text("Delete") }
+                }
+                // Centred where Delete would be, so the sizes stay in one column.
+                busy -> Box(Modifier.width(96.dp), contentAlignment = Alignment.Center) {
+                    Spinner(Modifier.testTag("download-in-use"))
+                }
             }
         }
     }
@@ -760,8 +880,10 @@ private fun ArchivingRow(text: String, fraction: Float) {
 private fun AppRow(
     app: InstalledApp,
     size: AppSize?,
-    /** The size may still come: a measurement or a scan is running, or the list is not from a scan of this run. */
-    sizePending: Boolean,
+    /** What the row says when [size] is missing ([missingSizeText]). */
+    missingSize: String,
+    /** Set while the app is being uninstalled, and after Android said it is, until the list is scanned again. */
+    uninstall: UninstallMark?,
     largest: Long,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
@@ -802,9 +924,9 @@ private fun AppRow(
                 Spacer(Modifier.height(6.dp))
                 val breakdown = when {
                     archiving != null -> archiveProgressText(archiving)
+                    uninstall != null -> uninstall.detail
                     size != null -> sizeBreakdown(size).ifEmpty { app.packageName }
-                    sizePending -> "Size not known yet: it is measured once the scan finishes"
-                    else -> "Size could not be measured"
+                    else -> missingSize
                 }
                 Text(breakdown, style = MaterialTheme.typography.bodySmall, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
@@ -813,6 +935,13 @@ private fun AppRow(
                 Spinner()
                 Spacer(Modifier.width(10.dp))
                 Text("Archiving", color = muted)
+            } else if (uninstall != null) {
+                // Nothing more to press while the system asks, or once it is gone.
+                if (uninstall == UninstallMark.Uninstalling) {
+                    Spinner()
+                    Spacer(Modifier.width(10.dp))
+                }
+                Text(uninstall.label, color = muted)
             } else {
                 QuietButton(onClick = onOpen) { Text("Open") }
                 SecondaryButton(onClick = onArchive) { Text("Archive") }
@@ -860,17 +989,18 @@ private fun ArchivedRow(
                         Text(note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary)
                     }
                 }
-                Spacer(Modifier.width(12.dp))
                 when {
                     busy -> {
+                        Spacer(Modifier.width(12.dp))
                         Spinner()
                         Spacer(Modifier.width(10.dp))
                         // What is running: the archive's last step, or deleting what it kept. Never guessed.
                         Text(if (work?.work == ArchiveWork.DeletingKept) "Deleting" else "Archiving", color = muted)
                     }
-                    // The restore's own buttons (Pause, Resume, Install, Try again), with the same confirmations.
-                    restoring && option is RestoreOption.Available -> GameActions(option.game)
+                    // A restore's buttons sit under its status (below), not where "Delete kept data" usually is.
+                    restoring -> Unit
                     else -> {
+                        Spacer(Modifier.width(12.dp))
                         if (option is RestoreOption.Available) {
                             PrimaryButton(onClick = { onRestore(option.game) }) { Text("Restore") }
                             Spacer(Modifier.width(DangerGap))
@@ -883,10 +1013,13 @@ private fun ArchivedRow(
                 Spacer(Modifier.height(8.dp))
                 Text(archiveProgressText(work), style = MaterialTheme.typography.bodySmall, color = muted)
                 Spacer(Modifier.height(6.dp))
-                ProgressBar(work.step.toFloat() / work.of, Modifier.fillMaxWidth(), height = 6.dp)
+                ProgressBar(archiveProgressFraction(work), Modifier.fillMaxWidth(), height = 6.dp)
             } else if (restoring) {
                 Spacer(Modifier.height(8.dp))
                 TaskProgress(restoreTask, Modifier.fillMaxWidth())
+                Spacer(Modifier.height(8.dp))
+                // The restore's own buttons (Pause, Resume, Install, Try again), with the same confirmations.
+                GameActions(option.game)
             }
         }
     }
