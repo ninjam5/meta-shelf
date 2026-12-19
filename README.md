@@ -231,6 +231,12 @@ Developers and AI agents: start with `AGENTS.md`, then `docs/ARCHITECTURE.md`.
 
 ## Known limits
 
+- **What has been seen on a headset.** Almost nothing. On one Quest 3 (Android 14), on the build of
+  commit `02dc1cb`, QuestShelf was installed over USB and started, and two demo apps (`org.fossify.clock`,
+  `org.fossify.notes`) ended up installed with Android naming QuestShelf as their installer, so a download and
+  install through QuestShelf worked at least twice. What QuestShelf's own screens showed was not observed,
+  and nothing else was: updates, archive mode, Storage deletes, game-data (OBB) placement, resume and the
+  notification have not been tried on a headset.
 - Android shows its own confirmation for every install and uninstall. A normal app cannot skip it.
 - A normal uninstall deletes the game's saves. Archive mode keeps them, but it needs the helper set up
   from a PC (and again after every headset restart), it is untested on a headset, and a game's saves can
