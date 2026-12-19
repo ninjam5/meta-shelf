@@ -414,6 +414,40 @@ class TaskTextTest {
         assertFalse(space.message, space.message.contains(".."))
     }
 
+    // ---- K1: a stop that waits for Android's answer is not "Needs you / Confirm the install" ----
+
+    @Test
+    fun aStopWaitingForAndroidIsNotShownAsNeedingAConfirm() {
+        val stopping = GameTask(game, TaskState.Installing, stopping = true)
+        val summary = activitySummary(listOf(stopping), emptyList())!!
+        assertFalse(summary.needsYou)
+        assertFalse(summary.headline, summary.headline == "Needs you")
+        assertEquals("Waiting for Android's answer", summary.status)
+        for (words in listOf(summary.headline, summary.status)) {
+            assertFalse(words, words.contains("Confirm", ignoreCase = true))
+            assertFalse(words, words.contains("stopped", ignoreCase = true))
+        }
+        // Counted with the installs, not as one to confirm.
+        val counts = taskCounts(listOf(stopping))
+        assertEquals(0, counts[TaskGroup.ToConfirm])
+        assertEquals(1, counts[TaskGroup.Installing])
+        assertEquals("1 installing", countsText(counts))
+        // Another game's open prompt still comes first, and still asks for a confirm.
+        val other = Game(id = "orbit", title = "Orbit Golf", packageName = "com.tinyplanet.orbit")
+        val both = activitySummary(listOf(stopping, GameTask(other, TaskState.Installing)), emptyList())!!
+        assertTrue(both.needsYou)
+        assertEquals("Orbit Golf", both.title)
+        assertEquals("Confirm the install", both.status)
+        // The same task without a stop: unchanged.
+        assertTrue(activitySummary(listOf(GameTask(game, TaskState.Installing)), emptyList())!!.needsYou)
+        assertEquals(1, taskCounts(listOf(GameTask(game, TaskState.Installing)))[TaskGroup.ToConfirm])
+        assertEquals(TaskGroup.ToConfirm, taskGroup(GameTask(game, TaskState.Installing)))
+        assertEquals(TaskGroup.Installing, taskGroup(stopping))
+        assertTrue(stopWaitsForAndroid(stopping))
+        // A stop before Android has the app is not waiting for Android.
+        assertFalse(stopWaitsForAndroid(GameTask(game, TaskState.HandingOver(1, 2), stopping = true)))
+    }
+
     // ---- F22: the indicator says when the user is needed ----
 
     @Test

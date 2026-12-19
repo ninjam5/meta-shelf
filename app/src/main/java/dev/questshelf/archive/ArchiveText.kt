@@ -5,15 +5,43 @@ import dev.questshelf.util.formatBytes
 import dev.questshelf.util.formatDate
 import java.time.ZoneId
 
+/*
+ * How an archived app is described. A record stands in one of three ways ([archiveStanding]):
+ * - kept: right after archiving, Android listed the package as uninstalled with its data kept
+ *   (`keptConfirmed`), and nothing checked says otherwise;
+ * - folder lost: Android listed its data as kept, but its `Android/data` folder was there before
+ *   archiving and is gone now ([dataFolderLost]), so saves the game kept there may be lost;
+ * - not confirmed: the checks could not be read, or the archive was settled after a crash.
+ * Only a kept record may be described as having its saves kept; a folder-lost one states both facts;
+ * an unconfirmed one says it was removed and that QuestShelf could not confirm its saves were kept.
+ * Every screen and result message uses these functions, which word by the standing, never by
+ * `keptConfirmed` alone. The stored record is not changed.
+ */
+
+/** How an archive record stands, for its wording and grouping. */
+enum class ArchiveStanding { Kept, FolderLost, NotConfirmed }
+
+/** [record]'s standing: see the comment above. */
+fun archiveStanding(record: ArchivedApp): ArchiveStanding = when {
+    !record.keptConfirmed -> ArchiveStanding.NotConfirmed
+    dataFolderLost(record) -> ArchiveStanding.FolderLost
+    else -> ArchiveStanding.Kept
+}
+
 /**
  * "Archived 19 Dec 2026  ·  freed about 4.1 GB" for a row in the archived list. A record whose saves
- * were not confirmed kept says "Removed 19 Dec 2026", like the heading it is listed under.
+ * are not known to be kept says "Removed 19 Dec 2026", like the heading it is listed under.
  */
-fun archivedSummary(record: ArchivedApp, zone: ZoneId = ZoneId.systemDefault()): String =
-    listOfNotNull(
-        (if (record.keptConfirmed) "Archived " else "Removed ") + formatDate(record.archivedAt, zone),
+fun archivedSummary(record: ArchivedApp, zone: ZoneId = ZoneId.systemDefault()): String {
+    val what = when (archiveStanding(record)) {
+        ArchiveStanding.Kept -> "Archived "
+        ArchiveStanding.FolderLost, ArchiveStanding.NotConfirmed -> "Removed "
+    }
+    return listOfNotNull(
+        what + formatDate(record.archivedAt, zone),
         if (record.freedBytes > 0) "freed about ${formatBytes(record.freedBytes)}" else null,
     ).joinToString("  ·  ")
+}
 
 /**
  * What the user should know about an archived app beyond its date and size: the checks after
@@ -25,72 +53,87 @@ fun archivedNotes(record: ArchivedApp): List<String> = buildList {
         add("Its files are deleted, but Android still holds some of its data. Reinstall it and uninstall it normally to clear that.")
         return@buildList
     }
-    if (!record.keptConfirmed) add("QuestShelf could not confirm that its saves were kept.")
-    when {
-        dataFolderLost(record) ->
-            add("Its Android/data folder was gone after archiving, so saves the game kept there may be lost.")
-        record.dataFolderBefore != Check.No && record.dataFolder == Check.Unknown ->
-            add("QuestShelf could not check its Android/data folder after archiving.")
+    when (archiveStanding(record)) {
+        ArchiveStanding.FolderLost -> add(
+            "Android lists its data as kept, but its Android/data folder was gone after archiving (it was there " +
+                "before), so saves the game kept there may be lost.",
+        )
+        ArchiveStanding.NotConfirmed -> {
+            add("QuestShelf could not confirm that its saves were kept.")
+            if (dataFolderLost(record)) {
+                add("Its Android/data folder was gone after archiving, so saves the game kept there may be lost.")
+            }
+        }
+        ArchiveStanding.Kept -> Unit
+    }
+    if (record.dataFolderBefore != Check.No && record.dataFolder == Check.Unknown) {
+        add("QuestShelf could not check its Android/data folder after archiving.")
     }
 }
-
-/*
- * How an archived app is described. A record is either confirmed (`keptConfirmed`: right after
- * archiving, Android listed the package as uninstalled with its data kept) or not (the checks
- * could not be read, or the archive was settled after a crash). Only a confirmed record may be
- * described as having its saves kept; an unconfirmed one says it was removed and that QuestShelf
- * could not confirm its saves were kept. Every screen and result message uses these functions.
- */
 
 /** One group of the archived list on the Storage page. */
 data class ArchivedSection(val title: String, val intro: String, val records: List<ArchivedApp>)
 
 /**
- * The Storage page's archived list: confirmed records first under "Archived, saves kept", then
- * unconfirmed ones under their own heading. A group with no records is left out.
+ * The Storage page's archived list: kept records first under "Archived, saves kept", then those
+ * whose data folder went, then unconfirmed ones, each under its own heading ([archiveStanding]). A
+ * group with no records is left out.
  */
 fun archivedSections(records: List<ArchivedApp>): List<ArchivedSection> {
-    val (confirmed, unconfirmed) = records.partition { it.keptConfirmed }
-    return listOfNotNull(
-        confirmed.takeIf { it.isNotEmpty() }?.let {
-            ArchivedSection(
+    val byStanding = records.groupBy { archiveStanding(it) }
+    return ArchiveStanding.entries.mapNotNull { standing ->
+        val group = byStanding[standing].orEmpty().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        when (standing) {
+            ArchiveStanding.Kept -> ArchivedSection(
                 title = KEPT_LABEL,
                 intro = "These games were removed, but their saves are kept on the headset. Reinstalling the same or " +
                     "a newer version brings them back.",
-                records = it,
+                records = group,
             )
-        },
-        unconfirmed.takeIf { it.isNotEmpty() }?.let {
-            ArchivedSection(
+            ArchiveStanding.FolderLost -> ArchivedSection(
+                title = FOLDER_LOST_LABEL,
+                intro = "These games were removed. Android lists their data as kept, but their Android/data folder, " +
+                    "which was there before archiving, is gone, so saves a game kept in that folder may be lost. " +
+                    "Reinstalling the same or a newer version gives back what Android kept.",
+                records = group,
+            )
+            ArchiveStanding.NotConfirmed -> ArchivedSection(
                 title = NOT_CONFIRMED_LABEL,
                 intro = "These games were removed, but QuestShelf could not confirm that their saves were kept. If " +
                     "they were, reinstalling the same or a newer version gives them back to the game.",
-                records = it,
+                records = group,
             )
-        },
-    )
+        }
+    }
 }
 
 /** The short status of an archived title on its Library card. */
-fun archivedStatusLabel(record: ArchivedApp): String =
-    if (record.keptConfirmed) KEPT_LABEL else NOT_CONFIRMED_LABEL
+fun archivedStatusLabel(record: ArchivedApp): String = when (archiveStanding(record)) {
+    ArchiveStanding.Kept -> KEPT_LABEL
+    ArchiveStanding.FolderLost -> FOLDER_LOST_LABEL
+    ArchiveStanding.NotConfirmed -> NOT_CONFIRMED_LABEL
+}
 
 /** The archive fact on a title's detail page. */
-fun archivedDetailLine(record: ArchivedApp): String =
-    if (record.keptConfirmed) {
-        "Archived build ${record.versionCode}, saves kept on the headset"
-    } else {
+fun archivedDetailLine(record: ArchivedApp): String = when (archiveStanding(record)) {
+    ArchiveStanding.Kept -> "Archived build ${record.versionCode}, saves kept on the headset"
+    ArchiveStanding.FolderLost ->
+        "Build ${record.versionCode} was removed. Android lists its data as kept, but its Android/data folder is " +
+            "gone, so some saves may be lost"
+    ArchiveStanding.NotConfirmed ->
         "Build ${record.versionCode} was removed. QuestShelf could not confirm that its saves were kept"
-    }
+}
 
 /** Shown for an archived app that is not in the catalog. */
-fun notInCatalogText(record: ArchivedApp): String =
-    if (record.keptConfirmed) {
-        NOT_IN_CATALOG_TEXT
-    } else {
+fun notInCatalogText(record: ArchivedApp): String = when (archiveStanding(record)) {
+    ArchiveStanding.Kept -> NOT_IN_CATALOG_TEXT
+    ArchiveStanding.FolderLost ->
+        "Not in your library, so QuestShelf cannot reinstall it. Reinstalling it from wherever it came from gives " +
+            "back what Android kept; saves that were in its Android/data folder may be lost."
+    ArchiveStanding.NotConfirmed ->
         "Not in your library, so QuestShelf cannot reinstall it. If its saves were kept, reinstalling it from " +
             "wherever it came from gives them back to the game."
-    }
+}
 
 /** The outcome of an archive that removed [label] but could not be checked. */
 fun removedUnconfirmedText(label: String): String =
@@ -122,6 +165,7 @@ fun archivedResultText(record: ArchivedApp, gameFilesLeft: Boolean): String {
 }
 
 private const val KEPT_LABEL = "Archived, saves kept"
+private const val FOLDER_LOST_LABEL = "Removed, some saves may be lost"
 private const val NOT_CONFIRMED_LABEL = "Removed, saves not confirmed"
 
 /** What the archived list can offer for bringing an app back. */
@@ -151,18 +195,21 @@ fun restoreOption(record: ArchivedApp, games: List<Game>): RestoreOption {
 
 /**
  * Why [record] cannot be restored from the catalog: it only has [catalogVersion], older than the
- * archived build. A confirmed record speaks of its kept saves; an unconfirmed one only of saves that
- * may have been kept.
+ * archived build. A kept record speaks of its saves; a folder-lost one of what Android kept; an
+ * unconfirmed one only of saves that may have been kept ([archiveStanding]).
  */
-fun olderCatalogText(record: ArchivedApp, catalogVersion: Long): String =
-    if (record.keptConfirmed) {
+fun olderCatalogText(record: ArchivedApp, catalogVersion: Long): String = when (archiveStanding(record)) {
+    ArchiveStanding.Kept ->
         "Your library has build $catalogVersion, older than the archived build ${record.versionCode}. Android only " +
             "brings saves back with the same or a newer version, so it cannot be restored from here yet."
-    } else {
+    ArchiveStanding.FolderLost ->
+        "Your library has build $catalogVersion, older than the archived build ${record.versionCode}. Android gives " +
+            "back what it kept only with the same or a newer version, so it cannot be restored from here yet."
+    ArchiveStanding.NotConfirmed ->
         "Your library has build $catalogVersion, older than the removed build ${record.versionCode}. If its saves " +
             "were kept, Android only gives them back with the same or a newer version, so it cannot be restored " +
             "from here yet."
-    }
+}
 
 /** Shown for an archived app that is not in the catalog and whose saves were confirmed kept. */
 const val NOT_IN_CATALOG_TEXT =

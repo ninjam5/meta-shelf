@@ -95,7 +95,13 @@ class ArchiveManagerTest {
         var iconThrows: Exception? = null
         var iconCalls = 0
 
-        override fun isInstalled(packageName: String): Boolean? = installed[packageName]
+        /** How often Android was asked whether an app is installed. */
+        val asks = java.util.concurrent.atomic.AtomicInteger(0)
+
+        override fun isInstalled(packageName: String): Boolean? {
+            asks.incrementAndGet()
+            return installed[packageName]
+        }
         override fun details(packageName: String): AppDetails? = details[packageName]
         override fun saveIcon(packageName: String, target: File): Boolean {
             iconCalls++
@@ -562,6 +568,57 @@ class ArchiveManagerTest {
         versions.value = mapOf(pkg to 43L, "com.still.archived" to 1L)
         waitUntil { store.find(pkg) == null }
         assertTrue(store.find("com.still.archived") != null)
+        job.cancel()
+    }
+
+    /**
+     * K3: while the list of archived games cannot be saved, a reinstalled game's record cannot be
+     * dropped on any scan. The user is told once per streak of such failures, and again after a
+     * success: fail, repeat, repeat, success, fail gives two notices.
+     */
+    @Test
+    fun aRecordThatCannotBeDroppedIsToldOncePerFailureStreak() {
+        val b = "com.example.second"
+        saved(recordOf(pkg, finished = true), recordOf(b, finished = true))
+        // Not installed at start, so settling the records at start changes nothing.
+        facts.installed[pkg] = false
+        facts.installed[b] = false
+        // The temporary file a save writes first is taken by a folder: every save fails.
+        val blocker = File(storeFile.parentFile, storeFile.name + ".tmp")
+        blocker.mkdirs()
+        val job = scope.launch { manager.start() }
+        waitUntil { facts.asks.get() >= 2 } // reconcile at start asked about both
+        Thread.sleep(100)
+        assertEquals(0, notices.pending.value.size)
+        // Then the first game is installed again.
+        facts.installed[pkg] = true
+
+        fun scan(versions: Map<String, Long>, asksBefore: Int) {
+            this.versions.value = versions
+            waitUntil { facts.asks.get() > asksBefore }
+            Thread.sleep(100) // the failed save and its notice come right after the ask
+        }
+        fun told() = notices.pending.value.count { it.message.startsWith("Could not update the list of archived games") }
+
+        scan(mapOf(pkg to 43L), facts.asks.get())
+        assertEquals(1, told())
+        scan(mapOf(pkg to 44L), facts.asks.get())
+        scan(mapOf(pkg to 45L), facts.asks.get())
+        assertEquals("the same failure was told again", 1, told())
+        assertTrue(store.find(pkg) != null)
+
+        // The file can be saved again: the record goes, and the streak ends.
+        assertTrue(blocker.delete())
+        this.versions.value = mapOf(pkg to 46L)
+        waitUntil { store.find(pkg) == null }
+        assertEquals(1, told())
+
+        // A new failure after the success is told again.
+        blocker.mkdirs()
+        facts.installed[b] = true
+        scan(mapOf(b to 2L), facts.asks.get())
+        assertEquals(2, told())
+        assertTrue(store.find(b) != null)
         job.cancel()
     }
 

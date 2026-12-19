@@ -124,6 +124,9 @@ fun taskStatus(
     return status.copy(step = stepText(task))
 }
 
+/** The activity indicator's words for a task whose stop waits for Android's answer ([stopWaitsForAndroid]). */
+internal const val STOP_WAITS_LABEL = "Waiting for Android's answer"
+
 /** The line of a task whose system prompt is up while its stop is being dealt with. */
 internal const val STOP_PROMPT_LINE = "Stopping: waiting for Android's answer"
 
@@ -561,7 +564,9 @@ fun activitySummary(tasks: Collection<GameTask>, archive: Collection<ArchiveProg
     val failedPart = if (counts.failed > 0) "${counts.failed} failed" else null
     val anyFailed = counts.failed > 0
 
-    val needy = tasks.firstOrNull { it.state == TaskState.Installing } ?: tasks.firstOrNull { it.state is TaskState.ReadyToInstall }
+    // A prompt whose Stop was pressed is not one to confirm: QuestShelf waits for Android's answer.
+    val needy = tasks.firstOrNull { it.state == TaskState.Installing && !stopWaitsForAndroid(it) }
+        ?: tasks.firstOrNull { it.state is TaskState.ReadyToInstall }
     if (needy != null) {
         return Activity(
             headline = "Needs you",
@@ -588,7 +593,7 @@ fun activitySummary(tasks: Collection<GameTask>, archive: Collection<ArchiveProg
             jobsText = jobsText,
             failedText = failedPart,
             title = main.game.title,
-            status = shortTaskLabel(main.state).orEmpty(),
+            status = if (stopWaitsForAndroid(main)) STOP_WAITS_LABEL else shortTaskLabel(main.state).orEmpty(),
             fraction = measuredFraction(main.state),
             failed = anyFailed,
             working = true,
