@@ -286,7 +286,7 @@ fun StorageScreen(onOpenHelperSetup: () -> Unit = {}) {
                 item(key = "tidy") {
                     // Leftovers are only looked for once the installed apps were checked: no "nothing to clean up" before.
                     // ... and only by a measurement made with that list that has finished.
-                    val empty = cleanupEmpty(ledger.source, measuring, measuredWithList = snapshot?.appSizes?.isNotEmpty() == true)
+                    val empty = cleanupEmpty(ledger.source, measuring, leftoversLookedFor = snapshot?.leftoversLookedFor == true)
                     Column {
                         Text(
                             empty.text,

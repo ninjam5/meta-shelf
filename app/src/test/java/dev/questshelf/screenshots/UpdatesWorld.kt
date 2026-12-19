@@ -142,7 +142,7 @@ object UpdatesWorld {
                 lastCheckedAt = checkedAt(),
                 // The same rule the update check uses (UpdateCenter): no record, and Android names no other installer.
                 notOffered = listOfNotNull(
-                    gameDataRefusal(moon, 20, needsApkStep(moon, 20), record = null, otherInstaller = false)
+                    gameDataRefusal(moon, 20, needsApkStep(moon, 20), record = null, otherInstaller = false, installedUpdatedAt = null)
                         ?.let { NotOfferedUpdate(moon, it) },
                 ),
             ),

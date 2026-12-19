@@ -34,7 +34,7 @@ class InstallStatusReceiverTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun answer(status: Int, detail: String?): InstallResult.Failure {
-        val (id, result) = InstallStatusReceiver.newRequest()
+        val (id, result) = InstallStatusReceiver.newRequest("com.example.game")
         InstallStatusReceiver.bindSession(id, 4242)
         InstallStatusReceiver().onReceive(app, intent(id, status, sessionId = 4242, detail = detail))
         return result.getCompleted() as InstallResult.Failure
@@ -46,14 +46,13 @@ class InstallStatusReceiverTest {
     @Test
     fun anAnswerForAnotherSessionIsIgnoredAndTheJobKeepsWaitingForItsOwn() {
         // Game B's request; an earlier run of QuestShelf gave Android the same request id for game A's session.
-        val (id, result) = InstallStatusReceiver.newRequest()
+        val (id, result) = InstallStatusReceiver.newRequest("com.example.b")
         InstallStatusReceiver.bindSession(id, 2002)
 
-        InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_SUCCESS, sessionId = 1001))
+        InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_SUCCESS, sessionId = 1001, packageName = "com.example.a"))
         assertFalse("another session's Success completed this request", result.isCompleted)
-        // Nor does an answer that names no session at all, or a refusal for the other session.
-        InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_SUCCESS))
-        InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_FAILURE_ABORTED, sessionId = 1001))
+        // Nor does another session's refusal, even one that names this request's package.
+        InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_FAILURE_ABORTED, sessionId = 1001, packageName = "com.example.b"))
         assertFalse(result.isCompleted)
 
         // Its own answer completes it.
@@ -61,9 +60,39 @@ class InstallStatusReceiverTest {
         assertEquals(InstallResult.Success, result.getCompleted())
     }
 
+    // ---- R2: an answer without a session id still reaches its job, or nothing could end it ----
+
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun anInstallRequestTakesNoAnswerBeforeItsSessionIsKnown() {
-        val (id, result) = InstallStatusReceiver.newRequest()
+    fun anInstallAnswerWithoutASessionIdIsTakenForItsOwnPackage() {
+        // Before this fix such an answer was ignored, and the job waited for good.
+        val (id, result) = InstallStatusReceiver.newRequest("com.example.b")
+        InstallStatusReceiver.bindSession(id, 2002)
+        InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_SUCCESS, packageName = "com.example.b"))
+        assertEquals(InstallResult.Success, result.getCompleted())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun anInstallAnswerWithoutASessionIdOrAPackageIsTaken() {
+        val (id, result) = InstallStatusReceiver.newRequest("com.example.b")
+        InstallStatusReceiver.bindSession(id, 2002)
+        InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_FAILURE_ABORTED))
+        assertEquals(InstallResult.Cancelled, result.getCompleted())
+    }
+
+    @Test
+    fun anInstallAnswerWithoutASessionIdForAnotherPackageIsIgnored() {
+        val (id, result) = InstallStatusReceiver.newRequest("com.example.b")
+        InstallStatusReceiver.bindSession(id, 2002)
+        InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_SUCCESS, packageName = "com.example.a"))
+        assertFalse(result.isCompleted)
+        InstallStatusReceiver.forget(id)
+    }
+
+    @Test
+    fun anInstallRequestTakesNoAnswerOfAnotherSessionBeforeItsOwnIsKnown() {
+        val (id, result) = InstallStatusReceiver.newRequest("com.example.b")
         InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_SUCCESS, sessionId = 1001))
         assertFalse(result.isCompleted)
         InstallStatusReceiver.forget(id)
@@ -72,7 +101,7 @@ class InstallStatusReceiverTest {
     @Test
     fun aPromptForAnotherSessionDoesNotSayThisJobsPromptIsShown() {
         var shown = 0
-        val (id, result) = InstallStatusReceiver.newRequest(onPrompt = { shown++ })
+        val (id, result) = InstallStatusReceiver.newRequest("com.example.b", onPrompt = { shown++ })
         InstallStatusReceiver.bindSession(id, 2002)
         // Another session's prompt, which could not even be opened: neither "shown" nor a failure for this job.
         InstallStatusReceiver().onReceive(app, intent(id, PackageInstaller.STATUS_PENDING_USER_ACTION, sessionId = 1001))
@@ -96,7 +125,7 @@ class InstallStatusReceiverTest {
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun requestIdsOfOneRunAreUnique() {
-        val ids = (1..50).map { InstallStatusReceiver.newRequest().first }
+        val ids = (1..50).map { InstallStatusReceiver.newRequest("com.example.b").first }
         ids.forEach(InstallStatusReceiver::forget)
         assertEquals(ids.size, ids.toSet().size)
     }

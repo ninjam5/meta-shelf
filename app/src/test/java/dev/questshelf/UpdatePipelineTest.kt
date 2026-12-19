@@ -560,6 +560,33 @@ class UpdatePipelineTest {
         assertTrue(File(downloadFolder(v11), "beat.apk").isFile)
     }
 
+    @Test
+    fun anUpdateWhoseInstallStepCannotCheckWhatIsInstalledStopsWithoutSayingItChanged() {
+        placedEarlier(main10, "old main data")
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+        // The job decided on the first scan (version 10). When its install step scans again, the scan
+        // fails and Android cannot be asked about the package either: nothing is known.
+        installed.beforeScan = { n ->
+            if (n == 2) {
+                installed.failing = true
+                factsWork = false
+            }
+        }
+
+        manager.start(v11)
+
+        val state = finalState(v11)
+        assertEquals(
+            TaskState.Failed(
+                "QuestShelf could not check which version of Beat Game is installed just now, so nothing was installed " +
+                    "or changed. Press Try again.",
+            ),
+            state,
+        )
+        assertEquals(emptyList<String>(), events.toList())
+        assertEquals("old main data", File(obbDir, main10).readText())
+    }
+
     // ---- decisions rest on a scan of this run ----
 
     @Test

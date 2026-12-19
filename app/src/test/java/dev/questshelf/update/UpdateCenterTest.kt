@@ -135,7 +135,7 @@ class UpdateCenterTest {
         assertEquals(listOf("beat-data"), state.items.map { it.game.id })
         // The page can say why the other one is not offered.
         assertEquals(listOf("other-data"), state.notOffered.map { it.game.id })
-        assertTrue(state.notOffered.single().reason.contains("did not install Other data"))
+        assertTrue(state.notOffered.single().reason.contains("has no record that it installed the Other data that is on the headset now"))
     }
 
     @Test
@@ -151,7 +151,7 @@ class UpdateCenterTest {
 
         assertTrue(state.items.isEmpty())
         assertEquals(listOf("beat-data"), state.notOffered.map { it.game.id })
-        assertEquals(gameDataRefusal(beatData, 10, installsApk = false, record = InstallRecord(pkg, 10), otherInstaller = true), state.notOffered.single().reason)
+        assertEquals(gameDataRefusal(beatData, 10, installsApk = false, record = InstallRecord(pkg, 10), otherInstaller = true, installedUpdatedAt = null), state.notOffered.single().reason)
     }
 
     @Test

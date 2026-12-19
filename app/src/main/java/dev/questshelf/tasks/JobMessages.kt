@@ -1,6 +1,7 @@
 package dev.questshelf.tasks
 
 import dev.questshelf.download.FatalDownloadException
+import dev.questshelf.update.InstalledNow
 import dev.questshelf.util.formatBytes
 import java.io.EOFException
 import java.io.InterruptedIOException
@@ -92,6 +93,32 @@ fun downloadFailure(title: String, fileName: String, error: Throwable): TaskStat
     return TaskState.Failed(text)
 }
 
+/**
+ * The failed state when [title]'s download of [fileName] kept breaking off and the server sent the
+ * file from the beginning again on retries instead of continuing where it stopped (seen by the task
+ * manager), so each try had to start over. Says what was seen, not why.
+ */
+fun startedOverFailure(title: String, fileName: String): TaskState.Failed = TaskState.Failed(
+    "The connection to the server kept breaking off while $title downloaded, and the server sent $fileName from " +
+        "the beginning again each time instead of continuing where it stopped, so every try had to start over. " +
+        "Check the headset's Wi-Fi and that the server is still running, then press Try again. A server that can " +
+        "continue downloads where they stopped helps with large files.",
+)
+
+/**
+ * Why [title]'s job stopped before installing because what is installed is not what it decided on
+ * ([before]): it changed ([installedChangedText]), or it could not be checked just now ([now] is
+ * [InstalledNow.Unknown]: nothing is known to have changed). Nothing was installed or changed either
+ * way. Never suggests uninstalling.
+ */
+fun installedNotAsDecidedText(title: String, before: InstalledNow, now: InstalledNow): String =
+    if (now == InstalledNow.Unknown) {
+        "QuestShelf could not check which version of $title is installed just now, so nothing was installed or " +
+            "changed. Press Try again."
+    } else {
+        installedChangedText(title, before, now)
+    }
+
 /** Not enough free space to download [title]: what it needs, what is free, and how much to free where. */
 fun notEnoughSpaceText(title: String, neededBytes: Long, freeBytes: Long): String =
     "There is not enough free space to download $title: it needs about ${formatBytes(neededBytes)} free, and " +
@@ -121,10 +148,10 @@ enum class DeleteRefusal {
 /**
  * Whether "Delete download" may run for a task in [state]: null if it may, otherwise why not. The
  * rule of the game page and the Storage page. [committed]: the job is past its point of no return
- * (`JobGate`). Only the task manager knows that, so a page passes false. The task manager decides
- * for itself when a delete is confirmed (`GameTaskManager.deleteRefusal`): it refuses only states
- * this rule refuses too, or a committed job, and words its refusal with [deleteRefusedReason], so a
- * page is never less strict about a state and the words are the same whichever refused.
+ * (`JobGate`). Only the task manager knows that, so a page passes false. The task manager uses this
+ * same rule when a delete is confirmed (`GameTaskManager.deleteRefusalNow`, `stopForDelete`), with
+ * whether its job is committed, and words its refusal with [deleteRefusedReason], so a page and the
+ * task manager refuse the same states with the same words.
  */
 fun deleteRefusal(state: TaskState, committed: Boolean): DeleteRefusal? = when {
     state is TaskState.HandingOver || state == TaskState.Installing -> DeleteRefusal.WithAndroid
@@ -152,13 +179,3 @@ fun deleteRefusedReason(refusal: DeleteRefusal): String = when (refusal) {
 /** The notice when Delete download on [title]'s task is refused ([deleteRefusedReason]): the same words everywhere. */
 fun deleteRefusedText(title: String, refusal: DeleteRefusal): String =
     "Could not delete the download of $title: ${deleteRefusedReason(refusal)}"
-
-/** The task manager's refusal: [withAndroid] is [DeleteRefusal.WithAndroid], otherwise [DeleteRefusal.Installing]. */
-private fun refusalOf(withAndroid: Boolean): DeleteRefusal =
-    if (withAndroid) DeleteRefusal.WithAndroid else DeleteRefusal.Installing
-
-/** [deleteRefusedReason] as the task manager asks for it (`GameTaskManager.deleteRefusal` gives [withAndroid]). */
-fun deleteRefusedReason(withAndroid: Boolean): String = deleteRefusedReason(refusalOf(withAndroid))
-
-/** [deleteRefusedText] as the task manager asks for it (`GameTaskManager.deleteRefusal` gives [withAndroid]). */
-fun deleteRefusedText(title: String, withAndroid: Boolean): String = deleteRefusedText(title, refusalOf(withAndroid))

@@ -68,8 +68,10 @@ class UpdateCenter(
             val record = records.find(game.packageName)
             val installer = packageFacts.installerOf(game.packageName)
             val otherInstaller = installedByAnother(installer, ownPackage)
+            // When Android last installed it, if that is the version the list shows.
+            val updatedAt = packageFacts.installed(game.packageName)?.takeIf { it.versionCode == entry.versionCode }?.updatedAt
             // Game data the job would refuse to put on the headset: the same rule the job uses.
-            gameDataRefusal(game, entry.versionCode, needsApkStep(game, entry.versionCode), record, otherInstaller)?.let { reason ->
+            gameDataRefusal(game, entry.versionCode, needsApkStep(game, entry.versionCode), record, otherInstaller, updatedAt)?.let { reason ->
                 notOffered += NotOfferedUpdate(game, reason)
                 continue
             }
@@ -83,7 +85,7 @@ class UpdateCenter(
                 game = game,
                 installedVersionCode = entry.versionCode,
                 installedVersionName = entry.versionName,
-                plan = planUpdate(game, entry.versionCode, record, folder, otherInstaller = otherInstaller),
+                plan = planUpdate(game, entry.versionCode, record, folder, otherInstaller = otherInstaller, installedUpdatedAt = updatedAt),
                 installedByAnotherApp = installer != ownPackage,
             )
         }

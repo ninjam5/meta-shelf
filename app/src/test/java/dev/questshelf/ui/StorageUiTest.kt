@@ -263,11 +263,27 @@ class StorageUiTest {
 
     @Test
     fun aMeasurementMadeWithoutTheInstalledListDoesNotClaimThereIsNothingToCleanUp() {
-        // No sizes: the snapshot was measured before the installed list of this run was there, and
-        // leftovers are only looked for with that list.
-        show(world(tasks = emptyMap(), downloads = emptyList(), sized = false))
+        // The snapshot was measured before the installed list of this run was there, and leftovers
+        // are only looked for with that list (the snapshot says so; its app sizes do not matter).
+        show(world(tasks = emptyMap(), downloads = emptyList(), sized = false, lookedFor = false))
         openStorage()
         assertFalse(exists("No unfinished downloads or leftover game data"))
+        assertTrue(exists("Leftover game data is not listed yet"))
+    }
+
+    @Test
+    fun aMeasurementWithoutTheListDoesNotClaimItEvenWithAppSizes() {
+        show(world(tasks = emptyMap(), downloads = emptyList(), sized = true, lookedFor = false))
+        openStorage()
+        assertFalse(exists("No unfinished downloads or leftover game data"))
+    }
+
+    @Test
+    fun aMeasurementWithAListOfOnlySystemAppsSaysThereIsNothingToCleanUp() {
+        // A fresh scan that lists only system apps: no app sizes at all, yet leftovers were looked for.
+        show(world(tasks = emptyMap(), downloads = emptyList(), sized = false, systemAppsOnly = true))
+        openStorage()
+        assertTrue(exists("No unfinished downloads or leftover game data to clean up."))
     }
 
     @Test
@@ -425,19 +441,27 @@ class StorageUiTest {
         downloads: List<DownloadFolder> = listOf(DownloadFolder("fossify-gallery", 40 * mb), DownloadFolder("old-game", 300 * mb)),
         ledgerSource: LedgerSource = LedgerSource.Fresh,
         sized: Boolean = true,
+        /** The measurement shown looked for leftover game data with a fresh installed list. */
+        lookedFor: Boolean = true,
+        /** The fresh scan lists only system apps: no user app, so no app sizes. */
+        systemAppsOnly: Boolean = false,
         uninstall: (String) -> InstallResult = { InstallResult.Cancelled },
         archived: List<ArchivedApp> = emptyList(),
         archiveProgress: Map<String, ArchiveProgress> = emptyMap(),
         deleteDownloadFailure: Exception? = null,
         measuring: Boolean = false,
     ): FakeServices {
-        val apps = listOf(
-            InstalledApp("com.deepwell.echocaverns", "Echo Caverns", "1.0", 1),
-            InstalledApp("com.tinyplanet.orbitgolf", "Orbit Golf", "1.0", 1),
-        )
+        val apps = if (systemAppsOnly) {
+            emptyList()
+        } else {
+            listOf(
+                InstalledApp("com.deepwell.echocaverns", "Echo Caverns", "1.0", 1),
+                InstalledApp("com.tinyplanet.orbitgolf", "Orbit Golf", "1.0", 1),
+            )
+        }
         return FakeServices(
             catalog = catalog,
-            versions = apps.associate { it.packageName to it.versionCode },
+            versions = if (systemAppsOnly) mapOf("android" to 34L) else apps.associate { it.packageName to it.versionCode },
             apps = apps,
             tasks = tasks,
             snapshot = StorageSnapshot(
@@ -447,6 +471,7 @@ class StorageUiTest {
                 downloads = downloads,
                 leftovers = emptyList(),
                 exactSizes = true,
+                leftoversLookedFor = lookedFor,
             ),
             ledgerSource = ledgerSource,
             uninstallResult = uninstall,

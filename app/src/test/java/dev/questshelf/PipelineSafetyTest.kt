@@ -12,7 +12,10 @@ import dev.questshelf.install.InstalledLedger
 import dev.questshelf.install.InstalledVersions
 import dev.questshelf.install.ObbInstaller
 import dev.questshelf.storage.StorageRepository
+import dev.questshelf.tasks.DeleteRefusal
 import dev.questshelf.tasks.FailureKind
+import dev.questshelf.tasks.deleteRefusedReason
+import dev.questshelf.tasks.deleteRefusedText
 import dev.questshelf.tasks.FinishStep
 import dev.questshelf.tasks.GameTask
 import dev.questshelf.tasks.GameTaskManager
@@ -41,6 +44,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -133,6 +137,10 @@ class PipelineSafetyTest {
     @Volatile
     private var installerName: String? = null
 
+    /** Android names no installer at all (adb, SideQuest, or a system that does not say). */
+    @Volatile
+    private var noInstallerNamed = false
+
     /** The version each package's new APK installs as (what the downloaded file says about itself). */
     private val newVersion = ConcurrentHashMap<String, Long>()
 
@@ -162,6 +170,10 @@ class PipelineSafetyTest {
         @Volatile
         var honoursAbandon = false
 
+        /** Runs once the APK is copied, just before QuestShelf is asked whether it may commit. */
+        @Volatile
+        var beforeCommit: (() -> Unit)? = null
+
         /** Runs after the session is committed and before QuestShelf is told how to ask Android to drop it. */
         @Volatile
         var betweenCommitAndAbandonHandle: (() -> Unit)? = null
@@ -169,6 +181,7 @@ class PipelineSafetyTest {
         override suspend fun install(packageName: String, apks: List<File>, progress: InstallProgress): InstallResult {
             val size = apks.sumOf { it.length() }
             progress.copied(size, size)
+            beforeCommit?.invoke()
             if (!progress.mayCommit()) return InstallResult.Cancelled
             // Committed: from here only an answer to the prompt ends it.
             val answer = CompletableDeferred<Boolean>()
@@ -219,7 +232,7 @@ class PipelineSafetyTest {
         override fun installed(packageName: String): InstalledFacts? =
             installed.actual[packageName]?.let { InstalledFacts(it, SigningFacts(setOf("aaaa"), setOf("aaaa")), updatedAt[packageName]) }
 
-        override fun installerOf(packageName: String): String? = installerName ?: app.packageName
+        override fun installerOf(packageName: String): String? = if (noInstallerNamed) null else installerName ?: app.packageName
         override fun isInstalled(packageName: String): Boolean? = packageName in installed.actual
     }
 
@@ -915,7 +928,7 @@ class PipelineSafetyTest {
         assertEquals("the store game's own data", File(obbDir, main10).readText())
         assertTrue("$end", end is TaskState.Failed && end.blocked)
         val message = (end as TaskState.Failed).message
-        assertTrue(message, message.startsWith("Beat Game build 10 is already installed, and QuestShelf did not install it, so nothing was changed."))
+        assertTrue(message, message.startsWith("Beat Game build 10 is already installed, and QuestShelf has no record that it installed that build, so nothing was changed."))
         assertFalse(message, message.contains("uninstall", ignoreCase = true))
         assertTrue("touched the headset: $events", events.isEmpty())
         assertTrue(android.handedOver.isEmpty())
@@ -1145,6 +1158,67 @@ class PipelineSafetyTest {
         assertEquals("gave up after ${attempts.get()} attempts that each got further", TaskState.Done, end)
     }
 
+    /**
+     * R1. A home PC server that ignores Range (for example `python -m http.server`) makes every retry
+     * start the file over. Here each attempt gets further than every attempt before it, and the
+     * tenth gets through: each such attempt is progress, so the download finishes.
+     */
+    @Test
+    fun aNonResumingServerWhoseEveryAttemptGetsFurtherStillFinishes() {
+        newVersion["com.example.slow"] = 1
+        val attempts = AtomicInteger()
+        val manager = managerWithFetch { file, dest, _, _, onProgress ->
+            val n = attempts.incrementAndGet()
+            val part = File(dest.path + ".part")
+            // The server ignored Range: the downloader drops the part and starts over from 0.
+            val had = part.takeIf { it.isFile }?.length() ?: 0L
+            part.delete()
+            onProgress(0, file.size)
+            // Each attempt gets 100 bytes further than the one before; the tenth is whole.
+            val end = minOf(n * 100L, file.size)
+            part.writeText("x".repeat(end.toInt()))
+            onProgress(end, file.size)
+            if (end < file.size) throw IOException("connection dropped (had $had)")
+            part.renameTo(dest)
+        }
+        val g = Game(
+            id = "slow",
+            title = "Slow Game",
+            packageName = "com.example.slow",
+            versionCode = 1,
+            apks = listOf(RemoteFile(url = "http://192.168.1.2:8000/slow.apk", name = "slow.apk", size = 1_000)),
+        ).also { games[it.safeId] = it }
+
+        manager.start(g)
+
+        val end = runBlocking { withTimeout(20_000) { manager.tasks.first { it[g.id]?.state?.isBusy == false } } }[g.id]!!.state
+        assertEquals("gave up after ${attempts.get()} attempts, each further than all before", TaskState.Done, end)
+    }
+
+    @Test
+    fun aServerThatStartsEveryTryFromTheBeginningAndNeverGetsFurtherSaysSoWhenItGivesUp() {
+        val attempts = AtomicInteger()
+        val manager = managerWithFetch { file, dest, _, _, onProgress ->
+            attempts.incrementAndGet()
+            val part = File(dest.path + ".part")
+            part.delete()
+            onProgress(0, file.size)
+            part.writeText("x".repeat(300))
+            onProgress(300, file.size)
+            throw IOException("unexpected end of stream")
+        }
+        val g = game(1, apks = listOf(RemoteFile(url = server.url("/again.apk").toString(), name = "again.apk", size = 1_000)), id = "again", packageName = "com.example.again")
+
+        manager.start(g)
+
+        val end = runBlocking { withTimeout(20_000) { manager.tasks.first { it[g.id]?.state?.isBusy == false } } }[g.id]!!.state
+        assertTrue("$end", end is TaskState.Failed)
+        assertEquals(GameTaskManager.MAX_RETRIES + 1, attempts.get())
+        val message = (end as TaskState.Failed).message
+        assertTrue(message, message.contains("from the beginning"))
+        assertFalse(message, message.contains("What was downloaded is kept"))
+    }
+
     @Test
     fun aServerThatStartsOverEveryOtherAttemptStillRunsOutOfRetries() {
         val attempts = AtomicInteger()
@@ -1260,5 +1334,184 @@ class PipelineSafetyTest {
         assertEquals(TaskState.ReadyToInstall(ReadyWhy.Stopped), finalState(v11.id))
         assertEquals("Android was not asked to drop the install", 1, android.abandonRequests.value)
         assertEquals(10L, installed.actual[pkg])
+    }
+
+    // ---- J1/J2: Delete download is refused, never waited for, by the one rule ----
+
+    private fun awaitNotice(text: String) {
+        runBlocking { withTimeout(10_000) { notices.pending.first { all -> all.any { it.message == text } } } }
+    }
+
+    @Test
+    fun deleteDownloadPressedAsTheAppIsCommittedIsRefusedAtOnceInsteadOfWaitingForAndroid() {
+        android.answerAtOnce = false
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")))
+        // The user presses Delete download (and confirms) just as the copied app is committed.
+        android.beforeCommit = { m.cancel(v11.id) }
+
+        m.start(v11)
+
+        // Answered with a refusal while the system prompt is still open: nobody waits for Android.
+        awaitNotice(deleteRefusedText(v11.title, DeleteRefusal.WithAndroid))
+        assertEquals(TaskState.Installing, task(v11.id) { it?.state == TaskState.Installing }?.state)
+        assertTrue(File(m.downloadRoot, "${v11.safeId}/beat.apk").isFile)
+        assertEquals(0, android.abandonRequests.value)
+        android.confirm()
+        assertEquals(TaskState.Done, finalState(v11.id))
+    }
+
+    @Test
+    fun deleteDownloadWhileTheGameWaitsInLineForAnotherInstallIsRefused() {
+        android.answerAtOnce = false
+        newVersion["com.example.first"] = 1
+        val first = game(1, apks = listOf(serve("/first.apk", "FIRST")), id = "first", packageName = "com.example.first")
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")))
+        m.start(first)
+        task(first.id) { it?.state == TaskState.Installing }
+        m.start(v11)
+        task(v11.id) { it?.state is TaskState.WaitingForInstall }
+
+        m.cancel(v11.id)
+        val fromStorage = runCatching { runBlocking { m.deleteDownloadFolder(v11.safeId) } }.exceptionOrNull()
+
+        awaitNotice(deleteRefusedText(v11.title, DeleteRefusal.InLineToInstall))
+        assertEquals(deleteRefusedReason(DeleteRefusal.InLineToInstall), fromStorage?.message)
+        assertTrue(m.tasks.value[v11.id]?.state is TaskState.WaitingForInstall)
+        assertTrue(File(m.downloadRoot, "${v11.safeId}/beat.apk").isFile)
+        android.confirm("com.example.first")
+        task(v11.id) { it?.state == TaskState.Installing }
+        android.confirm()
+        assertEquals(TaskState.Done, finalState(v11.id))
+    }
+
+    @Test
+    fun deleteDownloadWhileGameDataIsPlacedIsRefusedAsInstalling() {
+        installed.actual = mapOf("android" to 34L)
+        installed.visible.value = installed.actual
+        newVersion[pkg] = 1
+        val first = game(1, apks = listOf(serve("/beat.apk", "APK 1")), obbs = listOf(serve("/main.1.$pkg.obb", "data one")))
+        val gate = CountDownLatch(1)
+        holdPlacing = gate
+        try {
+            m.start(first)
+            task(first.id) { it?.state is TaskState.PlacingData }
+            m.cancel(first.id)
+            awaitNotice(deleteRefusedText(first.title, DeleteRefusal.Installing))
+        } finally {
+            gate.countDown()
+        }
+        assertEquals(TaskState.Done, finalState(first.id))
+        assertEquals("data one", File(obbDir, "main.1.$pkg.obb").readText())
+    }
+
+    // ---- R3: a reinstall of the same version that names no installer ----
+
+    @Test
+    fun aReinstallOfTheSameVersionThatNamesNoInstallerMakesTheRecordNotCount() {
+        // QuestShelf installed version 10 (Android's time then: 1,000); later it was installed again
+        // through adb or SideQuest, which names no installer but changes Android's time.
+        placedEarlier(main10, "old main data")
+        records.update(pkg) { it.copy(installedAt = 1_000) }
+        updatedAt[pkg] = 5_000
+        noInstallerNamed = true
+        val entry = game(10, apks = listOf(serve("/beat.apk", "APK 10")), obbs = listOf(serve("/$main10", "other main data!")))
+
+        m.start(entry)
+        val end = finalState(entry.id)
+
+        assertTrue("$end", end is TaskState.Failed && end.blocked)
+        assertEquals("old main data", File(obbDir, main10).readText())
+        assertTrue(events.isEmpty())
+    }
+
+    @Test
+    fun withNoInstallerNamedQuestShelfsOwnRecordStillCounts() {
+        // Android names no installer, and its time is the one QuestShelf recorded (or the record is
+        // older than the time was kept): the record decides, as before.
+        placedEarlier(main10, "old main data")
+        records.update(pkg) { it.copy(installedAt = 1_000) }
+        updatedAt[pkg] = 1_000
+        noInstallerNamed = true
+        val entry = game(10, apks = listOf(serve("/beat.apk", "APK 10")), obbs = listOf(serve("/$main10", "fixed main data")))
+
+        m.start(entry)
+
+        assertEquals(TaskState.Done, finalState(entry.id))
+        assertEquals("fixed main data", File(obbDir, main10).readText())
+        assertTrue(android.handedOver.isEmpty())
+    }
+
+    @Test
+    fun questShelfsOwnInstallPassesItsOwnCheckOnTheRetryAfterItsDataFailed() {
+        installed.actual = mapOf("android" to 34L)
+        installed.visible.value = installed.actual
+        newVersion[pkg] = 10
+        failPlacing = main10
+        val entry = game(10, apks = listOf(serve("/beat.apk", "APK 10")), obbs = listOf(serve("/$main10", "main data")))
+
+        m.start(entry)
+        assertTrue(finalState(entry.id) is TaskState.Failed)
+        // Android installed the app; the record says so, with Android's own time.
+        assertEquals(10L, records.find(pkg)?.versionCode)
+        assertEquals(updatedAt[pkg], records.find(pkg)?.installedAt)
+
+        failPlacing = null
+        m.start(entry)
+
+        assertEquals(TaskState.Done, finalState(entry.id))
+        assertEquals("main data", File(obbDir, main10).readText())
+        assertEquals("the app was installed again", listOf(pkg), android.handedOver.toList())
+    }
+
+    // ---- R5: a catalog publish cannot bring back the task of a folder being deleted ----
+
+    @Test
+    fun aCatalogPublishedWhileAFolderWithoutATaskIsDeletedDoesNotBringItsTaskBack() {
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+        downloaded(v11, mapOf("beat.apk" to "APK 11", main11 to "new main data"))
+        val started = CountDownLatch(1)
+        deleteStarted = started
+        val hold = CountDownLatch(1)
+        holdDelete = hold
+
+        val deleting = scope.async { m.deleteDownloadFolder(v11.safeId) }
+        assertTrue(started.await(10, TimeUnit.SECONDS))
+        val restoring = m.restore(listOf(v11))
+        // While the folder is being deleted, the publish waits for it (it would otherwise find the
+        // folder still there and bring its task back).
+        val wentAhead = runBlocking { withTimeoutOrNull(2_000) { restoring.join() } } != null
+        hold.countDown()
+        runBlocking { withTimeout(10_000) { deleting.await() } }
+        runBlocking { withTimeout(10_000) { restoring.join() } }
+
+        assertFalse("the catalog publish went ahead while the folder was being deleted", wentAhead)
+        assertEquals(null, m.tasks.value[v11.id])
+        assertFalse(File(m.downloadRoot, v11.safeId).exists())
+    }
+
+    // ---- J3: no job starts on a folder Delete is removing, task or not ----
+
+    @Test
+    fun installPressedWhileAFolderWithoutATaskIsDeletedDoesNotStartAJobOnIt() {
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")), obbs = listOf(serve("/$main11", "new main data")))
+        // A download left from an earlier run; no task for it (the catalog was not published yet).
+        downloaded(v11, mapOf("beat.apk" to "APK 11", main11 to "new main data"))
+        val started = CountDownLatch(1)
+        deleteStarted = started
+        val hold = CountDownLatch(1)
+        holdDelete = hold
+
+        val deleting = scope.async { m.deleteDownloadFolder(v11.safeId) }
+        assertTrue(started.await(10, TimeUnit.SECONDS))
+        // The user presses Install on the game right then.
+        m.start(v11)
+        hold.countDown()
+        runBlocking { withTimeout(10_000) { deleting.await() } }
+
+        assertTrue("a job started on a folder being deleted: ${states(v11.id)}", states(v11.id).none { it is TaskState.Preparing })
+        assertEquals(null, m.tasks.value[v11.id])
+        assertTrue(android.handedOver.isEmpty())
+        assertTrue("downloaded again into the folder: $requested", requested.isEmpty())
+        assertFalse(File(m.downloadRoot, v11.safeId).exists())
     }
 }

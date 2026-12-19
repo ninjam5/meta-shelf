@@ -1,6 +1,7 @@
 package dev.questshelf.tasks
 
 import dev.questshelf.download.FatalDownloadException
+import dev.questshelf.update.InstalledNow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -186,6 +187,31 @@ class JobMessagesTest {
     }
 
     @Test
+    fun aRecheckThatCannotTellWhatIsInstalledDoesNotSayItChanged() {
+        val unknown = installedNotAsDecidedText("Beat Game", InstalledNow.Version(10), InstalledNow.Unknown)
+        assertEquals(
+            "QuestShelf could not check which version of Beat Game is installed just now, so nothing was installed or " +
+                "changed. Press Try again.",
+            unknown,
+        )
+        assertFalse(unknown, unknown.contains("changed on the headset"))
+        val changed = installedNotAsDecidedText("Beat Game", InstalledNow.Version(10), InstalledNow.Version(12))
+        assertEquals(installedChangedText("Beat Game", InstalledNow.Version(10), InstalledNow.Version(12)), changed)
+        assertTrue(changed, changed.contains("changed on the headset"))
+    }
+
+    @Test
+    fun aServerThatStartsEveryTryOverIsSaidPlainly() {
+        val failed = startedOverFailure("Beat Game", "beat.apk")
+        assertFalse(failed.blocked)
+        assertTrue(failed.message, failed.message.contains("kept breaking off"))
+        assertTrue(failed.message, failed.message.contains("sent beat.apk from the beginning again"))
+        assertTrue(failed.message, failed.message.contains("press Try again"))
+        // Nothing is kept from a try that started over: it does not say so.
+        assertFalse(failed.message, failed.message.contains("is kept"))
+    }
+
+    @Test
     fun aDeleteThatMustWaitSaysWhyThatNothingWasDeletedAndWhatToDo() {
         // Written to follow the Storage page's "Could not delete the download of X: ".
         val withAndroid = deleteRefusedReason(DeleteRefusal.WithAndroid)
@@ -203,10 +229,7 @@ class JobMessagesTest {
             "Could not delete the download of Beat Game: " + deleteRefusedReason(DeleteRefusal.Installing),
             deleteRefusedText("Beat Game", DeleteRefusal.Installing),
         )
-        // The task manager's two answers are worded by the very same sentences.
-        assertEquals(deleteRefusedReason(DeleteRefusal.WithAndroid), deleteRefusedReason(withAndroid = true))
-        assertEquals(deleteRefusedReason(DeleteRefusal.Installing), deleteRefusedReason(withAndroid = false))
-        assertEquals(deleteRefusedText("Beat Game", DeleteRefusal.WithAndroid), deleteRefusedText("Beat Game", withAndroid = true))
+        // The task manager uses these same functions (PipelineSafetyTest checks each refusal there).
         for (refusal in DeleteRefusal.entries) {
             val text = deleteRefusedReason(refusal)
             assertFalse(text, text.contains("uninstall", ignoreCase = true))

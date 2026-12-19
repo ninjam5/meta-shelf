@@ -32,7 +32,10 @@ data class RecordedFile(
  * `Android/obb/<package>` for an installed version; only these, and expansion files replaced by a
  * newer number, may ever be removed by an update. [checked] are files QuestShelf found already
  * there and hashed, so they are not hashed again. [pending] are files placed for updates that
- * have not finished; they are not the installed version's (see [PendingUpdate]).
+ * have not finished; they are not the installed version's (see [PendingUpdate]). [installedAt] is
+ * when Android says it installed QuestShelf's install of [versionCode] (its `lastUpdateTime`, read
+ * after Android accepted the APK); 0 if not known (an older record, or Android did not say). A
+ * later install time means the package was installed again since, by something else.
  */
 @Serializable
 data class InstallRecord(
@@ -41,6 +44,7 @@ data class InstallRecord(
     val placed: List<RecordedFile> = emptyList(),
     val checked: List<RecordedFile> = emptyList(),
     val pending: List<PendingUpdate> = emptyList(),
+    val installedAt: Long = 0,
 )
 
 /**
