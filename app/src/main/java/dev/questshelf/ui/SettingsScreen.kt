@@ -239,14 +239,14 @@ private fun ArchiveHelperCard() {
                 when (state) {
                     HelperState.NotConnected, is HelperState.NotConnectedAtStart, is HelperState.Failed ->
                         PrimaryButton(onClick = { container.helper.connect() }) { Text("Connect") }
-                    HelperState.Connecting, HelperState.WaitingForApproval, HelperState.Connected ->
+                    HelperState.Connecting, is HelperState.WaitingForApproval, HelperState.Connected ->
                         SecondaryButton(onClick = { container.helper.disconnect() }) {
                             Text(if (state == HelperState.Connected) "Disconnect" else "Stop")
                         }
                 }
             }
-            if (state == HelperState.WaitingForApproval) {
-                ApprovalCountdown()
+            (state as? HelperState.WaitingForApproval)?.let { waiting ->
+                ApprovalCountdown(waiting.sinceMs)
             }
         }
     }
@@ -254,14 +254,14 @@ private fun ArchiveHelperCard() {
 
 /**
  * How long the headset keeps waiting for "Allow USB debugging?" to be answered: a bar that runs
- * down over [HelperState.APPROVAL_WINDOW_MS] from when the wait began. Plain words only.
+ * down over [HelperState.APPROVAL_WINDOW_MS] from [sinceMs], when the connection attempt began (it
+ * comes with the helper's state, so leaving and reopening the page does not restart it). Plain
+ * words only.
  */
 @Composable
-private fun ApprovalCountdown() {
-    val clock = LocalClock.current
-    val since = remember { clock() }
+private fun ApprovalCountdown(sinceMs: Long) {
     val now = rememberNow(1_000)
-    val left = approvalTimeLeft(now - since)
+    val left = approvalTimeLeft(now - sinceMs)
     Spacer(Modifier.height(10.dp))
     ProgressBar(left.toFloat() / HelperState.APPROVAL_WINDOW_MS, Modifier.fillMaxWidth())
     Spacer(Modifier.height(6.dp))
@@ -289,7 +289,7 @@ internal fun helperStatusText(state: HelperState): String = when (state) {
     // Calm on purpose: nobody pressed Connect, so nothing failed from the user's point of view.
     is HelperState.NotConnectedAtStart -> "Not connected. ${state.advice}"
     HelperState.Connecting -> "Connecting..."
-    HelperState.WaitingForApproval ->
+    is HelperState.WaitingForApproval ->
         "Waiting for you: choose Allow in the \"Allow USB debugging?\" prompt in the headset, with Always allow ticked."
     HelperState.Connected -> "Connected. Archive is available on the Storage page."
     is HelperState.Failed -> "Not connected. ${state.reason}"

@@ -5,10 +5,13 @@ import dev.questshelf.util.formatBytes
 import dev.questshelf.util.formatDate
 import java.time.ZoneId
 
-/** "Archived 19 Dec 2026  ·  freed about 4.1 GB" for a row in the archived list. */
+/**
+ * "Archived 19 Dec 2026  ·  freed about 4.1 GB" for a row in the archived list. A record whose saves
+ * were not confirmed kept says "Removed 19 Dec 2026", like the heading it is listed under.
+ */
 fun archivedSummary(record: ArchivedApp, zone: ZoneId = ZoneId.systemDefault()): String =
     listOfNotNull(
-        "Archived ${formatDate(record.archivedAt, zone)}",
+        (if (record.keptConfirmed) "Archived " else "Removed ") + formatDate(record.archivedAt, zone),
         if (record.freedBytes > 0) "freed about ${formatBytes(record.freedBytes)}" else null,
     ).joinToString("  ·  ")
 
@@ -152,3 +155,10 @@ fun archiveProgressText(progress: ArchiveProgress): String {
     val doing = if (progress.work == ArchiveWork.Archiving) "Archiving" else "Deleting the kept data of"
     return "$doing ${progress.label}: $what (step ${progress.step} of ${progress.of})"
 }
+
+/**
+ * How much of a running archive or "Delete kept data" is done, 0 to 1, for its bar: the steps
+ * before the current one. "Step 1 of 8" has started, not finished, so its bar is empty.
+ */
+fun archiveProgressFraction(progress: ArchiveProgress): Float =
+    if (progress.of > 0) ((progress.step - 1).toFloat() / progress.of).coerceIn(0f, 1f) else 0f

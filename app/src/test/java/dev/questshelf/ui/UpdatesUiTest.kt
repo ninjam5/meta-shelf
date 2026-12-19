@@ -19,6 +19,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.isDialog
 import dev.questshelf.data.Catalog
 import dev.questshelf.data.CatalogState
+import dev.questshelf.install.LedgerSource
 import dev.questshelf.screenshots.FakeServices
 import dev.questshelf.screenshots.UpdatesWorld
 import dev.questshelf.tasks.GameTask
@@ -163,12 +164,30 @@ class UpdatesUiTest {
 
     @Test
     fun theNoteAboutAnotherInstallerIsShownOnlyWhereItApplies() {
-        show(UpdatesWorld.services())
+        show(UpdatesWorld.services(tasks = emptyMap()))
         openUpdates()
         assertEquals(2, count(hasText(INSTALLED_ELSEWHERE_NOTE)))
         assertEquals(1, count(row("Orbit Golf") and hasText(INSTALLED_ELSEWHERE_NOTE)))
         assertEquals(1, count(row("Rhythm Forge") and hasText(INSTALLED_ELSEWHERE_NOTE)))
         assertEquals(0, count(row("Starfall Racers") and hasText(INSTALLED_ELSEWHERE_NOTE)))
+    }
+
+    @Test
+    fun aRefusedUpdateKeepsTheInstallerNoteBehindDetails() {
+        // Rhythm Forge was refused (another publisher): the refusal already says why, so the general
+        // note about another installer waits behind Details instead of adding a fourth paragraph.
+        show(UpdatesWorld.services())
+        openUpdates()
+        val rhythm = row("Rhythm Forge")
+        composeRule.onNode(hasScrollAction()).performScrollToNode(rhythm)
+        composeRule.onNode(rhythm and hasText(differentPublisherText("Rhythm Forge"))).assertExists()
+        assertEquals(0, count(rhythm and hasText(INSTALLED_ELSEWHERE_NOTE)))
+        // Orbit Golf has no refusal: its note stays in view.
+        assertEquals(1, count(row("Orbit Golf") and hasText(INSTALLED_ELSEWHERE_NOTE)))
+
+        composeRule.onNode(hasText("Details") and hasClickAction() and hasAnyAncestor(rhythm)).performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, count(rhythm and hasText(INSTALLED_ELSEWHERE_NOTE)))
     }
 
     @Test
@@ -282,6 +301,22 @@ class UpdatesUiTest {
         assertEquals(0, count(hasText("Update all")))
         assertEquals(1, count(hasText("Check for updates") and hasClickAction()))
         assertEquals(0, count(hasText("New ", substring = true)))
+    }
+
+    @Test
+    fun aFailedFirstScanIsNotCalledUpToDate() {
+        val world = FakeServices(
+            catalog = CatalogState(catalog = Catalog(games = UpdatesWorld.games)),
+            updates = UpdatesState(lastCheckedAt = UpdatesWorld.checkedAt()),
+            ledgerSource = LedgerSource.ScanFailed,
+            scannedAt = null,
+            scanError = "the package manager did not answer",
+        )
+        show(world)
+        openUpdates()
+        assertEquals(0, count(hasText("Everything is up to date")))
+        composeRule.onNodeWithText("Couldn't check for updates").assertExists()
+        composeRule.onNodeWithText(COULD_NOT_SCAN_TEXT).assertExists()
     }
 
     @Test

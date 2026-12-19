@@ -3,10 +3,13 @@ package dev.questshelf.ui
 import dev.questshelf.data.Catalog
 import dev.questshelf.data.CatalogState
 import dev.questshelf.data.Game
+import dev.questshelf.install.InstalledLedger
+import dev.questshelf.install.LedgerEntry
 import dev.questshelf.install.LedgerSource
 import dev.questshelf.tasks.GameTask
 import dev.questshelf.tasks.TaskState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -61,6 +64,42 @@ class ScreenTextTest {
     }
 
     @Test
+    fun withoutAKnownListOfInstalledAppsTheLibraryDoesNotGuess() {
+        val entry = LedgerEntry("com.example.a", "A", 1, firstSeenAt = 0, versionChangedAt = 0)
+        val firstScanFailed = InstalledLedger(source = LedgerSource.ScanFailed, error = "no answer")
+        val notYet = InstalledLedger(source = LedgerSource.None, scanning = true)
+        // Known: a scan of this run, or a saved or last good list with apps on it.
+        for (known in listOf(
+            InstalledLedger(source = LedgerSource.Fresh),
+            InstalledLedger(listOf(entry), source = LedgerSource.Saved),
+            InstalledLedger(listOf(entry), source = LedgerSource.ScanFailed),
+        )) {
+            assertNull(unknownInstallLabel(known))
+            assertNull(filterNeedsListText(known))
+        }
+        assertEquals("Checking if installed…", unknownInstallLabel(notYet))
+        assertEquals("Checking if installed…", unknownInstallLabel(InstalledLedger(source = LedgerSource.Saved)))
+        assertEquals("Install status not known", unknownInstallLabel(firstScanFailed))
+        assertEquals("Checking if installed…", unknownInstallLabel(firstScanFailed.copy(scanning = true)))
+
+        val state = CatalogState(catalog = Catalog(games = emptyList()))
+        val failedText = filterNeedsListText(firstScanFailed)!!
+        assertTrue(failedText, failedText.contains("could not check which apps are installed"))
+        assertTrue(filterNeedsListText(notYet)!!.contains("still checking"))
+        assertEquals(
+            LibraryView.FilterNeedsList(failedText),
+            libraryView(state, 5, 0, "", LibraryFilter.Installed, null, false, filterNeedsList = failedText),
+        )
+        // Even when every title "matches" (nothing is listed as installed), the filter does not answer.
+        assertEquals(
+            LibraryView.FilterNeedsList(failedText),
+            libraryView(state, 5, 5, "", LibraryFilter.NotInstalled, null, false, filterNeedsList = failedText),
+        )
+        // Without a status filter, the grid is shown as usual.
+        assertEquals(LibraryView.Grid, libraryView(state, 5, 5, "", null, null, false, filterNeedsList = failedText))
+    }
+
+    @Test
     fun aSavedCopySaysWhenItWasSaved() {
         val now = 1_766_150_000_000L
         assertNull(savedCopyText(CatalogState(), now, zone))
@@ -72,13 +111,26 @@ class ScreenTextTest {
 
     @Test
     fun upToDateOnlyWhenItIsKnown() {
-        assertEquals(UpdatesEmpty.LookingAtInstalled, updatesEmptyState(true, false, null, LedgerSource.None))
-        assertEquals(UpdatesEmpty.Checking, updatesEmptyState(false, true, null, LedgerSource.Fresh))
-        assertEquals(UpdatesEmpty.Checking, updatesEmptyState(true, true, null, LedgerSource.Fresh))
-        assertEquals(UpdatesEmpty.Checking, updatesEmptyState(false, false, null, LedgerSource.Saved))
-        assertEquals(UpdatesEmpty.CouldNotCheck, updatesEmptyState(false, false, "offline", LedgerSource.Fresh))
-        assertEquals(UpdatesEmpty.UpToDate, updatesEmptyState(true, false, null, LedgerSource.Fresh))
-        assertEquals(UpdatesEmpty.UpToDate, updatesEmptyState(true, false, null, LedgerSource.Saved))
+        assertEquals(UpdatesEmpty.LookingAtInstalled, updatesEmptyState(true, false, null, LedgerSource.None, 0))
+        assertEquals(UpdatesEmpty.Checking, updatesEmptyState(false, true, null, LedgerSource.Fresh, 3))
+        assertEquals(UpdatesEmpty.Checking, updatesEmptyState(true, true, null, LedgerSource.Fresh, 3))
+        assertEquals(UpdatesEmpty.Checking, updatesEmptyState(false, false, null, LedgerSource.Saved, 3))
+        assertEquals(UpdatesEmpty.CouldNotCheck, updatesEmptyState(false, false, "offline", LedgerSource.Fresh, 3))
+        assertEquals(UpdatesEmpty.UpToDate, updatesEmptyState(true, false, null, LedgerSource.Fresh, 3))
+        assertEquals(UpdatesEmpty.UpToDate, updatesEmptyState(true, false, null, LedgerSource.Saved, 3))
+    }
+
+    @Test
+    fun aFailedFirstScanIsNeverUpToDate() {
+        // The very first scan failed: nothing is known about what is installed.
+        org.junit.Assert.assertNotEquals(UpdatesEmpty.UpToDate, updatesEmptyState(true, false, null, LedgerSource.ScanFailed, 0))
+        assertEquals(UpdatesEmpty.CouldNotScan, updatesEmptyState(true, false, null, LedgerSource.ScanFailed, 0))
+        assertEquals(UpdatesEmpty.LookingAtInstalled, updatesEmptyState(true, false, null, LedgerSource.Saved, 0))
+        // A later scan failed, but the last good list is known: the answer rests on it.
+        assertEquals(UpdatesEmpty.UpToDate, updatesEmptyState(true, false, null, LedgerSource.ScanFailed, 3))
+        // A check that is running says so first.
+        assertEquals(UpdatesEmpty.Checking, updatesEmptyState(true, true, null, LedgerSource.ScanFailed, 0))
+        assertFalse(COULD_NOT_SCAN_TEXT.contains("up to date"))
     }
 
     // ---- Settings ----

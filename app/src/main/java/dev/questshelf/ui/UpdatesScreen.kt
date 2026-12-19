@@ -114,7 +114,7 @@ fun UpdatesScreen(onOpen: (Game) -> Unit) {
         Spacer(Modifier.height(8.dp))
 
         if (state.items.isEmpty()) {
-            val empty = updatesEmptyState(catalog.catalog != null, state.checking, state.error, ledger.source)
+            val empty = updatesEmptyState(catalog.catalog != null, state.checking, state.error, ledger.source, ledger.entries.size)
             Box(Modifier.fillMaxSize().padding(bottom = 48.dp), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     when (empty) {
@@ -130,7 +130,7 @@ fun UpdatesScreen(onOpen: (Game) -> Unit) {
                             Text("Checking for updates…", style = MaterialTheme.typography.titleMedium)
                             Quip(QuipSituation.CheckingUpdates, key = "updates")
                         }
-                        UpdatesEmpty.CouldNotCheck -> {
+                        UpdatesEmpty.CouldNotCheck, UpdatesEmpty.CouldNotScan -> {
                             Text(
                                 "Couldn't check for updates",
                                 style = MaterialTheme.typography.titleMedium,
@@ -138,7 +138,11 @@ fun UpdatesScreen(onOpen: (Game) -> Unit) {
                             )
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                "QuestShelf needs your library to compare with what is installed. The reason is above.",
+                                if (empty == UpdatesEmpty.CouldNotScan) {
+                                    COULD_NOT_SCAN_TEXT
+                                } else {
+                                    "QuestShelf needs your library to compare with what is installed. The reason is above."
+                                },
                                 modifier = Modifier.widthIn(max = 560.dp),
                                 color = muted,
                                 textAlign = TextAlign.Center,
@@ -188,6 +192,17 @@ internal fun updateSummaryLine(item: AvailableUpdate): String {
     ).joinToString("  ·  ")
 }
 
+/**
+ * Whether the row shows the note that another app installed the game. When this update was refused
+ * ([TaskState.Failed] with `blocked`), the refusal under it already says why, so the general note
+ * waits behind Details ([details] open) rather than adding another paragraph.
+ */
+internal fun showInstallerNote(item: AvailableUpdate, task: GameTask?, details: Boolean): Boolean {
+    if (!item.installedByAnotherApp) return false
+    val refused = (task?.state as? TaskState.Failed)?.blocked == true
+    return !refused || details
+}
+
 @Composable
 private fun UpdateRow(item: AvailableUpdate, task: GameTask?, onClick: () -> Unit) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
@@ -213,7 +228,7 @@ private fun UpdateRow(item: AvailableUpdate, task: GameTask?, onClick: () -> Uni
                         Text(line, style = MaterialTheme.typography.bodySmall, color = muted)
                     }
                 }
-                if (item.installedByAnotherApp) {
+                if (showInstallerNote(item, task, details)) {
                     Spacer(Modifier.height(4.dp))
                     Text(INSTALLED_ELSEWHERE_NOTE, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary)
                 }

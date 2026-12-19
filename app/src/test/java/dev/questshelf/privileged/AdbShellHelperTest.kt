@@ -137,10 +137,26 @@ class AdbShellHelperTest {
             link
         }, hintMs = 50)
         helper.connect()
-        assertEquals(HelperState.WaitingForApproval, helper.awaitState { it == HelperState.WaitingForApproval })
+        assertTrue(helper.awaitState { it is HelperState.WaitingForApproval } is HelperState.WaitingForApproval)
 
         approved.countDown()
         assertEquals(HelperState.Connected, helper.awaitState { it == HelperState.Connected })
+    }
+
+    @Test
+    fun theApprovalWaitCarriesWhenTheAttemptBegan() {
+        // The countdown on the Settings page reads this, so opening the page again does not restart it.
+        val approved = CountDownLatch(1)
+        val clock = java.util.concurrent.atomic.AtomicLong(1_000_000)
+        val helper = AdbShellHelper(scope, {
+            approved.await(5, TimeUnit.SECONDS)
+            shellLink()
+        }, Dispatchers.IO, approvalHintDelayMs = 50, clock = clock::get)
+        helper.connect()
+        clock.set(1_060_000)
+        assertEquals(HelperState.WaitingForApproval(sinceMs = 1_000_000), helper.awaitState { it is HelperState.WaitingForApproval })
+        approved.countDown()
+        helper.awaitState { it == HelperState.Connected }
     }
 
     @Test
@@ -152,7 +168,7 @@ class AdbShellHelperTest {
         helper.awaitSettled()
         Thread.sleep(400)
         watcher.cancel()
-        assertTrue("states: $seen", HelperState.WaitingForApproval !in seen)
+        assertTrue("states: $seen", seen.none { it is HelperState.WaitingForApproval })
         assertEquals(HelperState.Connected, helper.state.value)
     }
 

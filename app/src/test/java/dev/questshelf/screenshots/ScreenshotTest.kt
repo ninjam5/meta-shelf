@@ -512,6 +512,25 @@ class ScreenshotTest {
     }
 
     @Test
+    fun storageDownloadInUse() {
+        // A download folder whose task is moving game data: marked busy, no Delete.
+        val base = storageWorld()
+        val catalog = demoCatalog()
+        val gallery = game(catalog, "fossify-gallery")
+        val world = FakeServices(
+            catalog = catalog,
+            versions = base.installedApps.versions.value,
+            apps = base.installedApps.apps.value,
+            snapshot = base.storage.snapshot.value,
+            tasks = mapOf(gallery.id to GameTask(gallery, TaskState.PlacingData(1, 1, 6_000_000, 15_400_000))),
+        ).also { base.close() }
+        show(world)
+        openTab("Storage")
+        composeRule.onNodeWithText("In use by the install", substring = true).assertExists()
+        capture("33-storage-download-in-use.png")
+    }
+
+    @Test
     fun gameDetailUpdate() {
         show(UpdatesWorld.services(tasks = emptyMap()))
         composeRule.onNodeWithTag("rail-Updates").performClick()

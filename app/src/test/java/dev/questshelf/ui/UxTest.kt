@@ -584,7 +584,7 @@ class UxTest {
             archiveProgress = mapOf("com.deepwell.echo" to ArchiveProgress(ArchiveWork.Archiving, "Echo Caverns", 5, 8)),
             // A download is listed, so the page is not "all tidy" (that one may be playful).
             snapshot = StorageSnapshot(100, 50, emptyMap(), listOf(DownloadFolder("old-game", 100)), emptyList(), exactSizes = true),
-            helperState = HelperState.WaitingForApproval,
+            helperState = HelperState.WaitingForApproval(now),
             canInstall = false,
         )
         world.notices.show("Could not uninstall Bravo: The system blocked this uninstall")

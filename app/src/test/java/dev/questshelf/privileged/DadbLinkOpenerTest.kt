@@ -70,7 +70,7 @@ class DadbLinkOpenerTest {
         val adbd = adbd(FakeAdbd.NewKey.Approve(rememberIt = true, delayMs = 600))
         val first = helper(adbd.port, hintMs = 200)
         first.connect()
-        assertEquals(HelperState.WaitingForApproval, first.awaitState { it == HelperState.WaitingForApproval })
+        assertTrue(first.awaitState { it is HelperState.WaitingForApproval } is HelperState.WaitingForApproval)
         assertEquals(HelperState.Connected, first.awaitState { it == HelperState.Connected })
         assertEquals(1, adbd.prompts)
         assertEquals(listOf("id"), adbd.commands.toList())
