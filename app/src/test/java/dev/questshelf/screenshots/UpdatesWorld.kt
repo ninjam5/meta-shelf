@@ -10,9 +10,11 @@ import dev.questshelf.tasks.TaskState
 import dev.questshelf.update.AvailableUpdate
 import dev.questshelf.update.DiskFile
 import dev.questshelf.update.InstallRecord
+import dev.questshelf.update.NotOfferedUpdate
 import dev.questshelf.update.RecordedFile
 import dev.questshelf.update.UpdatesState
 import dev.questshelf.update.availableUpdates
+import dev.questshelf.update.dataOnlyRefusal
 import dev.questshelf.update.differentPublisherText
 import dev.questshelf.update.planUpdate
 
@@ -113,4 +115,32 @@ object UpdatesWorld {
         tasks = tasks,
         updates = UpdatesState(items = items(only), checking = checking, lastCheckedAt = checkedAt()),
     )
+
+    /**
+     * A newer entry with game data and no app file, for a game another app installed: the job would
+     * refuse it (dataOnlyRefusal), so it is not offered as an update.
+     */
+    val moon = Game(
+        id = "moon-atlas", title = "Moon Atlas", packageName = "com.lunarforge.moonatlas",
+        versionCode = 21, versionName = "2.1", developer = "Lunar Forge",
+        obbs = listOf(file("main.21.com.lunarforge.moonatlas.obb", 2150 * MB)),
+    )
+
+    /** Orbit Golf has an update; Moon Atlas's newer entry is not offered ([moon]). Nothing is running. */
+    fun notOfferedServices(): FakeServices {
+        val all = listOf(orbit, moon)
+        return FakeServices(
+            catalog = CatalogState(catalog = Catalog(name = "My games", games = all), sourceLabel = "$HOST/catalog.json"),
+            versions = mapOf(orbit.packageName to 10L, moon.packageName to 20L),
+            apps = listOf(
+                InstalledApp(orbit.packageName, orbit.title, "1.0", 10),
+                InstalledApp(moon.packageName, moon.title, "2.0", 20),
+            ),
+            updates = UpdatesState(
+                items = items(listOf(orbit)),
+                lastCheckedAt = checkedAt(),
+                notOffered = listOfNotNull(dataOnlyRefusal(moon, 20, null)?.let { NotOfferedUpdate(moon, it) }),
+            ),
+        )
+    }
 }

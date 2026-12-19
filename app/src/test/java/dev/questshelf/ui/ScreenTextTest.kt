@@ -6,8 +6,9 @@ import dev.questshelf.data.Game
 import dev.questshelf.install.InstalledLedger
 import dev.questshelf.install.LedgerEntry
 import dev.questshelf.install.LedgerSource
-import dev.questshelf.tasks.GameTask
 import dev.questshelf.tasks.TaskState
+import dev.questshelf.update.NotOfferedUpdate
+import dev.questshelf.update.UpdatesState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -126,11 +127,35 @@ class ScreenTextTest {
         org.junit.Assert.assertNotEquals(UpdatesEmpty.UpToDate, updatesEmptyState(true, false, null, LedgerSource.ScanFailed, 0))
         assertEquals(UpdatesEmpty.CouldNotScan, updatesEmptyState(true, false, null, LedgerSource.ScanFailed, 0))
         assertEquals(UpdatesEmpty.LookingAtInstalled, updatesEmptyState(true, false, null, LedgerSource.Saved, 0))
-        // A later scan failed, but the last good list is known: the answer rests on it.
-        assertEquals(UpdatesEmpty.UpToDate, updatesEmptyState(true, false, null, LedgerSource.ScanFailed, 3))
+        // The latest scan of this run failed, but a list is known (saved by an earlier run, or the last
+        // good one): the page never claims up to date on it; it says what it rests on.
+        org.junit.Assert.assertNotEquals(UpdatesEmpty.UpToDate, updatesEmptyState(true, false, null, LedgerSource.ScanFailed, 3))
+        assertEquals(UpdatesEmpty.ScanFailedListShown, updatesEmptyState(true, false, null, LedgerSource.ScanFailed, 3))
+        val now = 1_766_150_000_000L
+        assertEquals(
+            "The installed apps could not be checked just now, so this rests on the list from 20 min ago. Press Check " +
+                "for updates to try again.",
+            scanFailedListText(now - 20 * 60_000, now, zone),
+        )
+        assertTrue(scanFailedListText(null, now, zone).contains("a list saved earlier"))
+        for (text in listOf(SCAN_FAILED_LIST_TITLE, scanFailedListText(null, now, zone))) {
+            assertFalse(text, text.contains("up to date", ignoreCase = true))
+        }
         // A check that is running says so first.
         assertEquals(UpdatesEmpty.Checking, updatesEmptyState(true, true, null, LedgerSource.ScanFailed, 0))
         assertFalse(COULD_NOT_SCAN_TEXT.contains("up to date"))
+    }
+
+    @Test
+    fun aNewerEntryThatIsNotOfferedIsListedNotCalledUpToDate() {
+        val moon = Game(id = "moon", title = "Moon Atlas", packageName = "com.lunarforge.moonatlas", versionCode = 21, versionName = "2.1")
+        val notOffered = NotOfferedUpdate(moon, "why")
+        assertFalse(updatesHasRows(UpdatesState()))
+        assertTrue(updatesHasRows(UpdatesState(notOffered = listOf(notOffered))))
+        assertEquals("Installed 2.0 (build 20)  →  Your library: 2.1 (build 21)", notOfferedVersionLine(notOffered, "2.0", 20))
+        assertEquals("Installed build 20  →  Your library: 2.1 (build 21)", notOfferedVersionLine(notOffered, "", 20))
+        assertEquals("Your library: 2.1 (build 21)", notOfferedVersionLine(notOffered, null, null))
+        assertFalse(NOT_OFFERED_INTRO, NOT_OFFERED_INTRO.contains("uninstall", ignoreCase = true))
     }
 
     // ---- Settings ----
@@ -165,19 +190,5 @@ class ScreenTextTest {
         assertTrue(downloadGroup(TaskState.ReadyToInstall()) < downloadGroup(TaskState.Failed("x")))
         assertTrue(downloadGroup(TaskState.Failed("x")) < downloadGroup(TaskState.Paused(1, 2)))
         assertTrue(downloadGroup(TaskState.Paused(1, 2)) < downloadGroup(TaskState.Done))
-    }
-
-    @Test
-    fun theDownloadsSummaryAddsUpWhatIsLeft() {
-        val mb = 1024L * 1024
-        fun game(id: String, size: Long = 0) = Game(id = id, title = id, packageName = "com.example.$id")
-        val tasks = listOf(
-            GameTask(game("a"), TaskState.Downloading(100 * mb, 400 * mb, 10 * mb)),
-            GameTask(game("b"), TaskState.Paused(0, 200 * mb)),
-            GameTask(game("c"), TaskState.Done),
-        )
-        assertEquals("2 tasks  ·  500 MB left  ·  about 50 s", downloadsSummary(tasks))
-        assertNull(downloadsSummary(listOf(GameTask(game("c"), TaskState.Done))))
-        assertEquals("1 task", downloadsSummary(listOf(GameTask(game("d"), TaskState.Downloading(1, -1, 0)))))
     }
 }

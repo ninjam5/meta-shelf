@@ -9,7 +9,6 @@ import dev.questshelf.privileged.ShellAnswers
 import dev.questshelf.privileged.ShellCommand
 import dev.questshelf.privileged.ShellCommand.SharedFolder
 import dev.questshelf.privileged.ShellResult
-import dev.questshelf.util.formatBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -56,6 +55,12 @@ sealed interface ArchiveResult {
 
     /** Archived and checked: the app is gone, Android lists its data as kept. */
     data class Archived(val record: ArchivedApp, override val message: String) : ArchiveResult
+
+    /**
+     * Archived as [Archived], but the check found `Android/data/<package>` there before and gone
+     * after ([dataFolderLost]): saves the game kept in that folder may be lost. Never a success.
+     */
+    data class ArchivedDataFolderGone(val record: ArchivedApp, override val message: String) : ArchiveResult
 
     /** The app was removed, but whether the data was kept could not be checked. Nothing else was deleted. */
     data class Unverified(override val message: String) : ArchiveResult
@@ -336,10 +341,13 @@ class ArchiveManager(
             )
             saving("Could not save the archive record of $label") { withContext(io) { store.put(record) } }
             refresh()
-            val freed = if (record.freedBytes > 0) " About ${formatBytes(record.freedBytes)} freed." else ""
-            val obbNote = if (obbRemoved || details.obbBytes == 0L) "" else
-                " Its game data files could not be deleted; they are listed under Leftover game data."
-            return ArchiveResult.Archived(record, "$label is archived. Its saves are kept on the headset.$freed$obbNote")
+            // What is reported follows what was checked (rule 10); the steps above are the same either way.
+            val message = archivedResultText(record, gameFilesLeft = !obbRemoved && details.obbBytes != 0L)
+            return if (dataFolderLost(record)) {
+                ArchiveResult.ArchivedDataFolderGone(record, message)
+            } else {
+                ArchiveResult.Archived(record, message)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

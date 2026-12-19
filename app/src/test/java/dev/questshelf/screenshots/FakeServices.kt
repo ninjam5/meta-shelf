@@ -53,6 +53,8 @@ class FakeServices(
     private val uninstallResult: (packageName: String) -> InstallResult = { InstallResult.Cancelled },
     /** When set, deleting leftover data fails with this exception. */
     private val deleteLeftoverFailure: Exception? = null,
+    /** When set, deleting a download folder fails with this exception (the task manager refused, for example). */
+    private val deleteDownloadFailure: Exception? = null,
     archived: List<ArchivedApp> = emptyList(),
     helperState: HelperState = HelperState.NotConnected,
     /** What archiving "does". By default it is refused, so a test sees only what it asked for. */
@@ -174,6 +176,7 @@ class FakeServices(
         }
         override suspend fun deleteDownloadFolder(folder: String) {
             calls += "deleteDownloadFolder($folder)"
+            deleteDownloadFailure?.let { throw it }
         }
     }
 

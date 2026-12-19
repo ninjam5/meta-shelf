@@ -76,6 +76,59 @@ class JobMessagesTest {
     }
 
     @Test
+    fun aRefusalWithAnHttpStatusIsAPlainSentenceWithANextStepNotTheRawStatus() {
+        // The downloader gives up at once on these (FatalDownloadException) with its raw wording.
+        for (code in listOf(400, 401, 403, 404, 405, 410, 416, 451)) {
+            val raw = "The server answered $code for beat.apk"
+            val failed = downloadFailure("Beat Game", "beat.apk", FatalDownloadException(raw))
+            val text = failed.message
+            assertFalse("the raw status line is the whole message: $text", text == raw)
+            assertFalse(text, text.contains("answered $code for"))
+            assertTrue(text, text.contains("beat.apk"))
+            assertTrue(text, text.contains("(it answered $code)"))
+            assertTrue(text, text.contains("catalog entry for Beat Game"))
+            assertTrue(text, text.endsWith("then press Try again."))
+            assertFalse(text, text.contains("uninstall", ignoreCase = true))
+            assertEquals(FailureKind.Other, failed.kind)
+            // The cause is the first sentence on its own: a notice quotes only that.
+            assertTrue(text, text.substringBefore(". ").contains("beat.apk"))
+        }
+        // A file the server does not have says so.
+        for (code in listOf(404, 410)) {
+            val text = downloadFailure("Beat Game", "beat.apk", FatalDownloadException("The server answered $code for beat.apk")).message
+            assertTrue(text, text.startsWith("The server does not have beat.apk (it answered $code)."))
+        }
+        for (code in listOf(401, 403)) {
+            val text = downloadFailure("Beat Game", "beat.apk", FatalDownloadException("The server answered $code for beat.apk")).message
+            assertTrue(text, text.startsWith("The server would not send beat.apk (it answered $code)."))
+        }
+        // A message the downloader worded itself keeps its words, even when a file name looks like a status.
+        val odd = "The file answered 404 for x.apk on the server does not match the catalog: it is 12 bytes, the catalog says 10."
+        assertEquals(odd, downloadFailure("Beat Game", "answered 404 for x.apk", FatalDownloadException(odd)).message)
+        // 408 and 429 stay retryable: the downloader throws a plain IOException for them, worded as trouble.
+        for (code in listOf(408, 429)) {
+            val text = text(IOException("The server answered $code for beat.apk"))
+            assertTrue(text, text.contains("having trouble sending beat.apk"))
+        }
+    }
+
+    /**
+     * Review probe aDiscardedPartIsNotDescribedAsKept: without a catalog size, a server that sends more
+     * than it announced has its part discarded (FileDownloader.receive) with a retryable IOException;
+     * after the retries the failure must not say that what was downloaded is kept.
+     */
+    @Test
+    fun aDiscardedPartIsNotDescribedAsKept() {
+        val failed = downloadFailure("Echo Caverns", "game.apk", IOException("The server sent more of game.apk than it said it would"))
+        assertFalse(failed.message, failed.message.contains("what was downloaded is kept", ignoreCase = true))
+        // An unknown cause, with or without words of its own, claims nothing about what is on disk.
+        for (error in listOf(IOException("Could not save beat.apk"), IOException())) {
+            val text = text(error)
+            assertFalse(text, text.contains("kept", ignoreCase = true))
+        }
+    }
+
+    @Test
     fun aSecureConnectionProblemIsSaidPlainly() {
         val text = text(SSLHandshakeException("PKIX path building failed"))
         assertTrue(text, text.contains("secure connection"))
@@ -135,18 +188,53 @@ class JobMessagesTest {
     @Test
     fun aDeleteThatMustWaitSaysWhyThatNothingWasDeletedAndWhatToDo() {
         // Written to follow the Storage page's "Could not delete the download of X: ".
-        val withAndroid = deleteRefusedReason(withAndroid = true)
+        val withAndroid = deleteRefusedReason(DeleteRefusal.WithAndroid)
         assertTrue(withAndroid, withAndroid.startsWith("Android has the install now"))
         assertTrue(withAndroid, withAndroid.contains("Nothing was deleted."))
         assertTrue(withAndroid, withAndroid.contains("system install prompt"))
-        val installing = deleteRefusedReason(withAndroid = false)
+        val installing = deleteRefusedReason(DeleteRefusal.Installing)
         assertTrue(installing, installing.startsWith("it is being installed right now"))
         assertTrue(installing, installing.contains("Nothing was deleted."))
         assertTrue(installing, installing.contains("deletes it when the install has finished"))
+        val inLine = deleteRefusedReason(DeleteRefusal.InLineToInstall)
+        assertTrue(inLine, inLine.contains("Nothing was deleted."))
+        assertTrue(inLine, inLine.contains("Press Stop install first"))
         assertEquals(
-            "Could not delete the download of Beat Game: " + deleteRefusedReason(withAndroid = false),
-            deleteRefusedText("Beat Game", withAndroid = false),
+            "Could not delete the download of Beat Game: " + deleteRefusedReason(DeleteRefusal.Installing),
+            deleteRefusedText("Beat Game", DeleteRefusal.Installing),
         )
+        // The task manager's two answers are worded by the very same sentences.
+        assertEquals(deleteRefusedReason(DeleteRefusal.WithAndroid), deleteRefusedReason(withAndroid = true))
+        assertEquals(deleteRefusedReason(DeleteRefusal.Installing), deleteRefusedReason(withAndroid = false))
+        assertEquals(deleteRefusedText("Beat Game", DeleteRefusal.WithAndroid), deleteRefusedText("Beat Game", withAndroid = true))
+        for (refusal in DeleteRefusal.entries) {
+            val text = deleteRefusedReason(refusal)
+            assertFalse(text, text.contains("uninstall", ignoreCase = true))
+        }
+    }
+
+    @Test
+    fun oneRuleSaysWhenADownloadMayBeDeleted() {
+        val mayDelete = listOf(
+            TaskState.Preparing(PrepStep.Planning), TaskState.WaitingForDownload("x", 1), TaskState.Downloading(1, 2, 3),
+            TaskState.Verifying(1, 2, "a"), TaskState.Checking(0, -1, CheckKind.App), TaskState.Checking(1, 2, CheckKind.GameData),
+            TaskState.Paused(1, 2), TaskState.ReadyToInstall(), TaskState.Failed("x"), TaskState.Done,
+        )
+        for (state in mayDelete) assertNull("$state", deleteRefusal(state, committed = false))
+        // From the moment the install starts, whatever the job's gate says.
+        assertEquals(DeleteRefusal.InLineToInstall, deleteRefusal(TaskState.WaitingForInstall("x"), committed = false))
+        for (state in listOf(TaskState.HandingOver(1, 2), TaskState.HandingOver(2, 2), TaskState.Installing)) {
+            assertEquals("$state", DeleteRefusal.WithAndroid, deleteRefusal(state, committed = false))
+            assertEquals("$state", DeleteRefusal.WithAndroid, deleteRefusal(state, committed = true))
+        }
+        for (state in listOf(TaskState.PlacingData(1, 1, 1, 2), TaskState.Finishing(FinishStep.CleaningUp))) {
+            assertEquals("$state", DeleteRefusal.Installing, deleteRefusal(state, committed = false))
+        }
+        // Past the point of no return while the state still shows the download (no APK to install, the
+        // game data is about to be placed): only the task manager knows, and it refuses.
+        for (state in listOf(TaskState.Downloading(2, 2, 0), TaskState.Checking(1, 2, CheckKind.GameData), TaskState.WaitingForInstall("x"))) {
+            assertEquals("$state", DeleteRefusal.Installing, deleteRefusal(state, committed = true))
+        }
     }
 
     @Test

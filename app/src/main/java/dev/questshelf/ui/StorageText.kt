@@ -3,9 +3,12 @@ package dev.questshelf.ui
 import dev.questshelf.NoticeKind
 import dev.questshelf.archive.ArchiveResult
 import dev.questshelf.install.LedgerSource
+import dev.questshelf.tasks.DeleteRefusal
 import dev.questshelf.tasks.GameTask
 import dev.questshelf.tasks.JobKind
 import dev.questshelf.tasks.TaskState
+import dev.questshelf.tasks.deleteRefusal
+import dev.questshelf.tasks.deleteRefusedText
 
 /*
  * What the Storage page decides and says about its rows and outcomes. Pure, so each rule is tested
@@ -21,17 +24,20 @@ import dev.questshelf.tasks.TaskState
  */
 internal fun archiveNoticeKind(result: ArchiveResult): NoticeKind = when (result) {
     is ArchiveResult.Archived, is ArchiveResult.KeptDataDeleted -> NoticeKind.Success
-    // Removed but not checked, removed without its data, deleted only in part, or failed: the user has to know.
-    is ArchiveResult.Unverified, is ArchiveResult.NotKept, is ArchiveResult.KeptDataPartlyDeleted, is ArchiveResult.Failed ->
-        NoticeKind.Problem
+    // Removed but not checked, removed with its data folder gone, removed without its data, deleted only
+    // in part, or failed: the user has to know.
+    is ArchiveResult.Unverified, is ArchiveResult.ArchivedDataFolderGone, is ArchiveResult.NotKept,
+    is ArchiveResult.KeptDataPartlyDeleted, is ArchiveResult.Failed -> NoticeKind.Problem
     // Nothing was done although the user asked for it; the message says why and, mostly, what to do.
     is ArchiveResult.Refused -> NoticeKind.Problem
 }
 
 /**
  * What the Storage page offers for one download folder, decided from the task that downloads into
- * it (if any). The same rules as a game's own buttons (`GameActions`): no Delete while the install
- * is under way or the task is stopping; "Pause instead" while it can be paused.
+ * it (if any). The same rule as a game's own buttons and the task manager ([deleteRefusal]): no
+ * Delete while the install is under way; also none while the task is stopping; "Pause instead"
+ * while it can be paused. The task manager still decides when Delete is confirmed: if it refuses,
+ * the page says so with its reason, and that nothing was deleted.
  */
 internal data class FolderOffer(
     /** A few words on what the folder's task is doing (from `shortTaskLabel`); null when there is nothing to add. */
@@ -48,6 +54,8 @@ internal data class FolderOffer(
     val canPause: Boolean,
     /** The folder is an unfinished update's: the confirmation says the game data placed for it goes too. */
     val isUpdate: Boolean,
+    /** Why the task manager would refuse a delete now ([deleteRefusal]); set exactly when [inUseByInstall]. */
+    val refusal: DeleteRefusal? = null,
 )
 
 /** What the Storage page offers for a download folder whose task is [task] (null: no task). */
@@ -60,10 +68,11 @@ internal fun folderOffer(task: GameTask?): FolderOffer {
     // A failure is told on the Downloads page and the game's page, with its reason.
     val status = if (state is TaskState.Failed) null else shortTaskLabel(state)
     val isUpdate = task.job == JobKind.Update
+    // The system prompt or the steps around it: deleting now could leave a game without its data.
+    val refusal = deleteRefusal(state, committed = false)
     return when {
-        // The system prompt or the steps after it: deleting now could leave a game without its data.
-        state.stopsBeforeInstall || (state.isBusy && !state.canStop) ->
-            FolderOffer(status, busy = true, canDelete = false, whyNoDelete = FOLDER_IN_USE_BY_INSTALL, inUseByInstall = true, canPause = false, isUpdate = isUpdate)
+        refusal != null ->
+            FolderOffer(status, busy = true, canDelete = false, whyNoDelete = FOLDER_IN_USE_BY_INSTALL, inUseByInstall = true, canPause = false, isUpdate = isUpdate, refusal = refusal)
         task.stopping ->
             FolderOffer(status, busy = true, canDelete = false, whyNoDelete = FOLDER_STOPPING, inUseByInstall = false, canPause = false, isUpdate = isUpdate)
         state.isBusy ->
@@ -79,13 +88,14 @@ internal const val FOLDER_IN_USE_BY_INSTALL = "In use by the install, so it cann
 /** Shown under a download folder whose task is stopping. */
 internal const val FOLDER_STOPPING = "Stopping. It can be deleted once it has stopped."
 
-/** Why the download of [title] was not deleted after all: [offer] no longer allows it. */
+/**
+ * Why the download of [title] was not deleted after all: [offer] no longer allows it. A refusal is
+ * worded exactly as the task manager words its own ([deleteRefusedText]), so the page says the same
+ * whichever of the two refused.
+ */
 internal fun folderNotDeletedText(title: String, offer: FolderOffer): String =
-    if (offer.inUseByInstall) {
-        "The download of $title was not deleted: the install is using it now."
-    } else {
-        "The download of $title was not deleted: it is still stopping. Try again in a moment."
-    }
+    offer.refusal?.let { deleteRefusedText(title, it) }
+        ?: "Could not delete the download of $title: it is still stopping. Nothing was deleted. Try again in a moment."
 
 /**
  * What an installed app's row says when its size is missing. Only says a size is coming when
@@ -103,13 +113,24 @@ internal fun missingSizeText(measuring: Boolean, scanning: Boolean, source: Ledg
 
 /**
  * The line shown when the page lists no download and no leftover game data. Leftovers are only
- * looked for once the installed apps were checked in this run ([source] is fresh), so before that
- * the page does not say there are none. [mayJoke]: the playful line may follow (only when all is known).
+ * looked for by a measurement made while the installed apps of this run's scan are known, so the
+ * page says there are none only when [source] is fresh, no measurement is running ([measuring]),
+ * and the one shown was made with that list ([measuredWithList]: it has the sizes of the scanned
+ * apps, which a measurement gets only from a scan of this run). [mayJoke]: the playful line may
+ * follow (only when all is known).
  */
 internal data class CleanupEmpty(val text: String, val mayJoke: Boolean)
 
-internal fun cleanupEmpty(source: LedgerSource): CleanupEmpty = when (source) {
-    LedgerSource.Fresh -> CleanupEmpty("No unfinished downloads or leftover game data to clean up.", mayJoke = true)
+internal fun cleanupEmpty(source: LedgerSource, measuring: Boolean, measuredWithList: Boolean): CleanupEmpty = when (source) {
+    LedgerSource.Fresh -> when {
+        measuring -> CleanupEmpty("No unfinished downloads. Leftover game data is being looked for now.", mayJoke = false)
+        measuredWithList -> CleanupEmpty("No unfinished downloads or leftover game data to clean up.", mayJoke = true)
+        else -> CleanupEmpty(
+            "No unfinished downloads. Leftover game data is not listed yet: storage has not been measured with the " +
+                "latest check of installed apps.",
+            mayJoke = false,
+        )
+    }
     LedgerSource.None, LedgerSource.Saved -> CleanupEmpty(
         "No unfinished downloads. Leftover game data is looked for once the check of installed apps finishes.",
         mayJoke = false,
@@ -130,7 +151,10 @@ internal enum class UninstallMark(val label: String, val detail: String) {
     Uninstalled("Uninstalled", "Updating the list of installed apps"),
 }
 
-/** The notice after uninstalling [labels] worked (Android said so). Plain: an uninstall is never joked about. */
+/**
+ * The notice after uninstalling [labels] worked (Android said so), on the Storage page and on a
+ * game's page (one label). Plain: an uninstall is never joked about.
+ */
 internal fun uninstalledText(labels: List<String>): String = when (labels.size) {
     0 -> ""
     1 -> "${labels.single()} is uninstalled."
