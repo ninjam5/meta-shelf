@@ -433,11 +433,16 @@ class UiBehaviourTest {
     @OptIn(ExperimentalRoborazziApi::class)
     @Test
     fun progressBarsUseANeutralTrack() {
+        // TaskProgress reads the installed list and the archive records from the services.
+        val world = FakeServices(catalog = CatalogState())
+        services = world
         composeRule.setContent {
             QuestShelfTheme {
-                Box(Modifier.width(400.dp).testTag("progress")) {
-                    val game = dev.questshelf.data.Game(id = "g", title = "G", packageName = "com.example.g")
-                    TaskProgress(GameTask(game, TaskState.Downloading(doneBytes = 25, totalBytes = 100, bytesPerSecond = 0)))
+                CompositionLocalProvider(LocalContainer provides world) {
+                    Box(Modifier.width(400.dp).testTag("progress")) {
+                        val game = dev.questshelf.data.Game(id = "g", title = "G", packageName = "com.example.g")
+                        TaskProgress(GameTask(game, TaskState.Downloading(doneBytes = 25, totalBytes = 100, bytesPerSecond = 0)))
+                    }
                 }
             }
         }

@@ -3,9 +3,11 @@ package dev.questshelf.ui
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -18,8 +20,10 @@ import kotlin.random.Random
  * The situations that may get a playful second line, each with its lines. A playful line is
  * always shown under a plain status line, never instead of it, and only for waits, empty pages and
  * good news. There is deliberately no situation for anything about archive, kept data or saves,
- * deleting, refused updates, failures, permissions, the archive helper, or a system prompt the user
- * has to answer: those are plain only (see [quipSituationFor]).
+ * deleting (a download, old game data, the downloaded files), refused updates, failures, retries,
+ * permissions, the archive helper, or a system prompt the user has to answer: those are plain only
+ * (see [mustStayPlain], [noticeQuip]). A line never claims what the plain line above it may
+ * contradict (a place in line, a kind of server, a step).
  */
 enum class QuipSituation(val lines: List<String>) {
     LoadingLibrary(
@@ -28,7 +32,6 @@ enum class QuipSituation(val lines: List<String>) {
             "Fetching the list. The list is fetching back.",
             "Asking the catalog nicely.",
             "Alphabetising imaginary worlds.",
-            "Your PC is doing its best, probably.",
             "Unrolling the game scroll.",
             "Packets in transit. Very important packets.",
             "Stocking the shelf, one title at a time.",
@@ -79,7 +82,6 @@ enum class QuipSituation(val lines: List<String>) {
             "Your turn is coming. Patience, pixels.",
             "Holding your place in line.",
             "Queueing like a polite download.",
-            "Next up, right after this one.",
             "Waiting in the lobby.",
             "Good things come to those in queues.",
         ),
@@ -87,12 +89,10 @@ enum class QuipSituation(val lines: List<String>) {
     GettingReady(
         listOf(
             "Stretching before the big download.",
-            "Clearing a spot on the shelf.",
             "Lacing up the download boots.",
             "Warming up the Wi-Fi.",
             "Measuring twice, downloading once.",
             "Rolling out the welcome mat.",
-            "Making room for something new.",
             "Prepping the landing zone.",
         ),
     ),
@@ -136,18 +136,6 @@ enum class QuipSituation(val lines: List<String>) {
             "Slow lane, but still in the race.",
         ),
     ),
-    Retrying(
-        listOf(
-            "Tripped over a cable. Getting back up.",
-            "Reconnecting. Picking up where we left off.",
-            "The Wi-Fi blinked. We noticed.",
-            "Brushing it off and trying again.",
-            "Knocking on the server's door again.",
-            "A small hiccup. Carrying on.",
-            "Second wind incoming.",
-            "Dusting off and reconnecting.",
-        ),
-    ),
     Verifying(
         listOf(
             "Making sure every byte arrived in one piece.",
@@ -185,11 +173,9 @@ enum class QuipSituation(val lines: List<String>) {
     WaitingForInstall(
         listOf(
             "One install at a time. Android insists.",
-            "Your game is next in the install line.",
             "Patiently waiting its turn.",
             "Ready and waiting in the wings.",
             "Queued for its moment on stage.",
-            "Next install up. Stand by.",
             "Taking turns, like civilised software.",
             "Holding the door for the next one.",
         ),
@@ -206,11 +192,10 @@ enum class QuipSituation(val lines: List<String>) {
             "This is the heavy part. Hang on.",
         ),
     ),
+    /** Only while Android's list is checked for the new version: the step that deletes files is plain. */
     Finishing(
         listOf(
-            "Tidying up the boxes.",
             "Waiting for Android to update its list.",
-            "Putting the packaging in the recycling.",
             "Final touches.",
             "Making it official.",
             "Waiting for the paperwork to clear.",
@@ -258,12 +243,6 @@ enum class QuipSituation(val lines: List<String>) {
             "Patched and ready.",
         ),
     ),
-    Freed(
-        listOf(
-            "More room on the shelf.",
-            "Ahh, space.",
-        ),
-    ),
 }
 
 /**
@@ -302,31 +281,67 @@ val LocalQuips = staticCompositionLocalOf { QuipConfig() }
 val LocalPlayful = compositionLocalOf { false }
 
 /**
+ * The rotation slot [now] falls in. Taken from the wall clock, so a page opened again carries on
+ * where the rotation is instead of starting over at the same first line. 0 when lines do not rotate.
+ */
+fun quipSlot(now: Long, rotateMs: Long): Long = if (rotateMs <= 0) 0 else Math.floorDiv(now, rotateMs)
+
+/**
+ * Which situation's line to show: the one [wanted] now, except that a switch between a download's
+ * normal and slow lines waits for the next rotation slot (the speed crosses the threshold often, and
+ * the line would change with it). [shown] is the situation shown in [shownSlot]; [slot] is the slot now.
+ * A wait that ends (null) ends the line at once.
+ */
+fun quipSituationToShow(shown: QuipSituation?, shownSlot: Long, wanted: QuipSituation?, slot: Long): QuipSituation? {
+    val speedOnly = setOf(shown, wanted) == setOf(QuipSituation.Downloading, QuipSituation.SlowDownload)
+    return if (speedOnly && slot == shownSlot) shown else wanted
+}
+
+/** The situation a playful line was last shown for, and in which slot. */
+private class ShownQuip {
+    var situation: QuipSituation? = null
+    var slot: Long = 0
+}
+
+/**
  * The playful line to show under a plain status for [situation] right now, or null: when there is
  * no situation, playful messages are turned off in Settings, or the wait is younger than the delay.
- * [key] tells waits apart (a task id), so two rows do not show the same line.
+ * The delay runs once when a wait begins; a change from one situation to another does not hide the
+ * line again. [key] tells waits apart (a task id), so two rows do not show the same line.
  */
 @Composable
 fun rememberQuip(situation: QuipSituation?, key: Any? = null): String? {
     val enabled = LocalPlayful.current
     val config = LocalQuips.current
-    val slot by produceState<Long?>(initialValue = if (config.delayMs <= 0) 0L else null, situation, key, enabled) {
-        if (situation == null || !enabled) {
-            value = null
+    val clock = LocalClock.current
+    val wanted = situation.takeIf { enabled }
+    val waiting = wanted != null
+    val delayed by produceState(initialValue = config.delayMs <= 0, waiting, key, config.delayMs) {
+        if (!waiting) {
+            value = false
             return@produceState
         }
-        if (config.delayMs > 0) delay(config.delayMs)
-        var next = 0L
+        if (config.delayMs > 0) {
+            value = false
+            delay(config.delayMs)
+        }
+        value = true
+    }
+    val slot by produceState(quipSlot(clock(), config.rotateMs), clock, config.rotateMs) {
+        if (config.rotateMs <= 0) return@produceState
         while (true) {
-            value = next
-            if (config.rotateMs <= 0) break
-            delay(config.rotateMs)
-            next++
+            delay(config.rotateMs - Math.floorMod(clock(), config.rotateMs))
+            value = quipSlot(clock(), config.rotateMs)
         }
     }
-    if (situation == null || !enabled) return null
-    val current = slot ?: return null
-    return quipLine(situation, config.seed + (key?.hashCode() ?: 0), current)
+    val last = remember(key) { ShownQuip() }
+    val shown = quipSituationToShow(last.situation, last.slot, wanted, slot)
+    SideEffect {
+        last.situation = shown
+        last.slot = slot
+    }
+    if (shown == null || !delayed) return null
+    return quipLine(shown, config.seed + (key?.hashCode() ?: 0), slot)
 }
 
 /** A playful line, quieter than the plain line above it. */

@@ -29,7 +29,11 @@ enum class NoticeAction(val label: String) {
     OpenStorage("Open Storage"),
 }
 
-/** Which kind of good news a success notice is, for the optional playful line under it. */
+/**
+ * Which kind of good news a success notice is. [Installed] and [Updated] may get an optional playful
+ * line under them. [Freed] says the notice is about a deleted download: it never gets one, whoever
+ * posts it, because a delete is never joked about (rule 18; `noticeQuip` in `ui/AppRoot.kt`).
+ */
 enum class Cheer { Installed, Updated, Freed }
 
 /**
@@ -114,3 +118,6 @@ fun uninstallProblem(label: String, result: InstallResult): String? = when (resu
     InstallResult.Success, InstallResult.Cancelled -> null
     is InstallResult.Failure -> "Could not uninstall $label: ${result.message}"
 }
+
+/** The information notice after Android reported that [label] was uninstalled. Plain: never playful. */
+fun uninstalledText(label: String): String = "$label is uninstalled."

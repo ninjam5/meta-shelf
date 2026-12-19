@@ -45,9 +45,10 @@ internal fun downloadGroup(state: TaskState): Int = when {
 }
 
 /**
- * "3 downloads · 5.2 GB left · about 12 min" for the page's header, from the tasks' own numbers.
- * The time is only given when the running download reports a speed; null when nothing is left to do.
+ * The page's old header sum. It counted paused downloads in the time left and a queued update at the
+ * game's full size; the page uses [downloadsHeader] instead. Only `ScreenTextTest` still calls it.
  */
+@Deprecated("Counts paused downloads in the time left; use downloadsHeader", ReplaceWith("downloadsHeader(tasks, emptyMap())"))
 internal fun downloadsSummary(tasks: Collection<GameTask>): String? {
     val unfinished = tasks.filter { it.state.isActive || it.state is TaskState.Paused }
     if (unfinished.isEmpty()) return null
@@ -83,6 +84,7 @@ fun DownloadsScreen(onOpen: (Game) -> Unit) {
     val container = LocalContainer.current
     val openTab = LocalOpenTab.current
     val tasks by container.tasks.tasks.collectAsStateWithLifecycle()
+    val versions = rememberInstalledVersions()
     val list = tasks.values.sortedWith(compareBy({ downloadGroup(it.state) }, { it.game.title.lowercase() }))
     val done = list.filter { it.state is TaskState.Done }
 
@@ -91,7 +93,7 @@ fun DownloadsScreen(onOpen: (Game) -> Unit) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Downloads", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                downloadsSummary(list)?.let {
+                downloadsHeader(list, versions)?.let {
                     Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
@@ -139,7 +141,9 @@ fun DownloadsScreen(onOpen: (Game) -> Unit) {
                         }
                         Spacer(Modifier.width(16.dp))
                         if (task.state is TaskState.Done) {
-                            QuietButton(onClick = { container.tasks.dismiss(task.game.id) }) { Text("Clear") }
+                            // Takes the row off this page; the game stays installed. Not "Clear", which
+                            // sat beside Uninstall and could be read as removing the game.
+                            QuietButton(onClick = { container.tasks.dismiss(task.game.id) }) { Text("Remove from list") }
                         }
                         GameActions(task.game)
                     }
