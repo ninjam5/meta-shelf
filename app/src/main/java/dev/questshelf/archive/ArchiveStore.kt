@@ -56,15 +56,21 @@ private data class ArchiveFile(val version: Int = 1, val apps: List<ArchivedApp>
 /**
  * Keeps the [ArchivedApp] records in one JSON file, [file]. Every change rewrites the file
  * completely under a temporary name and then moves it over the old one, so a crash leaves
- * either the old or the new list, never half of one. A missing file is an empty list. A file
- * that cannot be read is moved aside (to a new copy `<name>.unreadable`, `-2`, ... by
+ * either the old or the new list, never half of one. A missing file is an empty list. A damaged
+ * file is moved aside (to a new copy `<name>.unreadable`, `-2`, ... by
  * [UnreadableCopies], never over an earlier copy) and reported by [load]; the list then starts
  * empty. Records with an invalid package name are dropped, and [load] reports that too (once:
- * the file is copied aside and saved without them).
+ * the file is copied aside and saved without them). A file that exists but cannot be read (a read
+ * error, or a damaged file that cannot be moved aside) is never saved over: a change reads it again
+ * first and throws if that still fails. A change before the first [load] reads the file first too.
  *
  * Plain blocking file work: call it from an IO thread.
  */
-class ArchiveStore(private val file: File) {
+class ArchiveStore(
+    private val file: File,
+    /** Reads the whole file; throws an [IOException] if it cannot. Replaced in tests. */
+    private val read: (File) -> String = { it.readText() },
+) {
 
     private val _records = MutableStateFlow<List<ArchivedApp>>(emptyList())
 
@@ -74,24 +80,36 @@ class ArchiveStore(private val file: File) {
     /** Folder for saved icons, next to the records. */
     val iconDir: File get() = File(file.parentFile, "icons")
 
+    /**
+     * Whether [_records] holds what is in [file]. False before the first [load] and while the file
+     * exists but could not be read (or was damaged and could not be set aside): then nothing is
+     * saved, because a save would replace every archived game's record, the only place its name
+     * and icon are kept, with the few made since.
+     */
+    private var loaded = false
+
     /** Reads the file. Returns a message for the user if it could not be read, else null. */
     @Synchronized
     fun load(): String? {
         if (!file.exists()) {
             _records.value = emptyList()
+            loaded = true
             return null
         }
         return try {
-            val text = file.readText()
+            val text = read(file)
             val parsed = JSON.decodeFromString(ArchiveFile.serializer(), text)
             // The names go into helper commands; a file changed on disk must not smuggle anything in.
             val valid = parsed.apps.filter { PackageNames.isValid(it.packageName) }
             _records.value = valid.distinctBy { it.packageName }
+            loaded = true
             val dropped = parsed.apps.size - valid.size
             if (dropped == 0) null else reportDropped(dropped, text)
         } catch (e: IOException) {
-            _records.value = emptyList()
-            UNREADABLE
+            // Not a damaged file: it may be whole and readable next time, so it is left as it is. A list
+            // read earlier in this run is still what the file holds (only this store writes it) and stays.
+            if (!loaded) _records.value = emptyList()
+            READ_FAILED
         } catch (e: SerializationException) {
             setAside()
         } catch (e: IllegalArgumentException) {
@@ -104,10 +122,24 @@ class ArchiveStore(private val file: File) {
         val aside = try {
             UnreadableCopies.moveAside(file)
         } catch (e: IOException) {
-            // The file stays where it is; the next start reads it again and says so again.
-            null
+            // The file stays where it is and nothing is saved over it; the next start reads it again and says so again.
+            loaded = false
+            return READ_FAILED
         }
-        return if (aside != null) "$UNREADABLE A copy was kept as ${aside.name}." else UNREADABLE
+        loaded = true
+        return "$UNREADABLE A copy was kept as ${aside.name}."
+    }
+
+    /**
+     * Before a change: reads the file if that has not worked yet. Throws if it still cannot be read,
+     * so it is never saved over, and also when this read had something to say (the message is the
+     * exception's, so it reaches the user; the next change then goes ahead).
+     */
+    private fun ensureWritable() {
+        if (loaded) return
+        val problem = load()
+        if (!loaded) throw IOException(NOT_CHANGED)
+        if (problem != null) throw IOException(problem)
     }
 
     /**
@@ -139,10 +171,11 @@ class ArchiveStore(private val file: File) {
 
     fun find(packageName: String): ArchivedApp? = _records.value.firstOrNull { it.packageName == packageName }
 
-    /** Adds [record], or replaces the one with the same package name, and saves. */
+    /** Adds [record], or replaces the one with the same package name, and saves. Throws if it cannot be saved. */
     @Synchronized
     @Throws(IOException::class)
     fun put(record: ArchivedApp) {
+        ensureWritable()
         val list = _records.value
         val index = list.indexOfFirst { it.packageName == record.packageName }
         val next = if (index < 0) list + record else list.toMutableList().also { it[index] = record }
@@ -153,6 +186,7 @@ class ArchiveStore(private val file: File) {
     @Synchronized
     @Throws(IOException::class)
     fun remove(packageName: String) {
+        ensureWritable()
         val list = _records.value
         if (list.none { it.packageName == packageName }) return
         save(list.filterNot { it.packageName == packageName })
@@ -181,5 +215,9 @@ class ArchiveStore(private val file: File) {
             coerceInputValues = true
         }
         const val UNREADABLE = "The list of archived games could not be read, so it starts empty."
+        const val READ_FAILED =
+            "The list of archived games could not be read, so archived games are not shown for now. The file was " +
+                "left as it is, nothing is saved over it, and QuestShelf reads it again at the next start."
+        const val NOT_CHANGED = "the list of archived games could not be read, so it was left unchanged"
     }
 }

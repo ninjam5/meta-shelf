@@ -68,10 +68,12 @@ private data class InstallRecordFile(val version: Int = 1, val records: List<Ins
 
 /**
  * Keeps the [InstallRecord]s in one JSON file in the app's private storage. Read on first use; a
- * missing file is an empty list. A file that cannot be read is moved aside (to a new copy
+ * missing file is an empty list. A damaged file is moved aside (to a new copy
  * `<name>.unreadable`, `-2`, ..., [UnreadableCopies]) and the list starts empty; records with an
- * invalid package name are dropped (the original kept aside, the list saved without them). Either
- * is reported once through [report]. Every change
+ * invalid package name are dropped (the original kept aside, the list saved without them). A file
+ * that exists but cannot be read (a read error, or a damaged file that cannot be moved aside) is
+ * never saved over: the list looks empty, every change throws, and the next call reads it again.
+ * Each problem is reported once through [report]. Every change
  * rewrites the file under a temporary name and moves it over the old one.
  *
  * Plain blocking file work: call it from an IO thread.
@@ -79,13 +81,23 @@ private data class InstallRecordFile(val version: Int = 1, val records: List<Ins
 class InstallRecordStore(
     private val file: File,
     private val report: (String) -> Unit,
+    /** Reads the whole file; throws an [IOException] if it cannot. Replaced in tests. */
+    private val read: (File) -> String = { it.readText() },
 ) {
     private val _records = MutableStateFlow<Map<String, InstallRecord>>(emptyMap())
 
     /** Every record by package name. Empty until the file was first read (any call below reads it). */
     val records: StateFlow<Map<String, InstallRecord>> = _records.asStateFlow()
 
+    /**
+     * Whether [_records] holds what is in [file]. False before the first read, and while the file
+     * exists but could not be read (or was damaged and could not be set aside): then nothing is
+     * saved, because a save would replace every record in it with the few made since.
+     */
     private var loaded = false
+
+    /** A failed read was told to the user already; told again only after a read has worked in between. */
+    private var failureReported = false
 
     @Synchronized
     fun all(): Map<String, InstallRecord> {
@@ -99,11 +111,14 @@ class InstallRecordStore(
         return _records.value[packageName]
     }
 
-    /** Replaces the record of [record]'s package and saves. Throws if it cannot be saved (the list in memory is unchanged then). */
+    /**
+     * Replaces the record of [record]'s package and saves. Throws if it cannot be saved (the list in
+     * memory is unchanged then), including while the file on disk cannot be read.
+     */
     @Synchronized
     @Throws(IOException::class)
     fun put(record: InstallRecord) {
-        ensureLoaded()
+        ensureWritable()
         if (!PackageNames.isValid(record.packageName)) throw IOException("\"${record.packageName}\" is not a package name")
         save(_records.value + (record.packageName to record))
     }
@@ -112,14 +127,14 @@ class InstallRecordStore(
     @Synchronized
     @Throws(IOException::class)
     fun update(packageName: String, change: (InstallRecord) -> InstallRecord) {
-        ensureLoaded()
+        ensureWritable()
         put(change(_records.value[packageName] ?: InstallRecord(packageName)))
     }
 
     @Synchronized
     @Throws(IOException::class)
     fun remove(packageName: String) {
-        ensureLoaded()
+        ensureWritable()
         if (packageName !in _records.value) return
         save(_records.value - packageName)
     }
@@ -140,25 +155,49 @@ class InstallRecordStore(
         for (packageName in gone) remove(packageName)
     }
 
+    /**
+     * Reads the file unless that was done. A read that fails is tried again at the next call, so a
+     * passing problem does not hide the records for the rest of the run; it is reported once.
+     */
     private fun ensureLoaded() {
         if (loaded) return
-        loaded = true
-        load()?.let(report)
+        val message = load()
+        if (loaded) {
+            failureReported = false
+            message?.let(report)
+        } else if (!failureReported) {
+            failureReported = true
+            message?.let(report)
+        }
     }
 
-    /** Reads the file. Returns a message for the user if something could not be read. */
+    /** Reads the file if needed; throws if it still cannot be read, so it is never saved over. */
+    private fun ensureWritable() {
+        ensureLoaded()
+        if (!loaded) throw IOException(NOT_CHANGED)
+    }
+
+    /**
+     * Reads the file and sets [loaded] if [_records] now matches it. Returns a message for the user
+     * if something could not be read.
+     */
     private fun load(): String? {
-        if (!file.exists()) return null
+        if (!file.exists()) {
+            loaded = true
+            return null
+        }
         return try {
-            val text = file.readText()
+            val text = read(file)
             val parsed = JSON.decodeFromString(InstallRecordFile.serializer(), text)
             // Package names become folder names in Android/obb; a file changed on disk must not smuggle a path in.
             val valid = parsed.records.filter { PackageNames.isValid(it.packageName) }
             _records.value = valid.associateBy { it.packageName }
+            loaded = true
             val dropped = parsed.records.size - valid.size
             if (dropped == 0) null else reportDropped(text)
         } catch (e: IOException) {
-            UNREADABLE
+            // Not a damaged file: it may be whole and readable next time. It is left as it is.
+            READ_FAILED
         } catch (e: SerializationException) {
             setAside()
         } catch (e: IllegalArgumentException) {
@@ -166,12 +205,15 @@ class InstallRecordStore(
         }
     }
 
+    /** Moves a damaged file aside; the list then starts empty. If it cannot be moved, it is left alone and not saved over. */
     private fun setAside(): String = try {
         val aside = UnreadableCopies.moveAside(file)
+        _records.value = emptyMap()
+        loaded = true
         "$UNREADABLE A copy was kept as ${aside.name}."
     } catch (e: IOException) {
-        // The file stays where it is; the next start reads it again and says so again.
-        UNREADABLE
+        // The file stays where it is and nothing is saved over it; the next start reads it again and says so again.
+        READ_FAILED
     }
 
     private fun reportDropped(original: String): String {
@@ -204,5 +246,9 @@ class InstallRecordStore(
         const val UNREADABLE =
             "QuestShelf's list of installed game files could not be read, so it starts empty. The next update " +
                 "of each game may check its game data again before skipping it."
+        const val READ_FAILED =
+            "QuestShelf's list of installed game files could not be read. It was left as it is and is read again " +
+                "when it is next needed; until then updates may check game data again, and nothing is saved in it."
+        const val NOT_CHANGED = "the file could not be read, so it was left unchanged"
     }
 }
