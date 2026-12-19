@@ -10,6 +10,13 @@ import java.nio.file.StandardOpenOption
  * could not be read, so nothing in it is lost. Each problem gets its own copy:
  * `<name>.unreadable`, then `<name>.unreadable-2`, `-3` and so on. A copy is never written over,
  * so a second problem cannot destroy the copy kept from the first.
+ *
+ * There are at most [MAX_COPIES] names. When all are taken (or a copy cannot be written for any
+ * other reason) both functions throw, and every caller then leaves the original file exactly as it
+ * is and saves nothing over it; the stores say so to the user and try again later. A fixed limit
+ * means a file that keeps getting damaged cannot fill the storage with copies; reaching it takes a
+ * thousand separate problems, and the price is that the list stops being saved, never that
+ * something is lost.
  */
 object UnreadableCopies {
     private const val SUFFIX = ".unreadable"

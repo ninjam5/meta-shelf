@@ -11,6 +11,8 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class InstallRecordStoreTest {
 
@@ -215,5 +217,105 @@ class InstallRecordStoreTest {
 
         assertEquals("{ damaged", file().readText())
         assertEquals(1, reports.size)
+    }
+
+    // ---- a file with dropped records is never saved over unless its original was kept aside ----
+
+    /** Takes every `.unreadable` copy name, so no copy of the file can be written. */
+    private fun fillCopyNames() {
+        file().parentFile!!.mkdirs()
+        while (true) UnreadableCopies.nextFor(file())?.writeText("x") ?: break
+    }
+
+    private val withADroppedRecord =
+        """{"version":1,"records":[{"packageName":"bad name!","versionCode":7},{"packageName":"com.ok.app","versionCode":1}]}"""
+
+    @Test
+    fun anInstallRecordFileWithADroppedRecordIsNotSavedOverWithoutACopy() {
+        fillCopyNames()
+        file().writeText(withADroppedRecord)
+        val store = store()
+
+        // What could be read is still there to read.
+        assertEquals(setOf("com.ok.app"), store.all().keys)
+        assertRefused("put") { store.put(InstallRecord("com.other.app", versionCode = 2)) }
+        assertRefused("remove") { store.remove("com.ok.app") }
+        assertRefused("forgetUninstalled") { store.forgetUninstalled(mapOf("com.something.else" to 1L)) { false } }
+
+        assertEquals("the original was saved over without a copy", withADroppedRecord, file().readText())
+        val stillSomewhere = file().parentFile!!.listFiles()!!.any { it.isFile && it.readText().contains("bad name!") }
+        assertTrue("the dropped record was saved over without a copy", stillSomewhere)
+        assertEquals("told once, not at every look: $reports", 1, reports.size)
+        assertTrue(reports[0], reports[0].contains("No copy of the list could be kept"))
+    }
+
+    @Test
+    fun aDroppedRecordIsKeptAsideOnceACopyCanBeWrittenAndThenTheChangeGoesAhead() {
+        fillCopyNames()
+        file().writeText(withADroppedRecord)
+        val store = store()
+        assertRefused("put") { store.put(InstallRecord("com.other.app", versionCode = 2)) }
+
+        // Room for a copy again (for example space was freed): the next change keeps the original first.
+        val freed = File(file().path + ".unreadable-500").apply { delete() }
+        store.put(InstallRecord("com.other.app", versionCode = 2))
+
+        assertEquals(withADroppedRecord, freed.readText())
+        assertEquals(setOf("com.ok.app", "com.other.app"), store().all().keys)
+        assertEquals(reports.toString(), 2, reports.size)
+        assertTrue(reports[1], reports[1].contains("A copy of the list was kept as installed.json.unreadable-500."))
+    }
+
+    // ---- forgetting uninstalled packages never removes a record written meanwhile ----
+
+    @Test
+    fun aRecordSavedWhileForgetUninstalledAsksAndroidIsNotWiped() {
+        val store = store()
+        val pkg = "com.ok.app"
+        store.put(InstallRecord(pkg, versionCode = 5))
+        val fresh = InstallRecord(pkg, versionCode = 0, placed = listOf(RecordedFile("main.6.$pkg.obb", 10, null, 1)))
+        store.forgetUninstalled(mapOf("com.something.else" to 1L)) { _ ->
+            // Meanwhile a job places game data for a reinstall and records it.
+            store.put(fresh)
+            false
+        }
+        assertEquals(fresh, store.find(pkg))
+        assertEquals(fresh, store().find(pkg))
+    }
+
+    @Test
+    fun aRecordRewrittenWithTheSameContentWhileAndroidIsAskedIsNotWiped() {
+        val store = store()
+        val pkg = "com.ok.app"
+        val looked = InstallRecord(pkg, versionCode = 5)
+        store.put(looked)
+        store.forgetUninstalled(mapOf("com.something.else" to 1L)) { _ ->
+            // Written after the question: it is not the record that was looked at, even if it reads the same.
+            store.put(looked.copy())
+            false
+        }
+        assertEquals(looked, store().find(pkg))
+    }
+
+    @Test
+    fun forgetUninstalledDoesNotHoldTheStoreWhileAndroidIsAsked() {
+        val store = store()
+        store.put(InstallRecord("com.gone.app", versionCode = 5))
+        val asked = CountDownLatch(1)
+        val written = CountDownLatch(1)
+        val writer = Thread {
+            asked.await()
+            store.put(InstallRecord("com.other.app", versionCode = 1))
+            written.countDown()
+        }.apply { start() }
+        store.forgetUninstalled(mapOf("com.something.else" to 1L)) { _ ->
+            asked.countDown()
+            // Another thread can save while Android is being asked.
+            assertTrue("the store was held while Android was asked", written.await(5, TimeUnit.SECONDS))
+            false
+        }
+        writer.join()
+        assertNull("an unchanged record of a confirmed-gone package is forgotten", store.find("com.gone.app"))
+        assertEquals(setOf("com.other.app"), store().all().keys)
     }
 }

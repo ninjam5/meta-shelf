@@ -249,4 +249,61 @@ class InstalledLedgerTest {
         }
         assertEquals("[[[ damaged", file().readText())
     }
+
+    private val withADroppedEntry = """{"scannedAt": 5, "entries": [
+        {"packageName": "com.a", "label": "A", "versionCode": 1, "firstSeenAt": 1, "versionChangedAt": 1},
+        {"packageName": "bad name!", "label": "Lost", "versionCode": 1, "firstSeenAt": 1, "versionChangedAt": 1}
+    ]}"""
+
+    @Test
+    fun aLedgerWithADroppedEntryIsNotSavedOverWithoutACopy() {
+        file().parentFile!!.mkdirs()
+        while (true) UnreadableCopies.nextFor(file())?.writeText("x") ?: break
+        file().writeText(withADroppedEntry)
+        val store = store()
+
+        assertEquals(listOf("com.a"), store.load().first.map { it.packageName })
+        assertEquals(1, reports.size)
+        assertTrue(reports[0], reports[0].contains("No copy of the list could be kept"))
+        try {
+            store.save(listOf(entry("com.a", 1, first = 900)), 900)
+            fail("saved over a list with a dropped entry without a copy")
+        } catch (e: IOException) {
+            assertTrue(e.message!!, e.message!!.contains("not replaced"))
+        }
+        assertEquals(withADroppedEntry, file().readText())
+
+        // Room for a copy again: the next save keeps the original first.
+        val freed = File(file().path + ".unreadable-3").apply { delete() }
+        store.save(listOf(entry("com.a", 1, first = 900)), 900)
+        assertEquals(withADroppedEntry, freed.readText())
+        assertEquals(listOf(entry("com.a", 1, first = 900)) to 900L, store().load())
+    }
+
+    @Test
+    fun aSaveThatKeepsFailingIsThrownOncePerStreak() {
+        file().apply { parentFile!!.mkdirs(); writeText("[[[ damaged") }
+        while (true) UnreadableCopies.nextFor(file())?.createNewFile() ?: break
+        val store = store()
+        store.load()
+        val saves = { store.save(listOf(entry("com.a", 1)), 900) }
+
+        // The first failure is thrown (the caller tells the user); the same failure at every later scan is not.
+        val first = runCatching(saves).exceptionOrNull()
+        assertTrue("the first failure was not thrown", first is IOException)
+        repeat(3) { assertNull("a repeated failure was thrown again", runCatching(saves).exceptionOrNull()) }
+        assertEquals("nothing was saved over the damaged file", "[[[ damaged", file().readText())
+
+        // A save that works ends the streak.
+        File(file().path + ".unreadable-9").delete()
+        saves()
+        assertEquals(listOf(entry("com.a", 1)) to 900L, store().load())
+
+        // A new failure is a new streak, thrown again, once.
+        val blocker = File(file().path + ".tmp").apply { mkdirs() }
+        assertTrue(runCatching(saves).exceptionOrNull() is IOException)
+        assertNull(runCatching(saves).exceptionOrNull())
+        blocker.delete()
+        assertEquals(listOf(entry("com.a", 1)) to 900L, store().load())
+    }
 }

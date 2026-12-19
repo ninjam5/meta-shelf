@@ -189,10 +189,12 @@ private data class LedgerFile(val version: Int = 1, val scannedAt: Long? = null,
  * Keeps the ledger in one JSON file in the app's private storage. A missing file is an empty
  * ledger. A damaged file is moved aside (a new copy `<name>.unreadable`, `-2`, ...,
  * [UnreadableCopies]); entries with an invalid
- * package name are dropped (the original kept aside). Either is reported once through [report].
- * A file that could not be read (a read error, or a damaged file that could not be moved aside) is
- * moved aside by the next save instead of being replaced; if that fails the save throws.
- * Every save rewrites the file under a temporary name and moves it over the old one.
+ * package name are dropped (the original kept aside as a copy). Either is reported once through
+ * [report]. A file that could not be kept as it should be (a read error, a damaged file that could
+ * not be moved aside, or dropped entries of which no copy could be written) is moved aside by the
+ * next save instead of being replaced; if that fails the save fails and the file stays as it is.
+ * A save failure is thrown once per streak (see [save]). Every save rewrites the file under a
+ * temporary name and moves it over the old one.
  *
  * Plain blocking file work: call it from an IO thread.
  */
@@ -204,9 +206,10 @@ class InstalledLedgerStore(
 ) {
 
     /**
-     * The file on disk could not be read at [load] (a read error, or a damaged file that could not be
-     * moved aside). The next [save] then moves it aside first instead of replacing it: the scan that
-     * follows rebuilds the list, but what the old file held (first-seen dates) is not destroyed.
+     * The file on disk could not be read at [load] (a read error, a damaged file that could not be
+     * moved aside, or dropped entries of which no copy could be written). The next [save] then moves
+     * it aside first instead of replacing it: the scan that follows rebuilds the list, but what the
+     * old file held (first-seen dates) is not destroyed.
      */
     private var keepBeforeSaving = false
 
@@ -222,7 +225,7 @@ class InstalledLedgerStore(
             if (valid.size != parsed.entries.size) reportDropped(text, valid, parsed.scannedAt)
             valid to parsed.scannedAt
         } catch (e: IOException) {
-            // Not a damaged file: it may be whole. It is kept as a copy when the new list is saved.
+            // Not a damaged file: it may be whole. The next save moves it aside as a copy first, or does not replace it.
             keepBeforeSaving = true
             report(READ_FAILED)
             emptyList<LedgerEntry>() to null
@@ -235,10 +238,35 @@ class InstalledLedgerStore(
         }
     }
 
-    /** Saves the list. Throws if it cannot, or if a file that could not be read cannot be kept aside first. */
+    /**
+     * A save failed and that failure was thrown to the caller, who told the user; no save has
+     * worked since. Every scan saves, so without this a lasting problem (a file that cannot be kept
+     * aside, a full disk) would be told again at every scan.
+     */
+    private var failureThrown = false
+
+    /**
+     * Saves the list. Fails if it cannot, or if a file that could not be read (or held entries that
+     * were left out and could not be copied) cannot be kept aside first; such a file is never
+     * replaced. The first failure of a streak is thrown, so the caller tells the user. A failure
+     * that repeats before a save has worked again saves nothing and returns without throwing: the
+     * user was told already, and the list in memory stays right; only the copy for the next start is
+     * missing, as the first message said. After a save works, the next failure is thrown again.
+     */
     @Synchronized
     @Throws(IOException::class)
     fun save(entries: List<LedgerEntry>, scannedAt: Long?) {
+        try {
+            write(entries, scannedAt)
+        } catch (e: IOException) {
+            if (failureThrown) return
+            failureThrown = true
+            throw e
+        }
+        failureThrown = false
+    }
+
+    private fun write(entries: List<LedgerEntry>, scannedAt: Long?) {
         if (keepBeforeSaving && file.exists()) {
             try {
                 UnreadableCopies.moveAside(file)
@@ -265,16 +293,27 @@ class InstalledLedgerStore(
         report(if (aside != null) "$UNREADABLE A copy was kept as ${aside.name}." else UNREADABLE)
     }
 
+    /**
+     * Some entries were left out (their package name fails validation). The file may be replaced
+     * only once its original ([original]) is kept aside as a copy. If no copy can be written (every
+     * copy name taken, no space, a write error), the next [save] first tries to move the file aside
+     * and, if that fails too, does not replace it.
+     */
     private fun reportDropped(original: String, valid: List<LedgerEntry>, scannedAt: Long?) {
         val what = "Some entries in the saved list of installed apps could not be read and were left out."
-        try {
-            val aside = UnreadableCopies.writeCopy(file, original)
-            save(valid, scannedAt)
-            report("$what A copy of the list was kept as ${aside.name}.")
+        val aside = try {
+            UnreadableCopies.writeCopy(file, original)
         } catch (e: IOException) {
-            // The file stays as it was; the message comes again next time.
-            report(what)
+            keepBeforeSaving = true
+            report("$what $NO_COPY")
+            return
         }
+        try {
+            write(valid, scannedAt)
+        } catch (e: IOException) {
+            // The copy is kept; the file still holds the left-out entries and the next scan saves over it.
+        }
+        report("$what A copy of the list was kept as ${aside.name}.")
     }
 
     private companion object {
@@ -285,7 +324,10 @@ class InstalledLedgerStore(
         const val UNREADABLE =
             "The saved list of installed apps could not be read. It is rebuilt by scanning the headset."
         const val READ_FAILED =
-            "The saved list of installed apps could not be read. It is rebuilt by scanning the headset, and the " +
-                "file that could not be read is kept as a copy next to it."
+            "The saved list of installed apps could not be read. It is rebuilt by scanning the headset; the file " +
+                "that could not be read is moved aside as a copy first, and is not replaced if that cannot be done."
+        const val NO_COPY =
+            "No copy of the list could be kept, so it is not replaced until it can be moved aside first; the list " +
+                "is rebuilt by scanning the headset."
     }
 }
