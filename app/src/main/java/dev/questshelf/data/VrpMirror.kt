@@ -20,7 +20,8 @@ import java.security.MessageDigest
  * of `AGENTS.md` requires of the ADB key. Nothing in this class puts either one in a returned string.
  */
 class VrpMirror(
-    baseUrl: String,
+    /** The address as saved: kept as written so a bad one can be shown back to the user. */
+    val baseUrl: String,
     private val apiKey: String,
     private val userAgent: String,
 ) {

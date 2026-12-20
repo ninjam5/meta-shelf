@@ -68,6 +68,18 @@ dependencies {
         exclude(group = "org.jetbrains.kotlin", module = "kotlin-bom")
         exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib-jdk8")
     }
+    // The Rookie (VRP) mirror keeps its own list, and every release, in a password-protected 7z, so
+    // reading the library means opening 7z: LZMA2 with a 64 MB dictionary, AES-256, an encrypted
+    // header, split volumes. commons-compress reads the container, tukaani's xz decodes LZMA2, and
+    // both are pure Java at Java 8 bytecode - no native library to build for arm64, no .so in the APK.
+    // Measured before choosing (Gate 0, docs/plan-vrp-catalog.md section 1): the mirror's worst case
+    // decodes at about 73 MB of heap with no temp file. 1.21 rather than a newer commons-compress
+    // because it pulls nothing else in: 1.26.2 also needs commons-io and 1.28 also commons-lang3
+    // (Apache-2.0 and public domain). Declaring it matters more than it looks: Android's own platform
+    // jar carries a partial `org.apache.commons.compress`, so without this the import resolves and the
+    // methods do not - the error says "unresolved reference 'read'", not "no such library".
+    implementation("org.apache.commons:commons-compress:1.21")
+    implementation("org.tukaani:xz:1.10")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")

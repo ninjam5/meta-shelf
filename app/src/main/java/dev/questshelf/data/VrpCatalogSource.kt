@@ -1,0 +1,119 @@
+package dev.questshelf.data
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.apache.commons.compress.archivers.sevenz.SevenZFile
+import java.io.ByteArrayOutputStream
+import java.io.File
+
+/**
+ * The Rookie (VRP) mirror's library listing.
+ *
+ * This is not a JSON fetch. The mirror publishes its list only inside `meta.7z` — a
+ * password-protected, solid LZMA2 archive with an encrypted header, about 64 MB — and the list is one
+ * entry inside it (`VRP-GameList.txt`, [VrpList] reads what comes out). The header is encrypted and
+ * 7z keeps it at the end, so the bytes have to be somewhere seekable before anything can be read:
+ * they are written to a scratch file, the entry is taken out, and the scratch file is deleted on the
+ * way out whatever happens. Nothing here buffers a whole archive in memory (measured at about 93 MB
+ * of heap for the whole thing, `docs/plan-vrp-catalog.md` section 1).
+ *
+ * The key, the User-Agent and the address all come from [mirror]; the password is separate because
+ * the mirror guards its archives with one. Both secrets stay out of every message this class can
+ * produce — rule 9 of `AGENTS.md` for the ADB key, extended to these by `docs/plan-vrp-catalog.md`.
+ */
+class VrpCatalogSource(
+    private val mirror: VrpMirror,
+    private val password: String,
+    private val client: OkHttpClient,
+    private val scratchDir: File,
+) : CatalogSource {
+
+    /** An address reads well mid-sentence, and the address is what the user typed. */
+    override val label: String get() = mirror.address?.host ?: mirror.baseUrl
+
+    override suspend fun load(): Catalog = withContext(Dispatchers.IO) {
+        val base = mirror.address
+            ?: throw CatalogFormatException("Not a valid http(s) address: ${mirror.baseUrl}")
+        val url = base.newBuilder().addPathSegment(ARCHIVE_NAME).build()
+        val request = Request.Builder().url(url).apply {
+            mirror.headersFor(url.toString()).forEach { (name, value) -> header(name, value) }
+        }.build()
+
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw CatalogFormatException(answerProblem(response.code, base.host))
+            val body = response.body ?: throw CatalogFormatException("The mirror sent an empty reply.")
+            val scratch = File.createTempFile("vrp-meta-", ".7z", scratchDir)
+            try {
+                scratch.outputStream().use { out -> body.byteStream().copyTo(out, COPY_BUFFER) }
+                VrpList.parse(readListEntry(scratch), mirror)
+            } finally {
+                // A 64 MB file that has already given up its one useful entry has no business
+                // staying in the app's cache. A failed delete is not worth failing the load over.
+                runCatching { scratch.delete() }
+            }
+        }
+    }
+
+    /**
+     * Reads [LIST_NAME] out of the archive at [archive], with the password.
+     *
+     * A wrong password, a damaged download and an archive without the list all arrive as different
+     * exceptions from the library (and the library's wording is not something to show a user on a
+     * headset), so they are turned into one [CatalogFormatException] each, keeping the cause. Nothing
+     * here repeats the password: it would end up on screen and in a notice, which is exactly what
+     * rule 9 forbids for a secret. A cancelled job is passed straight back.
+     */
+    private fun readListEntry(archive: File): String {
+        try {
+            SevenZFile(archive, password.toCharArray()).use { file ->
+                var entry = file.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory && entry.name.endsWith(LIST_NAME)) return readAll(file)
+                    entry = file.nextEntry
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw CatalogFormatException(
+                "The mirror's list archive could not be read. If its password has changed, set the new one in Settings.",
+                e,
+            )
+        }
+        throw CatalogFormatException("The mirror's archive did not contain its list ($LIST_NAME).")
+    }
+
+    /** The rest of the current entry. The list is a few hundred KB, so holding it is reasonable. */
+    private fun readAll(file: SevenZFile): String {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(COPY_BUFFER)
+        var count = file.read(buffer)
+        while (count > 0) {
+            out.write(buffer, 0, count)
+            count = file.read(buffer)
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
+    /** What to tell the user about an answer that is not the file. Never the key, never the password. */
+    private fun answerProblem(code: Int, host: String): String = when (code) {
+        401, 403 -> "The mirror refused the request ($code). Its key or address may have changed; both are in Settings."
+        404 -> "The mirror at $host has no list to give ($code)."
+        429 -> "$host is answering too many requests right now ($code). Try again in a few minutes."
+        in 500..599 -> "$host could not serve the list ($code). Try again later."
+        else -> "The mirror answered $code."
+    }
+
+    companion object {
+        /** The archive the mirror publishes its list in. */
+        const val ARCHIVE_NAME = "meta.7z"
+
+        /** The entry inside it. The mirror keeps the list at the top level under this exact name. */
+        const val LIST_NAME = "VRP-GameList.txt"
+
+        private const val COPY_BUFFER = 64 * 1024
+    }
+}

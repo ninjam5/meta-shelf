@@ -1,0 +1,138 @@
+package dev.questshelf
+
+import dev.questshelf.data.CatalogFormatException
+import dev.questshelf.data.VrpCatalogSource
+import dev.questshelf.data.VrpMirror
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okio.Buffer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.io.File
+import java.io.FileInputStream
+import java.nio.file.Files
+
+/**
+ * The mirror's list arrives as one entry inside a password-protected 7z, so these run the real
+ * decoder over real fixture archives — the same shape the mirror publishes (`LZMA2:12 7zAES:19`,
+ * encrypted header, built with the operator's own 7-Zip), only small. What is checked is what a user
+ * would see go wrong: a rotated password, a moved mirror, a refusal, and a scratch file left behind.
+ */
+class VrpCatalogSourceTest {
+
+    private lateinit var server: MockWebServer
+    private lateinit var scratch: File
+
+    private val key = "test-api-key"
+    private val agent = "rclone/v1.70"
+
+    @Before
+    fun start() {
+        server = MockWebServer().apply { start() }
+        scratch = Files.createTempDirectory("vrp-scratch").toFile()
+    }
+
+    @After
+    fun stop() {
+        server.shutdown()
+        scratch.walkBottomUp().forEach { it.delete() }
+    }
+
+    private fun source(password: String = "testpass", base: String = server.url("/").toString()) = VrpCatalogSource(
+        mirror = VrpMirror(base, key, agent),
+        password = password,
+        client = OkHttpClient(),
+        scratchDir = scratch,
+    )
+
+    private fun fixture(name: String): MockResponse =
+        MockResponse().setBody(Buffer().apply { readFrom(FileInputStream(File("src/test/resources/vrp/$name"))) })
+
+    private fun load(password: String = "testpass", base: String = server.url("/").toString()) =
+        runBlocking { source(password, base).load() }
+
+    @Test
+    fun readsTheListOfReleasesOutOfAProtectedArchive() {
+        server.enqueue(fixture("meta-sample.7z"))
+        val catalog = load()
+
+        // The fixture holds three rows and one of them names a package that is not a package.
+        assertEquals(listOf("BattleGlide", "Amid Evil"), catalog.games.map { it.title })
+        val battleGlide = catalog.games.first()
+        assertEquals(52L, battleGlide.versionCode)
+        assertTrue(battleGlide.apks.single().url.startsWith(server.url("/").toString()))
+        assertTrue(battleGlide.apks.single().url.endsWith(".7z.001"))
+    }
+
+    @Test
+    fun asksForTheArchiveWithTheKeyAndTheAgent() {
+        server.enqueue(fixture("meta-sample.7z"))
+        load()
+        val request = server.takeRequest()
+        assertEquals("/" + VrpCatalogSource.ARCHIVE_NAME, request.path)
+        assertEquals(key, request.getHeader("X-API-Key"))
+        assertEquals(agent, request.getHeader("User-Agent"))
+    }
+
+    @Test
+    fun aWrongPasswordIsToldWithoutTellingThePassword() {
+        server.enqueue(fixture("meta-sample.7z"))
+        val failure = runCatching { load(password = "the-wrong-one") }.exceptionOrNull()
+        assertTrue("expected a CatalogFormatException, got $failure", failure is CatalogFormatException)
+        val message = failure!!.message!!
+        assertFalse("the password must not reach the screen: $message", message.contains("testpass"))
+        assertFalse("the key must not reach the screen: $message", message.contains(key))
+    }
+
+    @Test
+    fun anArchiveWithoutTheListSaysWhatIsMissing() {
+        server.enqueue(fixture("no-list.7z"))
+        val failure = runCatching { load() }.exceptionOrNull()
+        assertTrue(failure is CatalogFormatException)
+        assertTrue(failure!!.message!!, failure.message!!.contains(VrpCatalogSource.LIST_NAME))
+    }
+
+    @Test
+    fun answersThatAreNotTheFileAreSaidWithTheirCode() {
+        for ((code, expect) in listOf(403 to "Settings", 404 to "404", 429 to "429", 503 to "503")) {
+            server.enqueue(MockResponse().setResponseCode(code))
+            val failure = runCatching { load() }.exceptionOrNull()
+            assertTrue("$code: $failure", failure is CatalogFormatException)
+            val message = failure!!.message!!
+            assertTrue("$code: $message", message.contains(code.toString()))
+            assertTrue("$code: $message", message.contains(expect))
+            assertFalse("$code leaked the key: $message", message.contains(key))
+        }
+    }
+
+    @Test
+    fun theSixtyMegabyteScratchFileIsLeftNowhere() {
+        server.enqueue(fixture("meta-sample.7z"))
+        load()
+        assertTrue("scratch left behind: ${scratch.list()?.toList()}", scratch.list()?.isEmpty() != false)
+
+        server.enqueue(fixture("no-list.7z"))
+        runCatching { load() }
+        assertTrue("scratch left behind after a failure: ${scratch.list()?.toList()}", scratch.list()?.isEmpty() != false)
+    }
+
+    @Test
+    fun anAddressThatIsNotHttpIsRefusedBeforeAsking() {
+        val failure = runCatching { load(base = "not an address") }.exceptionOrNull()
+        assertTrue(failure is CatalogFormatException)
+        assertTrue(failure!!.message!!, failure.message!!.contains("not an address"))
+        assertEquals("nothing may be asked of a bad address", 0, server.requestCount)
+    }
+
+    @Test
+    fun theLabelIsTheAddressTheUserTyped() {
+        assertEquals(server.url("/").host, source().label)
+        assertEquals("not an address", source(base = "not an address").label)
+    }
+}
