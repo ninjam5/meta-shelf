@@ -125,5 +125,8 @@ class VolumeChannelTest {
         // missing part would otherwise reach the 7z reader and be reported as a damaged archive.
         val failure = runCatching { VolumeChannel(listOf(real.first(), missing)) }.exceptionOrNull()
         assertTrue("was: $failure", failure is IOException)
+        val message = failure!!.message.orEmpty()
+        assertTrue("names the part that is missing: $message", message.contains("not-written-at-all"))
+        assertTrue("does not blame the password for a short download: $message", !message.contains("password"))
     }
 }

@@ -526,7 +526,7 @@ question for the first real run (Gate D), not a guess to code around now.
 
 ---
 
-## 7. Where this stands (2026-12-21)
+## 14. Where this stands (2026-12-21)
 
 The sections above are the plan as written, stage by stage, and are **not kept up to date**; this
 section is the current state, and `git log` on this branch is the detail. Everything here is PC-tested

@@ -5,6 +5,7 @@ import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import java.io.File
 import java.io.IOException
+import java.nio.channels.SeekableByteChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -72,16 +73,7 @@ class ReleaseUnpacker(
         var done = 0L
         try {
             VolumeChannel(volumes).use { channel ->
-                val archive = try {
-                    SevenZFile(channel, password.toCharArray())
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    throw ReleaseFormatException(
-                        "The archive could not be opened. If the mirror has changed its password, set the new one in Settings.",
-                        e,
-                    )
-                }
+                val archive = openArchive(channel, password)
                 archive.use { seven ->
                     val total = seven.entries.sumOf { entry ->
                         if (entry.isDirectory) 0L else entry.size.coerceAtLeast(0L)
@@ -179,4 +171,24 @@ class ReleaseUnpacker(
     private companion object {
         const val BUFFER = 64 * 1024
     }
+}
+
+/**
+ * Opens [channel] as a password-protected `7z`.
+ *
+ * The message names what the user can act on (the password in Settings, or downloading again), never
+ * the library's own wording, and never the password itself. A part that is simply not there is
+ * refused earlier, by [VolumeChannel], with its own message, because that is not a password problem. Shared with [ReleaseArchive], which opens the same archive
+ * to read its contents before any of it is written out.
+ */
+internal fun openArchive(channel: SeekableByteChannel, password: String): SevenZFile = try {
+    SevenZFile(channel, password.toCharArray())
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    throw ReleaseFormatException(
+        "The archive could not be opened: the password does not fit it, or the download is not whole. " +
+            "If the mirror has changed its password, set the new one in Settings; otherwise start the download again.",
+        e,
+    )
 }

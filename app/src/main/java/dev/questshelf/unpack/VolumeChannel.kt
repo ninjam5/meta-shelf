@@ -32,6 +32,15 @@ class VolumeChannel(parts: List<File>) : SeekableByteChannel {
 
     init {
         if (parts.isEmpty()) throw IOException("There is no archive to read: not one file was given.")
+        // A part that is not there is a different problem from a part that will not open, and it needs
+        // naming: "the password does not fit" would send the user to Settings for a short download.
+        val missing = parts.filterNot { it.isFile }
+        if (missing.isNotEmpty()) {
+            throw ReleaseFormatException(
+                "A part of the archive is missing (${missing.size} of ${parts.size}: ${missing.first().name}). " +
+                    "Start the download again.",
+            )
+        }
         starts = LongArray(parts.size)
         var sum = 0L
         parts.forEachIndexed { index, file ->

@@ -64,7 +64,7 @@ fun releaseLayout(entries: List<String>, packageName: String): ReleaseLayout {
     val paths = names.map { name -> if (wrapper != null && name.startsWith("$wrapper/")) name.removePrefix("$wrapper/") else name }
     val listed = names.zip(paths).map { (name, path) -> ArchiveEntry(name, path) }
 
-    if (listed.any { it.folded == "install.txt" }) {
+    if (installListName(names) != null) {
         return ReleaseLayout.Refused(
             "This release installs itself with a list of commands (install.txt), which QuestShelf cannot run. " +
                 "Nothing was changed.",
@@ -136,6 +136,22 @@ private fun obbNameOf(path: String, foldedPath: String, packageLower: String): S
     val folderPrefix = "$packageLower/"
     if (foldedPath.startsWith(folderPrefix)) return path.substring(folderPrefix.length).ifBlank { null }
     return null
+}
+
+/**
+ * The entry that is this release's install list, as the archive holds its name, or null when the
+ * release has none. The rule is the one [releaseLayout] applies: the list counts at the release's own
+ * root, which may be one folder deep. Read this to decide *whether* a sheet has to be opened; the
+ * sheet's bytes then decide what the release does ([releaseLayout] with its text).
+ */
+internal fun installListName(names: List<String>): String? {
+    val clean = names.map { it.replace('\\', '/').trimStart('/') }.filter { it.isNotBlank() }
+    val wrapper = clean.map { it.substringBefore('/', "").ifBlank { null } }.distinct().singleOrNull()
+        ?.takeIf { prefix -> clean.all { it.contains('/') && it.startsWith("$prefix/") } }
+    return clean.firstOrNull { name ->
+        (if (wrapper != null && name.startsWith("$wrapper/")) name.removePrefix("$wrapper/") else name)
+            .equals("install.txt", ignoreCase = true)
+    }
 }
 
 /**
