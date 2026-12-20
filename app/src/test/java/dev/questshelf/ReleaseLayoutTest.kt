@@ -131,4 +131,11 @@ class ReleaseLayoutTest {
         val reason = refused("Beat.apk", "not a package!/main.1.obb", packageName = "not a package!")
         assertTrue("says which one: $reason", reason.contains("package name"))
     }
+
+    @Test
+    fun `an archive inside the release is turned down, not left inside`() {
+        val reason = refused("Beat.apk", "$pkg/main.1.$pkg.obb", "data.7z")
+        assertTrue("says which file: $reason", reason.contains("data.7z"))
+        assertTrue("says what was changed: $reason", reason.contains("Nothing was changed"))
+    }
 }

@@ -252,7 +252,7 @@ assume which branch is checked out; look with `git status` / `git branch --show-
 | Add or change a playful line | `ui/Quips.kt` (`QuipSituation`), `QuipsTest.kt`; `mustStayPlain` and `noticeQuip` keep the forbidden surfaces plain; rule 18 |
 | Change buttons, bars, sizes | `ui/Controls.kt` (`PrimaryButton`, `DangerButton`, `ProgressBar`, `BusyBar`, `TargetHeight`...) |
 | Change storage measuring or deleting | `storage/StorageRepository.kt` |
-| Unpack a mirror release: its parts as one stream, its files out | `unpack/VolumeChannel.kt` (split | | volumes, `unpack/ReleaseUnpacker.kt`) | volumes read as one, `unpack/ReleaseUnpacker.kt` (entries -> files, CRC checked, temp name then one `unpack/ReleaseLayout.kt` (which entry is the app, which is game data, and when to refuse the release whole - from the Windows client's own rules; `ReleaseLayoutTest`) |
+| Unpack a mirror release: its parts as one stream, its files out | `unpack/VolumeChannel.kt` (split | | volumes, `unpack/ReleaseUnpacker.kt`) | volumes read as one, `unpack/ReleaseUnpacker.kt` (entries -> files, CRC checked, temp name then one `unpack/ReleaseLayout.kt` (which entry is the app, which is game data, and when to refuse the release whole - from the Windows client's own rules; `ReleaseLayoutTest`), `unpack/ReleaseInstructions.kt` (an `install.txt` release read as two requests - copy this file, install this app - never as commands to run; `ReleaseInstructionsTest`) |
 | (`ReleaseUnpackerTest`, `VolumeChannelTest`) | move; the caller decides where each entry goes and checks the place). Nothing calls it yet: the |
 |  | job step is the next slice. |
 | Change any path check | `util/SafePaths.kt` (the only containment check) |
@@ -287,7 +287,7 @@ same change, including the hostile input.
 | `data/Catalog.kt:79-82` `PackageNames.isValid` | The **one** package-name rule, used by `Game.isValid`, every shell command (`privileged/ShellCommand.kt:69`), `ArchiveStore` (`archive/ArchiveStore.kt:106`), `InstallRecordStore` (`update/InstallRecordStore.kt:156,250`) and `InstalledLedgerStore` (`install/InstalledLedger.kt:224`). Do not write a second regex. |
 | `data/Catalog.kt:52` `Game.isValid`, `:111` `RemoteFile.isValid` | Blank id/title, bad package name, non-http(s) or negative-size files, duplicate file names (case-insensitive), names clashing with `<name>.part` / `<name>.tmp`. |
 | `data/VrpVolumes.kt` `siblingUrl` (and §4) | Only a file name ending `.001`, with something before it, gets siblings: `.002`, `.003`, … at most 999. A name ending in digits (`movie.007`), a bare `.001`, a query or a fragment gets none, so a stray address cannot probe another release. A mirror that will not answer a probe is a failure, never "the release ends here": a rude mirror cannot silently download half a game. |
-| `data/Catalog.kt:42` `safeId`, `:96` `fileName` | One safe path segment each (no `/`, no leading dot, never blank). |
+| `unpack/ReleaseInstructions.kt` | An install list is untrusted text from the mirror: only `push` into *this* package's game-data folder and one `install` of one `.apk` are followed; a command QuestShelf has no answer for, save data in `Android/data`, another package's folder, a nested `.7z` or a name the archive holds twice turns the whole release down, saying nothing was changed. | | `data/Catalog.kt:42` `safeId`, `:96` `fileName` | One safe path segment each (no `/`, no leading dot, never blank). |
 | `data/CatalogSource.kt:61-85` `sanitizeCatalog` | Resolve links, drop invalid entries, duplicate ids and taken folder names; **a picture address that is not http(s) is dropped** (`picture`, `:69`), so the image loader never opens `file:` or `content:` addresses. Used for fresh catalogs **and** the cached copy (`data/CatalogRepository.kt:189`). |
 | `util/SafePaths.kt:19,31` `isSingleSegment`, `childOf` | The single containment check. Used wherever a name becomes a written or deleted path: `install/ObbInstaller.kt:31,46,94,98`, `tasks/GameTaskManager.kt:257,261,723,730,734,1599` and `deleteDownloadFolder`, `storage/StorageRepository.kt:157`. |
 | `storage/StorageRepository.kt:155-180` `deleteLeftover` | Deletes only a direct child of `Android/obb`; refuses while the installed list is empty (not loaded, or the scan failed), the package is installed, or a job of that game runs or just finished (`GameDataJobs.isUsingGameData`, `:72,164`, implemented by `GameTaskManager`: Android's list may not show a game yet that is already installed, and its data is in use); reports why. |
@@ -372,7 +372,7 @@ calls only feed the progress text.
   any text, bar, notice or the system prompt), updates, archive, Storage deletes, `Android/obb`
   placement (the demo apps have no game data), resume, the foreground service, or anything on the
   `528cb8f` build or later.
-- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (883 test methods
+- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (907 test methods
   measured 2026-12-21: 0 failed, 0 skipped, 34 of them screenshot tests, 34 PNGs, 0 lint errors).
   Run it; do not assume it still passes.
   today, 0 failed, 0 skipped, 34 of them screenshot tests, 34 PNGs, 0 lint errors, 22 lint warnings; `scripts\verify.ps1` at commit `528cb8f`). Run it; do not assume it still passes.

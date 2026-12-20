@@ -26,7 +26,12 @@ sealed interface ReleaseLayout {
      * Every key here is the archive's own entry name, exactly as it came, so a caller can hand it
      * back to [ReleaseUnpacker] unchanged.
      */
-    data class Planned(val apk: String, val obb: Map<String, String>, val skipped: List<String>) : ReleaseLayout
+    data class Planned(
+        /** The entry to install, or null for a release whose install list installs game data only. */
+        val apk: String?,
+        val obb: Map<String, String>,
+        val skipped: List<String>,
+    ) : ReleaseLayout
 
     /**
      * A release QuestShelf will not unpack, with the reason for the user. Nothing has been written
@@ -65,6 +70,7 @@ fun releaseLayout(entries: List<String>, packageName: String): ReleaseLayout {
                 "Nothing was changed.",
         )
     }
+    nestedArchive(names)?.let { return ReleaseLayout.Refused(it) }
     val otherSaves = listed.filter { it.folded.startsWith("android/data/") && it.path.count { c -> c == '/' } >= 2 }
     if (otherSaves.isNotEmpty()) {
         return ReleaseLayout.Refused(
@@ -131,6 +137,19 @@ private fun obbNameOf(path: String, foldedPath: String, packageLower: String): S
     if (foldedPath.startsWith(folderPrefix)) return path.substring(folderPrefix.length).ifBlank { null }
     return null
 }
+
+/**
+ * An archive inside the archive, or null when there is none. The Windows client unpacks these as well
+ * (`RunADBCommandsFromFile` looks for `*.7z` in the folder before it runs anything), so a release with
+ * one inside is not fully understood by QuestShelf yet: leaving it inside would ship a game whose data
+ * never arrived, which is worse than not starting.
+ */
+internal fun nestedArchive(names: List<String>): String? =
+    names.firstOrNull { it.substringAfterLast('/').lowercase().endsWith(".7z") }?.substringAfterLast('/')
+        ?.let {
+            "This release holds another archive inside it ($it), which QuestShelf cannot open yet. " +
+                "Nothing was changed."
+        }
 
 /**
  * One entry of the archive: the name as the archive holds it, the same path with any wrapper folder
