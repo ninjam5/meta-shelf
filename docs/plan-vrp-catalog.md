@@ -523,3 +523,49 @@ Two deliberate deviations from section 2, both to keep a rule intact:
 Still owed by Stage 1's idea, and not forgotten: the mirror **may** answer from a different host on a
 redirect, which `headersFor` deliberately refuses to send a key to. That is a measured-behaviour
 question for the first real run (Gate D), not a guess to code around now.
+
+---
+
+## 7. Where this stands (2026-12-21)
+
+The sections above are the plan as written, stage by stage, and are **not kept up to date**; this
+section is the current state, and `git log` on this branch is the detail. Everything here is PC-tested
+only — **nothing has run on a headset**, and the mirror has never answered a request from this PC
+(`403` on every path, `meta.7z` included).
+
+Built, tested and committed on `vrp-catalog-impl` (12 commits over `4be7325`):
+
+| Stage | What it gives | Files |
+| --- | --- | --- |
+| 0 | Gate 0 passed: the mirror's format decodes inside a realistic Quest memory budget | measurements in sections 1-2 |
+| 1 | the mirror's request identity and its address rule | `data/VrpMirror.kt` |
+| 2 | the list read out of `meta.7z`, the switch that picks it, the settings it reads | `data/VrpList.kt`, `data/VrpCatalogSource.kt`, `Settings`, `CatalogRepository.sourceFor`, `ui/SettingsScreen.kt` |
+| 3 | how many parts a release has, a job that downloads every part, the parts read as one archive, what a release means, `install.txt` read as requests | `data/VrpVolumes.kt`, `CatalogSource.volumesOf`, `GameTaskManager.extraPartsOf`, `unpack/VolumeChannel.kt`, `unpack/ReleaseUnpacker.kt`, `unpack/ReleaseLayout.kt`, `unpack/ReleaseInstructions.kt` |
+
+**Not built — the one thing left before a mirror game can be installed:** the job step that unpacks.
+It needs a task state for unpacking (rules 18-19: branches in `stateStatus`/`shortTaskLabel`,
+`TaskTextTest`, `TaskStateTest`, `TaskPhasesTest`), `UpdatePipelineTest` ordering and failure cases,
+free space judged for the archive **and** its output, game data placed through `ObbInstaller`, and the
+rule-20 carve-out for deleting volumes afterwards. Until it lands, a mirror release downloads its
+parts and then fails at the check of the downloaded file.
+
+**Open questions that need the mirror, not more code:**
+
+- Which commands really appear in `install.txt`. The accepted subset is matched to the Windows client's
+  own rules, not to a real sheet; if a real one uses something outside it, the release is refused today.
+- How many releases carry `install.txt`, `Android/data` save data, or a nested `.7z` — all three are
+  refused whole today. Sampling needs about 2 MB per release (the table of contents is at the end of a
+  `7z`, and the mirror answers `Range`), not the whole game.
+- Whether the headset's own HTTP client passes the Cloudflare rule (`rclone/v1.70` is what this PC uses).
+
+**Traps already paid for, so nobody pays twice:**
+
+- `Game.apks` means "the APK set to hand to Android". Split archive parts are a separate download list
+  (`extraPartsOf`); merging them into `apks` hands the installer three files.
+- OkHttp reports **no body length for a `HEAD`** — read `Content-Length`.
+- The `7z` class this project compiles against has **no `builder()`** (constructor only) and its CRC
+  accessor is **signed**, so compare masked to 32 bits.
+- Android's platform jar carries a partial `org.apache.commons.compress`; a missing dependency shows up
+  as `Unresolved reference`, not as a missing class.
+- A `git checkout` of a file with uncommitted work reverts it to the commit, not to the state you
+  verified. Two slices lost a cycle to that.
