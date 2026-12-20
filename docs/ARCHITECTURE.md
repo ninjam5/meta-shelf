@@ -109,7 +109,7 @@ in this order, and later ones use earlier ones:
 | Package | Responsibility |
 | --- | --- |
 | root | `AppServices.kt` (interfaces the screens read), `Notices.kt` (user messages), `QuestShelfApp.kt` (`AppContainer`), `MainActivity.kt` |
-| `data/` | catalog model and sanitising (`Catalog.kt`, `CatalogSource.kt`), `CatalogRepository` (and `catalogProblemText`), `Settings` (catalog address, last check time, playful switch, welcome seen) |
+| `data/` | catalog model and sanitising (`Catalog.kt`, `CatalogSource.kt`), the Rookie mirror (`VrpMirror.kt`, `VrpList.kt`, `VrpCatalogSource.kt`), `CatalogRepository` (and `catalogProblemText`), `Settings` (catalog address, last check time, playful switch, welcome seen) |
 | `search/` | `SearchIndex` (in-memory ranked fuzzy search) |
 | `download/` | `FileDownloader` (one file, resumable with `If-Range`, never writes past the catalog size, abortable, hashing with progress); `DownloadService` (foreground notification and locks only) |
 | `install/` | `ApkInstaller` + `InstallProgress` (commit point) + `InstallStatusReceiver`, `hasOpenInstall`; `ObbInstaller` (place, list, delete game data); `InstalledApps` (scan, publish); `InstalledLedger.kt` (ledger rules and store); `AndroidPackageFacts` (APK and installed-app facts) |
@@ -123,8 +123,10 @@ in this order, and later ones use earlier ones:
 
 ## 2. From catalog to installed game
 
-1. **Pick a source** (`data/CatalogRepository.kt:169`): blank catalog URL means `AssetCatalogSource`;
-   otherwise `UrlCatalogSource` (HTTP GET on IO, `data/CatalogSource.kt:91`).
+1. **Pick a source** (`data/CatalogRepository.kt`): the mirror when its switch is on
+   (`VrpCatalogSource`, which fetches `meta.7z`, decodes it with the archive password and reads the list
+   it holds); otherwise a blank catalog URL means `AssetCatalogSource`, and anything else
+   `UrlCatalogSource` (HTTP GET on IO, `data/CatalogSource.kt:91`).
 2. **Parse and sanitise** (`parseCatalog`, `data/CatalogSource.kt:40`; `sanitizeCatalog`, `:61`). Bad JSON
    becomes a `CatalogFormatException` (`:31`) with a readable message. Relative links are resolved against
    the catalog URL, then entries failing `Game.isValid` are dropped, then duplicate ids, then games whose
@@ -135,7 +137,8 @@ in this order, and later ones use earlier ones:
    a failure shows the saved copy (same source label only, `fromSavedCopy = true`) plus an error written
    by `catalogProblemText` (`:52`): plain words for "offline" (`ConnectivityManager`, `:163`), unknown
    host, timeout, refused connection, never the raw exception text. The old error stays until the new
-   load has a result. The cache is written only for `UrlCatalogSource` and read back through
+   load has a result. The cache is written for `UrlCatalogSource` and for `VrpCatalogSource` (each in its own file, so the
+   mirror list can never replace the saved copy of the user's own catalog) and read back through
    `sanitizeCatalog` (`:184-190`).
 4. **Show and search**: screens build `SearchIndex`, filter and sort. Status comes from
    `statusOf(game, installedVersions, archivedVersions)` (`ui/Common.kt:152`), where the installed

@@ -161,6 +161,19 @@ carry and what the app shows.
 - **Code:** `storage/StorageRepository.kt:119-130`, `ui/SettingsScreen.kt:130-135`,
   `ui/Common.kt:240-244` (the notice text if the system screen is missing).
 
+### A9. The Rookie mirror
+- **Do:** turn on "Rookie mirror" in Settings and refresh the library. Leave the address, key and
+  password as they are.
+- **Expect:** the list appears after a few seconds (its archive is about 64 MB). A refused request says
+  the mirror refused and does not repeat the key or the password anywhere. Turning the switch off brings
+  back the catalog address or the demo list, and each keeps its own saved copy.
+- **Not known yet:** whether the headset's own HTTP client passes the mirror's Cloudflare rule (this PC
+  is refused today), how long a list load takes on a Quest, and the memory a decode needs. Measuring the
+  same decode on this PC is in `docs/plan-vrp-catalog.md`. Until the switch is confirmed to work, do not
+  try to download a mirror game: a release arrives as split `.7z` volumes and nothing unpacks those yet.
+- **Code:** `data/VrpMirror.kt`, `data/VrpCatalogSource.kt`, `data/VrpList.kt`,
+  `data/CatalogRepository.kt` (`sourceFor`), `ui/SettingsScreen.kt` (`VrpMirrorCard`).
+
 ## Part B: archive mode
 
 Every step here is unverified. The Android facts the code relies on are marked **assumption**.

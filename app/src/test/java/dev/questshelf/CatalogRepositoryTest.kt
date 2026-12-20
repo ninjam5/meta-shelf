@@ -30,6 +30,10 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.File
 import java.util.concurrent.TimeUnit
+import dev.questshelf.data.AssetCatalogSource
+import dev.questshelf.data.UrlCatalogSource
+import dev.questshelf.data.VrpCatalogSource
+import dev.questshelf.data.VrpMirror
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -190,4 +194,65 @@ class CatalogRepositoryTest {
         assertTrue(failed.fromSavedCopy)
         assertEquals("The catalog server answered 503 for /catalog.json.", failed.error)
     }
+
+    // --- which source the settings ask for (nothing is loaded: `source` is chosen at construction) ---
+
+    @Test
+    fun `the mirror wins over the catalog address only while it is switched on`() {
+        settings.setCatalogUrl("http://own-server/catalog.json")
+        settings.setVrpMirrorEnabled(false)
+        assertTrue(
+            "the catalog address while the mirror is off",
+            repository().source is UrlCatalogSource,
+        )
+        settings.setVrpMirrorEnabled(true)
+        assertTrue(
+            "the mirror once the switch is on, even with an address saved",
+            repository().source is VrpCatalogSource,
+        )
+        settings.setVrpMirrorEnabled(false)
+        assertTrue(
+            "back to the address when the switch comes off",
+            repository().source is UrlCatalogSource,
+        )
+    }
+
+    @Test
+    fun `the mirror is used with a blank catalog address and the demo is used with neither`() {
+        settings.setCatalogUrl("")
+        settings.setVrpMirrorEnabled(true)
+        assertTrue("the mirror, with no address saved", repository().source is VrpCatalogSource)
+        settings.setVrpMirrorEnabled(false)
+        assertTrue("the built-in demo, with neither", repository().source is AssetCatalogSource)
+    }
+
+    @Test
+    fun `a blank mirror field falls back to the address the mirror was measured at`() {
+        settings.setVrpMirrorEnabled(true)
+        settings.setVrpMirrorUrl("")
+        val source = repository().source as VrpCatalogSource
+        val expected = VrpMirror(VrpMirror.DEFAULT_BASE_URL, "", "").address?.host
+        assertEquals("a blank field must not produce an address of its own", expected, source.label)
+    }
+
+    @Test
+    fun `mirror settings left alone hold the values that were measured`() {
+        assertFalse("the mirror is off until the user turns it on", settings.vrpMirrorEnabled.value)
+        assertEquals(VrpMirror.DEFAULT_BASE_URL, settings.vrpMirrorUrl.value)
+        assertEquals(VrpMirror.DEFAULT_API_KEY, settings.vrpApiKey.value)
+        assertEquals("a stored password is the published one, decoded", "gL59VfgPxoHR", settings.vrpArchivePassword.value)
+    }
+
+    @Test
+    fun `a mirror setting keeps what was typed, without the spaces around it`() {
+        settings.setVrpMirrorUrl("  https://mirror.example/  ")
+        settings.setVrpApiKey("  key-with-spaces  ")
+        settings.setVrpArchivePassword("  word  ")
+        assertEquals("https://mirror.example/", settings.vrpMirrorUrl.value)
+        assertEquals("key-with-spaces", settings.vrpApiKey.value)
+        assertEquals("word", settings.vrpArchivePassword.value)
+        settings.setVrpMirrorEnabled(true)
+        assertEquals("mirror.example", (repository().source as VrpCatalogSource).label)
+    }
+
 }

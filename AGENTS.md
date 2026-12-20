@@ -22,12 +22,14 @@ doing (task phases, measured bars, an activity indicator on every page) and has 
 - No database. State is in memory (`StateFlow`), one `SharedPreferences` file (`data/Settings.kt`: catalog
   address, last check times, "Playful messages", "welcome seen"), and private files: cached catalog,
   `filesDir/archive/archived.json`, `filesDir/helper/` (ADB key), `filesDir/installed/ledger.json`,
-  `filesDir/updates/installed.json`, and `.questshelf-download.json` inside each download folder.
+  `filesDir/updates/installed.json`, `filesDir/vrp_catalog_cache.json` (the mirror's saved
+  list; the mirror's scratch archive goes in `cacheDir` and is deleted whatever happens), and `.questshelf-download.json` inside each download folder.
 
 ### Scope decisions you must respect
 
-- **The game library source is deliberately not built.** The app reads a catalog JSON from a URL the
-  user types in Settings, or a bundled demo catalog of open-source apps. `CatalogSource`
+- **Two library sources are built.** The app reads a catalog JSON from a URL the user types in
+  Settings, or the bundled demo catalog of open-source apps, or - when the "Rookie mirror" switch on
+  Settings is on - the list that lives inside the mirror's protected `meta.7z`. `CatalogSource`
   (`data/CatalogSource.kt:17`) is the plug-in point. **Ask the owner before choosing or building any
   library source.** "What version is out there" is only ever the catalog; do not add another source.
 - **Archive mode, the updater, the ledger, the UX upgrade and the install pipeline's stop, delete and
@@ -224,6 +226,7 @@ assume which branch is checked out; look with `git status` / `git branch --show-
 | Change the catalog model or its validation | `data/Catalog.kt`, `data/CatalogSource.kt` (`parseCatalog`, `sanitizeCatalog`), `CatalogTest.kt` |
 | Add a new kind of library | Implement `CatalogSource`, wire in `CatalogRepository.sourceFor` (`data/CatalogRepository.kt:169`). **Ask the owner first** |
 | Load, cache, refresh the catalog; "last checked"; load-error wording | `data/CatalogRepository.kt` (`refresh` is latest-wins; `CatalogState`; `catalogProblemText`), `data/Settings.kt`, `CatalogProblemTextTest.kt` |
+| Read the Rookie mirror: its request, its list, its `meta.7z` | `data/VrpMirror.kt` (request identity, address rule), `data/VrpList.kt` (the mirror's list -> `Catalog`), `data/VrpCatalogSource.kt` (fetch and decode); the switch is `data/Settings.kt` + `CatalogRepository.sourceFor`. `docs/plan-vrp-catalog.md` is the plan and the measurements |
 | Change search ranking | `search/SearchIndex.kt`, `SearchIndexTest.kt` |
 | Change downloads (resume, checksum, retry, size limit) | `download/FileDownloader.kt` (one file, `If-Range`, `FileSizeMismatchException`), `tasks/GameTaskManager.kt` (`downloadAll`), `FileDownloaderTest.kt`, `PipelineSafetyTest.kt` |
 | Change what an update downloads, skips or removes, or which entries are refused | `update/UpdatePlanner.kt` (`planUpdate`, `gameDataRefusal`, pure), `UpdatePlannerTest.kt`; rule 15 |
@@ -362,8 +365,9 @@ calls only feed the progress text.
   any text, bar, notice or the system prompt), updates, archive, Storage deletes, `Android/obb`
   placement (the demo apps have no game data), resume, the foreground service, or anything on the
   `528cb8f` build or later.
-- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (806 test methods
-  measured 2026-12-20, 34 of them screenshot tests). Run it; do not assume it still passes.
+- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (833 test methods
+  measured 2026-12-21: 0 failed, 0 skipped, 34 of them screenshot tests, 34 PNGs, 0 lint errors).
+  Run it; do not assume it still passes.
   today, 0 failed, 0 skipped, 34 of them screenshot tests, 34 PNGs, 0 lint errors, 22 lint warnings; `scripts\verify.ps1` at commit `528cb8f`). Run it; do not assume it still passes.
 - **Never verified on a device** (beyond the facts above): the system install prompt flow as the user sees it, **what Android's install status intents carry (a session id or not, for the prompt and for the final result: nobody read them; the installs above are only consistent with the session id being there)**, what uninstall answers carry, what `getInstallSourceInfo` names as the installer for store installs and for `adb`/PC installs other than the single `null` seen for `dev.questshelf` (`installedByAnother`), whether `lastUpdateTime` changes on an accepted same-version install and a moved OBB keeps its modified time (`resolveAbandoned`), whether it appears after the APK is
   handed over, whether "Stop install" makes Android drop a committed install, and what the task then
@@ -372,7 +376,9 @@ calls only feed the progress text.
   and notification; exact sizes via usage access; **all of archive mode**; **all of the updater and
   ledger** (Android accepting an update over the installed copy and keeping saves, what
   `AndroidPackageFacts` reads, how long hashing or reading a multi-gigabyte file takes, what the package
-  scan returns); `If-Range` resume against a real server, and a server file of another size than the catalog's; and **all of the UX upgrade as seen in a
+  scan returns); `If-Range` resume against a real server, and a server file of another size than the catalog's; **all of the Rookie mirror** (whether the headset's own HTTP client passes the
+  mirror's Cloudflare rule, and what a `meta.7z` load costs on a Quest - the 7z library's peak memory
+  and decode speed are measured only on this PC, in `docs/plan-vrp-catalog.md`), and **all of the UX upgrade as seen in a
   headset** (legibility, target sizes, whether bars move on huge files, timing of the stall and retry
   texts, the notice bar at the panel edge). `docs/HEADSET-TESTING.md` is the list.
 - No direct tests: `DownloadService`, `AndroidAppFacts`, `AndroidPackageFacts`, `androidScan`,
