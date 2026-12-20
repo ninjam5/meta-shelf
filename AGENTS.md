@@ -252,6 +252,9 @@ assume which branch is checked out; look with `git status` / `git branch --show-
 | Add or change a playful line | `ui/Quips.kt` (`QuipSituation`), `QuipsTest.kt`; `mustStayPlain` and `noticeQuip` keep the forbidden surfaces plain; rule 18 |
 | Change buttons, bars, sizes | `ui/Controls.kt` (`PrimaryButton`, `DangerButton`, `ProgressBar`, `BusyBar`, `TargetHeight`...) |
 | Change storage measuring or deleting | `storage/StorageRepository.kt` |
+| Unpack a mirror release: its parts as one stream, its files out | `unpack/VolumeChannel.kt` (split | | volumes, `unpack/ReleaseUnpacker.kt`) | volumes read as one, `unpack/ReleaseUnpacker.kt` (entries -> files, CRC checked, temp name then one |
+| (`ReleaseUnpackerTest`, `VolumeChannelTest`) | move; the caller decides where each entry goes and checks the place). Nothing calls it yet: the |
+|  | job step is the next slice. |
 | Change any path check | `util/SafePaths.kt` (the only containment check) |
 | Keep a damaged private file | `util/UnreadableCopies.kt` (used by the ledger, install record and archive stores) |
 | Change archive steps, records, reconciliation | `archive/ArchiveManager.kt`, `archive/ArchiveStore.kt`, `ArchiveManagerTest.kt` |
@@ -369,7 +372,7 @@ calls only feed the progress text.
   any text, bar, notice or the system prompt), updates, archive, Storage deletes, `Android/obb`
   placement (the demo apps have no game data), resume, the foreground service, or anything on the
   `528cb8f` build or later.
-- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (850 test methods
+- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (867 test methods
   measured 2026-12-21: 0 failed, 0 skipped, 34 of them screenshot tests, 34 PNGs, 0 lint errors).
   Run it; do not assume it still passes.
   today, 0 failed, 0 skipped, 34 of them screenshot tests, 34 PNGs, 0 lint errors, 22 lint warnings; `scripts\verify.ps1` at commit `528cb8f`). Run it; do not assume it still passes.

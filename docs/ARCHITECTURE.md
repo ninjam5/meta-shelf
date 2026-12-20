@@ -110,6 +110,7 @@ in this order, and later ones use earlier ones:
 | --- | --- |
 | root | `AppServices.kt` (interfaces the screens read), `Notices.kt` (user messages), `QuestShelfApp.kt` (`AppContainer`), `MainActivity.kt` |
 | `data/` | catalog model and sanitising (`Catalog.kt`, `CatalogSource.kt`), the Rookie mirror (`VrpMirror.kt`, `VrpList.kt`, `VrpCatalogSource.kt`), `CatalogRepository` (and `catalogProblemText`), `Settings` (catalog address, last check time, playful switch, welcome seen) |
+| `unpack/` | a mirror release read as one archive from its split parts (`VolumeChannel.kt`), and the files inside it written out - temp name first, one move into place, CRC checked against the archive (`ReleaseUnpacker.kt`). Which entry goes where, and whether a place is allowed, is the caller's job (`util/SafePaths.kt`); nothing calls this module yet |
 | `search/` | `SearchIndex` (in-memory ranked fuzzy search) |
 | `download/` | `FileDownloader` (one file, resumable with `If-Range`, never writes past the catalog size, abortable, hashing with progress); `DownloadService` (foreground notification and locks only) |
 | `install/` | `ApkInstaller` + `InstallProgress` (commit point) + `InstallStatusReceiver`, `hasOpenInstall`; `ObbInstaller` (place, list, delete game data); `InstalledApps` (scan, publish); `InstalledLedger.kt` (ledger rules and store); `AndroidPackageFacts` (APK and installed-app facts) |
