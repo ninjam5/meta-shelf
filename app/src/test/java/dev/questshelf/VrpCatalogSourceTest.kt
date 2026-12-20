@@ -135,4 +135,89 @@ class VrpCatalogSourceTest {
         assertEquals(server.url("/").host, source().label)
         assertEquals("not an address", source(base = "not an address").label)
     }
+
+    // ---- the parts a release is cut into ----
+
+    /**
+     * A client that closes after every answer. MockWebServer answers a HEAD with the bytes it was
+     * given, and OkHttp reads no body for a HEAD, so the leftover bytes would sit on a reused
+     * connection and confuse the next probe.
+     */
+    private fun probeSource() = VrpCatalogSource(
+        mirror = VrpMirror(server.url("/").toString(), key, agent),
+        password = "testpass",
+        client = OkHttpClient.Builder()
+            .connectionPool(okhttp3.ConnectionPool(0, 1, java.util.concurrent.TimeUnit.MILLISECONDS))
+            .build(),
+        scratchDir = scratch,
+    )
+
+    /** An answer whose length is [length] bytes. MockWebServer states the length from the bytes. */
+    private fun head(length: Int) = MockResponse().setBody(Buffer().write(ByteArray(length)))
+
+    private fun partsOf(url: String, size: Long = 0L, source: VrpCatalogSource = probeSource()) = runBlocking {
+        source.volumesOf(dev.questshelf.data.RemoteFile(url = url, size = size))
+    }
+
+    @Test
+    fun `a release is asked for part by part and stops at the part that is not there`() {
+        server.enqueue(head(100))
+        server.enqueue(head(200))
+        server.enqueue(MockResponse().setResponseCode(404))
+        val parts = partsOf(server.url("/abc/abc.7z.001").toString())
+        assertEquals(
+            listOf(server.url("/abc/abc.7z.001").toString() to 100L, server.url("/abc/abc.7z.002").toString() to 200L),
+            parts.map { it.url to it.size },
+        )
+        assertEquals("the parts keep their own names", listOf("abc.7z.001", "abc.7z.002"), parts.map { it.fileName })
+    }
+
+    @Test
+    fun `parts are asked for as HEADs, with the key and the identity the mirror expects`() {
+        server.enqueue(head(100))
+        server.enqueue(MockResponse().setResponseCode(404))
+        partsOf(server.url("/abc/abc.7z.001").toString())
+        val request = server.takeRequest()
+        assertEquals("HEAD", request.method)
+        assertEquals(key, request.getHeader("X-API-Key"))
+        assertEquals(agent, request.getHeader("User-Agent"))
+    }
+
+    @Test
+    fun `a part with no usable length keeps the size of the whole archive only on the first`() {
+        server.enqueue(head(0))
+        server.enqueue(head(0))
+        server.enqueue(MockResponse().setResponseCode(404))
+        val url = server.url("/abc/abc.7z.001").toString()
+        val parts = partsOf(url, size = 4_000L)
+        assertEquals("the list's own size is not thrown away", 4_000L, parts.first().size)
+        assertEquals("nothing is guessed for the next part", 0L, parts[1].size)
+    }
+
+    @Test
+    fun `a mirror that refuses mid-release is a failure, not the end of the release`() {
+        server.enqueue(head(100))
+        server.enqueue(MockResponse().setResponseCode(503))
+        val failure = runCatching { partsOf(server.url("/abc/abc.7z.001").toString()) }.exceptionOrNull()
+        assertTrue("was: $failure", failure is CatalogFormatException)
+        assertTrue((failure as CatalogFormatException).message!!.contains("503"))
+    }
+
+    @Test
+    fun `an answer that is not the file never repeats the key or the password`() {
+        server.enqueue(MockResponse().setResponseCode(403))
+        val failure = runCatching { partsOf(server.url("/abc/abc.7z.001").toString()) }.exceptionOrNull()
+        val message = (failure as CatalogFormatException).message.orEmpty()
+        assertFalse("the key must not reach the screen: $message", message.contains(key))
+        assertFalse("the password must not reach the screen: $message", message.contains("testpass"))
+    }
+
+    @Test
+    fun `a file that is not a split release is itself, and the mirror is not asked`() {
+        val whole = server.url("/abc/game.apk").toString()
+        assertEquals(listOf(whole), partsOf(whole).map { it.url })
+        assertEquals("no probe for a file that has no parts", 0, server.requestCount)
+    }
+
 }
+

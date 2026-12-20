@@ -58,6 +58,60 @@ class VrpCatalogSource(
     }
 
     /**
+     * The parts this release is cut into, with their real sizes where the mirror gives them.
+     *
+     * The list names the archive, never its parts ([VrpVolumes] explains why only a probe can answer),
+     * so this asks the mirror for `.001`, `.002`, … until a part is not there. Sizes come back from the
+     * same request: a size the mirror does not give stays `0` ("unknown") rather than a guess, except
+     * for the first part, which keeps the size the list gave for the archive rather than losing it.
+     *
+     * A mirror that refuses, or does not answer, is a failure the user hears about: stopping the probe
+     * early would download half a game and call it finished.
+     */
+    override suspend fun volumesOf(file: RemoteFile): List<RemoteFile> = withContext(Dispatchers.IO) {
+        val parts = VrpVolumes.find(file.url) { url -> lengthOf(url) }
+        if (parts.isEmpty()) return@withContext listOf(file)
+        parts.map { part ->
+            RemoteFile(
+                url = part.url,
+                name = part.url.substringAfterLast('/'),
+                size = if (part.size > 0) part.size else if (part.url == file.url) file.size else 0L,
+            )
+        }
+    }
+
+    /**
+     * Asks the mirror for [url]'s length without fetching it: its size, `0` when it gives none, or
+     * null only when it says the file is not there (404).
+     *
+     * Any other answer throws. A refusal or a server fault is not "the release ends here", and a
+     * part that looks missing because the mirror was rude would silently shorten a release.
+     */
+    private fun lengthOf(url: String): Long? {
+        val request = Request.Builder().url(url).head().apply {
+            mirror.headersFor(url).forEach { (name, value) -> header(name, value) }
+        }.build()
+        val host = mirror.address?.host ?: mirror.baseUrl
+        val response = try {
+            client.newCall(request).execute()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw CatalogFormatException("The mirror at $host could not be asked about its files.", e)
+        }
+        response.use {
+            return when {
+                // OkHttp hands back no body for a HEAD, so its body length is always absent: the
+                // stated Content-Length is the answer. Without one (a chunked server) the size stays unknown.
+                it.isSuccessful -> it.header("Content-Length")?.toLongOrNull()?.takeIf { size -> size > 0 }
+                    ?: it.body?.contentLength()?.takeIf { size -> size > 0 } ?: 0L
+                it.code == 404 -> null
+                else -> throw CatalogFormatException(answerProblem(it.code, host))
+            }
+        }
+    }
+
+    /**
      * Reads [LIST_NAME] out of the archive at [archive], with the password.
      *
      * A wrong password, a damaged download and an archive without the list all arrive as different

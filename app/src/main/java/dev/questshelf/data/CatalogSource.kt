@@ -25,6 +25,16 @@ interface CatalogSource {
 
     /** Extra HTTP headers for downloading [url], for sources that need authorization. */
     fun headersFor(url: String): Map<String, String> = emptyMap()
+
+    /**
+     * The files [file] actually is, in the order they have to be downloaded.
+     *
+     * Most libraries store one file, and the answer is that file. A source that cuts a release into
+     * pieces (the Rookie mirror splits its archive into `.001`, `.002`, …) answers with all of them,
+     * so the job can plan, reserve room and resume against the real set instead of one piece. The
+     * answer always contains at least [file] itself.
+     */
+    suspend fun volumesOf(file: RemoteFile): List<RemoteFile> = listOf(file)
 }
 
 /** A catalog that could not be used, with a message written for the user (a bad answer, invalid JSON, a bad address). */

@@ -38,7 +38,9 @@ doing (task phases, measured bars, an activity indicator on every page) and has 
   `docs/research/archive-mode.md`, `docs/research/game-updates.md`, `docs/research/ux-audit.md` (do not
   edit any). Deliberately not built: silent installs, Shizuku, wireless-debugging pairing,
   `WRITE_SECURE_SETTINGS`, bulk archive, patch or delta downloads, background or scheduled checks,
-  notifications, backing up saves before an update, automatic uninstall-and-reinstall. Do not add them
+  notifications, backing up saves before an update, automatic uninstall-and-reinstall, and unpacking a
+  mirror release (its split parts are downloaded, and nothing yet turns them into an APK and game
+  data - the archive is fetched, not opened). Do not add them
   without asking the owner.
 
 ## 2. Hard rules: never do these
@@ -226,8 +228,8 @@ assume which branch is checked out; look with `git status` / `git branch --show-
 | Change the catalog model or its validation | `data/Catalog.kt`, `data/CatalogSource.kt` (`parseCatalog`, `sanitizeCatalog`), `CatalogTest.kt` |
 | Add a new kind of library | Implement `CatalogSource`, wire in `CatalogRepository.sourceFor` (`data/CatalogRepository.kt:169`). **Ask the owner first** |
 | Load, cache, refresh the catalog; "last checked"; load-error wording | `data/CatalogRepository.kt` (`refresh` is latest-wins; `CatalogState`; `catalogProblemText`), `data/Settings.kt`, `CatalogProblemTextTest.kt` |
-| Read the Rookie mirror: its request, its list, its `meta.7z` | `data/VrpMirror.kt` (request identity, address rule), `data/VrpList.kt` (the mirror's list -> `Catalog`), `data/VrpCatalogSource.kt` (fetch and decode), `data/VrpVolumes.kt` (how many split parts a
-  release has, `VrpVolumesTest`); the switch is `data/Settings.kt` + `CatalogRepository.sourceFor`. `docs/plan-vrp-catalog.md` is the plan and the measurements |
+| Read the Rookie mirror: its request, its list, its `meta.7z` | `data/VrpMirror.kt` (request identity, address rule), `data/VrpList.kt` (the mirror's list -> `Catalog`), `data/VrpCatalogSource.kt` (fetch and decode), `data/VrpVolumes.kt` + `CatalogSource.volumesOf` (how many split parts a release has,
+  asked once per job in `GameTaskManager.prepareDownload`; `VrpVolumesTest`) the switch is `data/Settings.kt` + `CatalogRepository.sourceFor`. `docs/plan-vrp-catalog.md` is the plan and the measurements |
 | Change search ranking | `search/SearchIndex.kt`, `SearchIndexTest.kt` |
 | Change downloads (resume, checksum, retry, size limit) | `download/FileDownloader.kt` (one file, `If-Range`, `FileSizeMismatchException`), `tasks/GameTaskManager.kt` (`downloadAll`), `FileDownloaderTest.kt`, `PipelineSafetyTest.kt` |
 | Change what an update downloads, skips or removes, or which entries are refused | `update/UpdatePlanner.kt` (`planUpdate`, `gameDataRefusal`, pure), `UpdatePlannerTest.kt`; rule 15 |
@@ -281,6 +283,7 @@ same change, including the hostile input.
 | --- | --- |
 | `data/Catalog.kt:79-82` `PackageNames.isValid` | The **one** package-name rule, used by `Game.isValid`, every shell command (`privileged/ShellCommand.kt:69`), `ArchiveStore` (`archive/ArchiveStore.kt:106`), `InstallRecordStore` (`update/InstallRecordStore.kt:156,250`) and `InstalledLedgerStore` (`install/InstalledLedger.kt:224`). Do not write a second regex. |
 | `data/Catalog.kt:52` `Game.isValid`, `:111` `RemoteFile.isValid` | Blank id/title, bad package name, non-http(s) or negative-size files, duplicate file names (case-insensitive), names clashing with `<name>.part` / `<name>.tmp`. |
+| `data/VrpVolumes.kt` `siblingUrl` (and §4) | Only a file name ending `.001`, with something before it, gets siblings: `.002`, `.003`, … at most 999. A name ending in digits (`movie.007`), a bare `.001`, a query or a fragment gets none, so a stray address cannot probe another release. A mirror that will not answer a probe is a failure, never "the release ends here": a rude mirror cannot silently download half a game. |
 | `data/Catalog.kt:42` `safeId`, `:96` `fileName` | One safe path segment each (no `/`, no leading dot, never blank). |
 | `data/CatalogSource.kt:61-85` `sanitizeCatalog` | Resolve links, drop invalid entries, duplicate ids and taken folder names; **a picture address that is not http(s) is dropped** (`picture`, `:69`), so the image loader never opens `file:` or `content:` addresses. Used for fresh catalogs **and** the cached copy (`data/CatalogRepository.kt:189`). |
 | `util/SafePaths.kt:19,31` `isSingleSegment`, `childOf` | The single containment check. Used wherever a name becomes a written or deleted path: `install/ObbInstaller.kt:31,46,94,98`, `tasks/GameTaskManager.kt:257,261,723,730,734,1599` and `deleteDownloadFolder`, `storage/StorageRepository.kt:157`. |
@@ -366,7 +369,7 @@ calls only feed the progress text.
   any text, bar, notice or the system prompt), updates, archive, Storage deletes, `Android/obb`
   placement (the demo apps have no game data), resume, the foreground service, or anything on the
   `528cb8f` build or later.
-- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (841 test methods
+- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (850 test methods
   measured 2026-12-21: 0 failed, 0 skipped, 34 of them screenshot tests, 34 PNGs, 0 lint errors).
   Run it; do not assume it still passes.
   today, 0 failed, 0 skipped, 34 of them screenshot tests, 34 PNGs, 0 lint errors, 22 lint warnings; `scripts\verify.ps1` at commit `528cb8f`). Run it; do not assume it still passes.

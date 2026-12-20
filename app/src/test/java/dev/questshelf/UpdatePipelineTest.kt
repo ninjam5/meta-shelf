@@ -2,6 +2,7 @@ package dev.questshelf
 
 import android.app.Application
 import dev.questshelf.data.Game
+import dev.questshelf.data.CatalogFormatException
 import dev.questshelf.data.RemoteFile
 import dev.questshelf.download.FileDownloader
 import dev.questshelf.install.AppInstaller
@@ -984,4 +985,64 @@ class UpdatePipelineTest {
         runBlocking { watcher.join() }
         assertEquals("when Done appeared, the list said", listOf<Long?>(11L), seen.toList())
     }
+
+    // ---- E: a release that arrives in pieces ----
+
+    /** A manager whose library answers that a release is cut into parts. */
+    private fun splitManager(running: CoroutineScope, parts: (RemoteFile) -> List<RemoteFile>) = GameTaskManager(
+        context = app, scope = running, downloader = FileDownloader(OkHttpClient()), apkInstaller = installer,
+        obbInstaller = obbInstaller, installedApps = installed, isAppInForeground = { true }, headersFor = { emptyMap() },
+        volumesOf = { file -> parts(file) }, notices = notices, installRecords = records, packageFacts = facts,
+    )
+
+    private fun finalStateOn(running: GameTaskManager, game: Game): TaskState = runBlocking {
+        withTimeout(20_000) {
+            running.tasks.first { tasks ->
+                val state = tasks[game.id]?.state
+                state != null && !state.isBusy
+            }
+        }[game.id]!!.state
+    }
+
+    @Test
+    fun aReleaseThatArrivesInPiecesDownloadsEveryPieceBeforeItInstalls() {
+        val first = serve("/beat.7z.001", "PART-ONE")
+        val second = serve("/beat.7z.002", "PART-TWO")
+        val third = serve("/beat.7z.003", "PART-THREE")
+        val v11 = game(11, listOf(first))
+        val running = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val tasks = splitManager(running) { listOf(first, second, third) }
+        try {
+            tasks.start(v11)
+
+            assertEquals("events: " + events, TaskState.Done, finalStateOn(tasks, v11))
+            assertTrue("every part was fetched: $requested",
+                requested.containsAll(listOf("/beat.7z.001", "/beat.7z.002", "/beat.7z.003")))
+            // The folder is gone by now (a finished job cleans it), so the parts are proven by the
+            // requests the server saw, and by only the first of them reaching the installer.
+            assertTrue("the download folder was cleaned up", File(tasks.downloadRoot, v11.safeId).list()?.isEmpty() != false)
+            assertEquals("the first part is what reaches the installer today", "PART-ONE", installedApk)
+        } finally {
+            running.cancel()
+        }
+    }
+
+    @Test
+    fun aMirrorThatWillNotSayHowManyPartsThereAreEndsTheJobWithWhatItSaid() {
+        val first = serve("/beat.7z.001", "PART-ONE")
+        val v11 = game(11, listOf(first))
+        val running = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val tasks = splitManager(running) { throw CatalogFormatException("vrp.example could not be asked about its files.") }
+        try {
+            tasks.start(v11)
+
+            val state = finalStateOn(tasks, v11)
+            assertTrue("was: $state", state is TaskState.Failed)
+            assertTrue((state as TaskState.Failed).message.contains("could not be asked"))
+            assertTrue("nothing was downloaded before the parts were known: $requested", requested.isEmpty())
+        } finally {
+            running.cancel()
+        }
+    }
+
 }

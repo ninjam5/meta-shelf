@@ -148,6 +148,7 @@ class AppContainer(app: Application) : AppServices {
         installedApps = installedApps,
         isAppInForeground = { foreground.isForeground },
         headersFor = { url -> catalog.source.headersFor(url) },
+        volumesOf = { file -> catalog.source.volumesOf(file) },
         notices = notices,
         installRecords = installRecords,
         packageFacts = packageFacts,

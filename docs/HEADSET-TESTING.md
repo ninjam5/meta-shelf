@@ -167,6 +167,11 @@ carry and what the app shows.
 - **Expect:** the list appears after a few seconds (its archive is about 64 MB). A refused request says
   the mirror refused and does not repeat the key or the password anywhere. Turning the switch off brings
   back the catalog address or the demo list, and each keeps its own saved copy.
+- **Download, today:** a mirror release downloads as its split parts (`.001`, `.002`, …), each
+  resumed on its own. It then fails at the check of the downloaded file, because unpacking the archive
+  into an APK and game data is not built yet. The parts are what to look at: they are fetched in order,
+  the total counts all of them, and a mirror that refuses mid-probe ends the job saying so instead of
+  downloading a shorter list.
 - **Not known yet:** whether the headset's own HTTP client passes the mirror's Cloudflare rule (this PC
   is refused today), how long a list load takes on a Quest, and the memory a decode needs. Measuring the
   same decode on this PC is in `docs/plan-vrp-catalog.md`. Until the switch is confirmed to work, do not

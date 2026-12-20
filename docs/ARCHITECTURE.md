@@ -162,7 +162,12 @@ in this order, and later ones use earlier ones:
    installed it, or for which Android names another installer, ends here as `Failed(blocked = true)`
    (`Planned.refusal`, `gameDataRefusal`, section 8): nothing was downloaded or changed. Game data that might already be right is hashed once
    (`checkInPlace`, `:1235`, `Checking(GameData)`, each hash saved in the install record as soon as it is
-   known) and the plan recomputed; free space is checked (`checkSpace`, `:1083`, here and again when the
+   known) and the plan recomputed. The parts beyond the first of a split release are asked for here,
+   once (`extraPartsOf` -> `CatalogSource.volumesOf`, which probes `.002`, `.003`, ... at the mirror;
+   an ordinary source answers that its file is one file, so this adds nothing). They join the files to
+   fetch, after the APK and before game data still to check, so the total, the room check and the
+   resume all count the same bytes. They are deliberately not added to `Game.apks`, which means "the
+   APK set to hand to Android". Free space is checked (`checkSpace`, `:1083`, here and again when the
    download starts; a shortage becomes `Failed(kind = NotEnoughSpace)` through `notEnoughSpaceText`).
    Only a job that has something left to fetch waits for the one download slot, saying whose turn it is
    (`withDownloadSlot`, `:982`); a job whose files are all downloaded goes straight on to its install.

@@ -159,6 +159,8 @@ class GameTaskManager(
     private val installedApps: InstalledVersions,
     private val isAppInForeground: () -> Boolean,
     private val headersFor: (String) -> Map<String, String>,
+    /** The files one of an entry's files really is. A source that splits a release answers with all its parts. Replaced in tests. */
+    private val volumesOf: suspend (RemoteFile) -> List<RemoteFile> = { listOf(it) },
     private val notices: Notices,
     /** What QuestShelf installed and checked, per package. */
     private val installRecords: InstallRecordStore,
@@ -903,6 +905,27 @@ class GameTaskManager(
 
     // ---- the job ----
 
+    /**
+     * The parts beyond the first, of an entry whose file is a split archive.
+     *
+     * A mirror release is one 7z archive in pieces, and its list names only the archive, so the other
+     * pieces have to be asked for. Asked here, once per job, where the list of files to download is
+     * made: the total, the room check and the download then all count the same bytes. The first part is
+     * not returned, because the entry's own file list already carries it.
+     *
+     * These are deliberately not merged into [Game.apks]: that list means "the APK set to hand to
+     * Android", which is a different thing from "the files to fetch" — a split APK is installed as
+     * several files, a split archive is unpacked into one. A source that stores one file answers with
+     * that file, so this is empty and nothing changes for it.
+     *
+     * A mirror that will not answer is not guessed at: the failure travels up as it is, and the task
+     * says what the mirror said.
+     */
+    private suspend fun extraPartsOf(game: Game): List<RemoteFile> {
+        val archive = game.apks.firstOrNull() ?: return emptyList()
+        return volumesOf(archive).drop(1)
+    }
+
     private suspend fun runPipeline(game: Game, gate: JobGate) {
         if (game.apks.isEmpty() && game.obbs.isEmpty()) throw IOException(NO_FILES)
         val dir = dirFor(game)
@@ -1068,7 +1091,8 @@ class GameTaskManager(
             plan = planned.plan
         }
         // Anything that changed while it was being checked is downloaded again.
-        val files = plan.download + plan.toCheck
+        // Parts of a split archive follow the file they belong to, so they are fetched in order.
+        val files = plan.download + extraPartsOf(game) + plan.toCheck
         val toFetch = files.filterNot { isComplete(dir, it) }
         if (toFetch.isNotEmpty() && stepsOf[game.id]?.contains(JobStep.Download) == false) {
             stepsOf[game.id] = jobSteps(checksData = JobStep.CheckData in stepsOf[game.id].orEmpty(), downloads = true, checksApp = needsApk)

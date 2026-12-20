@@ -16,45 +16,52 @@ class VrpVolumesTest {
     @Test
     fun `a release of three parts stops at the first part that is not there`() {
         val asked = mutableListOf<String>()
-        val volumes = VrpVolumes.find(first) { url ->
+        val parts = VrpVolumes.find(first) { url ->
             asked += url
-            url.endsWith(".001") || url.endsWith(".002") || url.endsWith(".003")
+            when {
+                url.endsWith(".001") -> 1_000L
+                url.endsWith(".002") -> 2_000L
+                url.endsWith(".003") -> 3_000L
+                else -> null
+            }
         }
-        assertEquals(
-            listOf(first, sibling(2), sibling(3)),
-            volumes,
-        )
+        assertEquals(listOf(first, sibling(2), sibling(3)).mapIndexed { i, url -> VrpVolumes.Volume(url, (i + 1) * 1_000L) }, parts)
         assertEquals("the probe asks once per part and once more for the gap", 4, asked.size)
         assertEquals(sibling(4), asked.last())
     }
 
     @Test
-    fun `a single part release is one address and no further asking`() {
+    fun `a single part release is one part and no further asking`() {
         val asked = mutableListOf<String>()
-        val volumes = VrpVolumes.find(first) { url ->
-            asked += url
-            url.endsWith(".001")
-        }
-        assertEquals(listOf(first), volumes)
+        assertEquals(
+            listOf(VrpVolumes.Volume(first, 500L)),
+            VrpVolumes.find(first) { url -> asked += url; if (url.endsWith(".001")) 500L else null },
+        )
         assertEquals(2, asked.size)
     }
 
     @Test
-    fun `a release the mirror does not have is no addresses at all`() {
+    fun `a part the mirror gives no length for is still a part, sized zero`() {
+        val parts = VrpVolumes.find(first) { url -> if (url.endsWith(".001")) 0L else null }
+        assertEquals(listOf(VrpVolumes.Volume(first, 0L)), parts)
+    }
+
+    @Test
+    fun `a release the mirror has no first part for is no parts at all`() {
         val asked = mutableListOf<String>()
-        assertEquals(emptyList<String>(), VrpVolumes.find(first) { url -> asked += url; false })
+        assertEquals(emptyList<VrpVolumes.Volume>(), VrpVolumes.find(first) { url -> asked += url; null })
         assertEquals("it does not probe past a missing first part", listOf(first), asked)
     }
 
     @Test
-    fun `a mirror that says yes to everything is stopped, not probed forever`() {
-        val volumes = VrpVolumes.find(first, exists = { true }, maxVolumes = 5)
-        assertEquals(5, volumes.size)
-        assertEquals(sibling(5), volumes.last())
+    fun `a mirror that answers for everything is stopped, not probed forever`() {
+        val parts = VrpVolumes.find(first, maxVolumes = 5) { 1L }
+        assertEquals(5, parts.size)
+        assertEquals(sibling(5), parts.last().url)
     }
 
     @Test
-    fun `parts are named in the folder they live in, not rebuilt from a name`() {
+    fun `parts keep the folder they live in instead of being rebuilt from a name`() {
         assertEquals(
             "https://mirror.test/abc/abc.7z.002",
             VrpVolumes.siblingUrl("https://mirror.test/abc/abc.7z.001", 2),
