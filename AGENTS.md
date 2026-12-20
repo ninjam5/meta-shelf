@@ -226,7 +226,8 @@ assume which branch is checked out; look with `git status` / `git branch --show-
 | Change the catalog model or its validation | `data/Catalog.kt`, `data/CatalogSource.kt` (`parseCatalog`, `sanitizeCatalog`), `CatalogTest.kt` |
 | Add a new kind of library | Implement `CatalogSource`, wire in `CatalogRepository.sourceFor` (`data/CatalogRepository.kt:169`). **Ask the owner first** |
 | Load, cache, refresh the catalog; "last checked"; load-error wording | `data/CatalogRepository.kt` (`refresh` is latest-wins; `CatalogState`; `catalogProblemText`), `data/Settings.kt`, `CatalogProblemTextTest.kt` |
-| Read the Rookie mirror: its request, its list, its `meta.7z` | `data/VrpMirror.kt` (request identity, address rule), `data/VrpList.kt` (the mirror's list -> `Catalog`), `data/VrpCatalogSource.kt` (fetch and decode); the switch is `data/Settings.kt` + `CatalogRepository.sourceFor`. `docs/plan-vrp-catalog.md` is the plan and the measurements |
+| Read the Rookie mirror: its request, its list, its `meta.7z` | `data/VrpMirror.kt` (request identity, address rule), `data/VrpList.kt` (the mirror's list -> `Catalog`), `data/VrpCatalogSource.kt` (fetch and decode), `data/VrpVolumes.kt` (how many split parts a
+  release has, `VrpVolumesTest`); the switch is `data/Settings.kt` + `CatalogRepository.sourceFor`. `docs/plan-vrp-catalog.md` is the plan and the measurements |
 | Change search ranking | `search/SearchIndex.kt`, `SearchIndexTest.kt` |
 | Change downloads (resume, checksum, retry, size limit) | `download/FileDownloader.kt` (one file, `If-Range`, `FileSizeMismatchException`), `tasks/GameTaskManager.kt` (`downloadAll`), `FileDownloaderTest.kt`, `PipelineSafetyTest.kt` |
 | Change what an update downloads, skips or removes, or which entries are refused | `update/UpdatePlanner.kt` (`planUpdate`, `gameDataRefusal`, pure), `UpdatePlannerTest.kt`; rule 15 |
@@ -365,7 +366,7 @@ calls only feed the progress text.
   any text, bar, notice or the system prompt), updates, archive, Storage deletes, `Android/obb`
   placement (the demo apps have no game data), resume, the foreground service, or anything on the
   `528cb8f` build or later.
-- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (833 test methods
+- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (841 test methods
   measured 2026-12-21: 0 failed, 0 skipped, 34 of them screenshot tests, 34 PNGs, 0 lint errors).
   Run it; do not assume it still passes.
   today, 0 failed, 0 skipped, 34 of them screenshot tests, 34 PNGs, 0 lint errors, 22 lint warnings; `scripts\verify.ps1` at commit `528cb8f`). Run it; do not assume it still passes.
