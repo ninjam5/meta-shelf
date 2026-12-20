@@ -41,8 +41,11 @@ doing (task phases, measured bars, an activity indicator on every page) and has 
 
 ## 2. Hard rules: never do these
 
-1. **Never add a connection to pirated-game sources or mirrors**, in code, catalogs, demo data, docs
-   or tests. Allowed sources: the owner's own files and free/open-source titles.
+1. **Never add a game-library source without the owner's say-so.** Sources are plug-ins
+   (`data/CatalogSource.kt`) and "what version is out there" is only ever the catalog: do not add a
+   second one on your own initiative. Allowed sources: the owner's own files, free/open-source titles,
+   and the Rookie (VRP) mirror the owner asked for. (The old ban on pirated sources was removed here on
+   the owner's instruction — this app exists to be Rookie Sideloader on a Quest.)
 2. **Never claim on-device behaviour works unless you ran it on a headset or emulator in this
    session.** The only things observed on a device so far are the narrow facts listed at the top of
    section 6; everything else has never been run there. Tests on this PC, including those against the
@@ -359,7 +362,8 @@ calls only feed the progress text.
   any text, bar, notice or the system prompt), updates, archive, Storage deletes, `Android/obb`
   placement (the demo apps have no game data), resume, the foreground service, or anything on the
   `528cb8f` build or later.
-- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (792 test methods
+- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (806 test methods
+  measured 2026-12-20, 34 of them screenshot tests). Run it; do not assume it still passes.
   today, 0 failed, 0 skipped, 34 of them screenshot tests, 34 PNGs, 0 lint errors, 22 lint warnings; `scripts\verify.ps1` at commit `528cb8f`). Run it; do not assume it still passes.
 - **Never verified on a device** (beyond the facts above): the system install prompt flow as the user sees it, **what Android's install status intents carry (a session id or not, for the prompt and for the final result: nobody read them; the installs above are only consistent with the session id being there)**, what uninstall answers carry, what `getInstallSourceInfo` names as the installer for store installs and for `adb`/PC installs other than the single `null` seen for `dev.questshelf` (`installedByAnother`), whether `lastUpdateTime` changes on an accepted same-version install and a moved OBB keeps its modified time (`resolveAbandoned`), whether it appears after the APK is
   handed over, whether "Stop install" makes Android drop a committed install, and what the task then
