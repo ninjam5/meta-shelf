@@ -110,6 +110,13 @@ class VrpMirror(
         const val DEFAULT_USER_AGENT = "rclone/v1.70"
 
         /**
+         * The archive password in the form a person reads and types, so a setting can hold it:
+         * [passwordFromConfig] of the value the mirror's own published configuration carries.
+         * A secret — keep it out of messages, notices and logs, as with [DEFAULT_API_KEY].
+         */
+        val DEFAULT_PASSWORD: String = passwordFromConfig("Z0w1OVZmZ1B4b0hS").orEmpty()
+
+        /**
          * The archive password from the mirror's own published config, which stores it base64-encoded
          * (the live file is 85 bytes and holds only `baseUri` and `password`). Returns the decoded
          * password, or null when [rawConfigValue] is blank or is not base64 that decodes to usable

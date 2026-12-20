@@ -157,6 +157,9 @@ fun SettingsScreen() {
         }
 
         Spacer(Modifier.height(16.dp))
+        VrpMirrorCard()
+
+        Spacer(Modifier.height(16.dp))
         ArchiveHelperCard()
 
         Spacer(Modifier.height(16.dp))
@@ -323,4 +326,63 @@ private fun PermissionRow(title: String, detail: String, granted: Boolean, onOpe
             TonalButton(onClick = onOpen) { Text("Allow") }
         }
     }
+}
+
+@Composable
+private fun VrpMirrorCard() {
+    val container = LocalContainer.current
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val enabled by container.settings.vrpMirrorEnabled.collectAsStateWithLifecycle()
+    val mirrorUrl by container.settings.vrpMirrorUrl.collectAsStateWithLifecycle()
+    val apiKey by container.settings.vrpApiKey.collectAsStateWithLifecycle()
+    val password by container.settings.vrpArchivePassword.collectAsStateWithLifecycle()
+
+    SettingsCard("Game library") {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Rookie mirror", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "Shows the Rookie community mirror's list instead of the catalog address above. Its " +
+                        "list arrives inside one protected archive of about 64 MB, so the first load " +
+                        "takes a few seconds and needs the network.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = muted,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Switch(
+                checked = enabled,
+                onCheckedChange = { container.settings.setVrpMirrorEnabled(it) },
+                modifier = Modifier.testTag("vrp-switch"),
+            )
+        }
+        if (enabled) {
+            MirrorField("Mirror address", mirrorUrl, { container.settings.setVrpMirrorUrl(it) }, "vrp-url")
+            MirrorField("API key", apiKey, { container.settings.setVrpApiKey(it) }, "vrp-key")
+            MirrorField(
+                "Archive password",
+                password,
+                { container.settings.setVrpArchivePassword(it) },
+                "vrp-password",
+            )
+            Text(
+                "Leave these as they are unless the mirror tells you otherwise. The key and the password " +
+                    "are secrets: QuestShelf sends them only to this address and never shows them " +
+                    "somewhere else.",
+                style = MaterialTheme.typography.bodySmall,
+                color = muted,
+            )
+        }
+    }
+}
+
+@Composable
+private fun MirrorField(label: String, value: String, onChange: (String) -> Unit, tag: String) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label) },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth().padding(top = 10.dp).testTag(tag),
+    )
 }

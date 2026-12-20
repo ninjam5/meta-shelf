@@ -108,6 +108,26 @@ class FakeServices(
             calls += "setWelcomeSeen"
             welcomeState.value = true
         }
+
+        override val vrpMirrorEnabled: StateFlow<Boolean> = MutableStateFlow(false)
+        override fun setVrpMirrorEnabled(on: Boolean) {
+            calls += "setVrpMirrorEnabled($on)"
+        }
+
+        override val vrpMirrorUrl: StateFlow<String> = MutableStateFlow("https://go.srcdl1.xyz/")
+        override fun setVrpMirrorUrl(value: String) {
+            calls += "setVrpMirrorUrl($value)"
+        }
+
+        override val vrpApiKey: StateFlow<String> = MutableStateFlow("test-key")
+        override fun setVrpApiKey(value: String) {
+            calls += "setVrpApiKey($value)"
+        }
+
+        override val vrpArchivePassword: StateFlow<String> = MutableStateFlow("test-password")
+        override fun setVrpArchivePassword(value: String) {
+            calls += "setVrpArchivePassword($value)"
+        }
     }
 
     override val catalog = object : CatalogStore {

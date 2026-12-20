@@ -94,6 +94,14 @@ class CatalogRepository(
 
     private val cacheFile = File(context.filesDir, "catalog_cache.json")
 
+    /**
+     * The saved copy of the mirror list is kept in its own file: it replaces the whole library, so
+     * caching it in the shared file would throw the user's own saved catalog away — and a saved copy
+     * of one source must never be offered as the saved copy of another.
+     */
+    private fun cacheFileFor(source: CatalogSource): File =
+        if (source is VrpCatalogSource) File(context.filesDir, "vrp_catalog_cache.json") else cacheFile
+
     /** Guards [latest] and [loading], so a superseded load can never publish its result. */
     private val lock = Any()
     private var latest = 0L
@@ -129,13 +137,13 @@ class CatalogRepository(
                 val now = clock()
                 if (publish(generation, CatalogState(catalog = catalog, sourceLabel = current.label, checkedAt = now))) {
                     settings.setLastCatalogCheck(current.label, now)
-                    if (current is UrlCatalogSource) saveCache(current.label, catalog)
+                    if (current is UrlCatalogSource || current is VrpCatalogSource) saveCache(current, catalog)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 val problem = catalogProblemText(e, current.label, online = runCatching(isOnline).getOrDefault(true))
-                val cached = loadCache(current.label)
+                val cached = loadCache(current)
                 publish(
                     generation,
                     CatalogState(
@@ -166,14 +174,34 @@ class CatalogRepository(
         }
     }
 
-    private fun sourceFor(url: String): CatalogSource =
-        if (url.isBlank()) AssetCatalogSource(context, "demo_catalog.json") else UrlCatalogSource(url, client)
+    /**
+     * The source the settings ask for: the mirror when it is switched on, otherwise the catalog
+     * address (the built-in demo when that is blank). A source is built for every load, so an edited
+     * address, key or password applies to the next refresh without restarting the app.
+     */
+    private fun sourceFor(url: String): CatalogSource = when {
+        settings.vrpMirrorEnabled.value -> vrpSource()
+        url.isBlank() -> AssetCatalogSource(context, "demo_catalog.json")
+        else -> UrlCatalogSource(url, client)
+    }
+
+    /** The mirror as the settings describe it. A blank field means the value the mirror was measured at. */
+    private fun vrpSource(): CatalogSource = VrpCatalogSource(
+        mirror = VrpMirror(
+            baseUrl = settings.vrpMirrorUrl.value.ifBlank { VrpMirror.DEFAULT_BASE_URL },
+            apiKey = settings.vrpApiKey.value.ifBlank { VrpMirror.DEFAULT_API_KEY },
+            userAgent = VrpMirror.DEFAULT_USER_AGENT,
+        ),
+        password = settings.vrpArchivePassword.value.ifBlank { VrpMirror.DEFAULT_PASSWORD },
+        client = client,
+        scratchDir = context.cacheDir,
+    )
 
     @Serializable
     private data class Cached(val source: String, val catalog: Catalog)
 
-    private suspend fun saveCache(source: String, catalog: Catalog) = withContext(Dispatchers.IO) {
-        runCatching { cacheFile.writeText(CatalogJson.encodeToString(Cached.serializer(), Cached(source, catalog))) }
+    private suspend fun saveCache(source: CatalogSource, catalog: Catalog) = withContext(Dispatchers.IO) {
+        runCatching { cacheFileFor(source).writeText(CatalogJson.encodeToString(Cached.serializer(), Cached(source.label, catalog))) }
     }
 
     /**
@@ -181,11 +209,11 @@ class CatalogRepository(
      * an older version of the app or changed on disk. A missing or unreadable cache is simply
      * "no saved copy" (the caller then shows the load error itself).
      */
-    private suspend fun loadCache(source: String): Catalog? = withContext(Dispatchers.IO) {
-        runCatching { CatalogJson.decodeFromString(Cached.serializer(), cacheFile.readText()) }
+    private suspend fun loadCache(source: CatalogSource): Catalog? = withContext(Dispatchers.IO) {
+        runCatching { CatalogJson.decodeFromString(Cached.serializer(), cacheFileFor(source).readText()) }
             .getOrNull()
-            ?.takeIf { it.source == source }
+            ?.takeIf { it.source == source.label }
             ?.catalog
-            ?.let { sanitizeCatalog(it, source.toHttpUrlOrNull()) }
+            ?.let { sanitizeCatalog(it, source.label.toHttpUrlOrNull()) }
     }
 }

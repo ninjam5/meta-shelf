@@ -74,6 +74,30 @@ interface SettingsStore {
     val welcomeSeen: StateFlow<Boolean>
 
     fun setWelcomeSeen()
+
+    /**
+     * The Rookie mirror: the library comes out of the mirror's `meta.7z` instead of a catalog JSON at
+     * [catalogUrl]. Off unless turned on. [vrpApiKey] and [vrpArchivePassword] are secrets — never put
+     * either one in a notice, a task message or a log.
+     */
+    val vrpMirrorEnabled: StateFlow<Boolean>
+
+    fun setVrpMirrorEnabled(on: Boolean)
+
+    /** The mirror's root address. Blank means the address the mirror was measured at. */
+    val vrpMirrorUrl: StateFlow<String>
+
+    fun setVrpMirrorUrl(value: String)
+
+    /** The `X-API-Key` value. Blank means the key the mirror was measured at. */
+    val vrpApiKey: StateFlow<String>
+
+    fun setVrpApiKey(value: String)
+
+    /** The archive password, as a person types it. Blank means the published one. */
+    val vrpArchivePassword: StateFlow<String>
+
+    fun setVrpArchivePassword(value: String)
 }
 
 /** Implemented by [dev.questshelf.data.CatalogRepository]. */
