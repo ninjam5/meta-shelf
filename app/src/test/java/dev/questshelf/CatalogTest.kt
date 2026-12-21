@@ -169,6 +169,25 @@ class CatalogTest {
     }
 
     @Test
+    fun aNameThatIsSafeIsKeptExactlyAsItCame() {
+        // A game looks its own data up by name, so a name that is safe on the headset has to survive
+        // unchanged. The first of these is measured, not invented: a release on the Rookie mirror keeps
+        // its Unity localization bundles under names like it, and refusing the brackets refused the
+        // whole release - a downloaded 7 GB and all - because renaming game data is not an option.
+        val obb = "localizations-asset-tables-arabic(ar)_assets_all.obb"
+        assertEquals(obb, RemoteFile(url = "http://host/x", name = obb).fileName)
+        val accented = "Señores de la Guerra [Main].obb"
+        assertEquals(accented, RemoteFile(url = "http://host/x", name = accented).fileName)
+
+        // What still cannot be kept is what could mean a path, no character at all, or something some
+        // filesystem reserves: separators, control characters, and : ? " < > | and a backslash.
+        assertEquals("main_11_old.obb", RemoteFile(url = "http://host/x", name = "main:11?old.obb").fileName)
+        assertEquals("dir_file.apk", RemoteFile(url = "http://host/x", name = "dir" + 92.toChar().toString() + "file.apk").fileName)
+        assertEquals("a_b.apk", RemoteFile(url = "http://host/x", name = "a" + 1.toChar().toString() + "b.apk").fileName)
+        assertEquals("a_b_1_.apk", RemoteFile(url = "http://host/x", name = "a|b<1>.apk").fileName)
+    }
+
+    @Test
     fun fileNamesCannotEscapeTheirFolder() {
         val name = RemoteFile(url = "http://host/a", name = "../../evil.apk").fileName
         assertTrue(name, !name.contains("/") && !name.startsWith("."))

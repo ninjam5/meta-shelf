@@ -209,6 +209,22 @@ carry and what the app shows.
 - **Code:** `data/VrpMirror.kt`, `data/VrpCatalogSource.kt`, `data/VrpList.kt`,
   `data/CatalogRepository.kt` (`sourceFor`), `ui/SettingsScreen.kt` (`VrpMirrorCard`).
 
+### A9a. A big release, and game data with awkward names
+- **Do:** download a release of several GB (the one that found this: "Little Nightmares VR- Altered
+  Echoes", about 6.5 GB of archive), let it finish, and let it go on to unpack and install.
+- **Expect:** the parts download in order with a total that counts all of them; then a long phase of
+  writing the game out of its archive that keeps moving (its total comes from the archive's own header);
+  then the game data placed **under its own names, including names with brackets and accents**, which
+  this app used to refuse outright. If it is refused, the message says nothing was changed and the
+  download folder keeps the archive: press Try again, not Delete download, because only the header is
+  read again. Never uninstall QuestShelf while a large download is unfinished - uninstalling takes the
+  download folder with it.
+- **Also write down, if you can:** how long the unpacking took, and whether the app ever looked stuck or
+  was closed by the system. Nobody has measured a multi-gigabyte solid archive on a headset
+  (`docs/plan-vrp-catalog.md` section 18).
+- **Code:** `data/Catalog.kt` (`UNSAFE_NAME_CHARS`), `tasks/GameTaskManager.kt` (`unpackRelease`),
+  `unpack/ReleaseUnpacker.kt`. PC-tested only.
+
 ### A9b. The covers and the note that ride along with the list
 - **Do:** turn on the mirror, load the list, look at the Library grid; then open a title and look at its
   page.

@@ -1253,6 +1253,36 @@ class UpdatePipelineTest {
      * name may still be cleaned, because nothing reads it after the install - which is why only this half
      * is refused.
      */
+    /**
+     * A release whose game data carries brackets was refused here on a real headset, which is how the
+     * name rule came to be a blacklist of what cannot be a file name rather than a list of safe ASCII
+     * characters (measured: `localizations-asset-tables-arabic(ar)_assets_all.obb`, one of the data
+     * files of a 7 GB release). Brackets, spaces, brackets again and accented letters are kept as they
+     * are, and written under exactly that name - a game would not find data that had been renamed.
+     */
+    @Test
+    fun gameDataNamedWithBracketsOrAccentsIsWrittenUnderExactlyThatName() {
+        val first = serve("/beat.7z.001", "PART-ONE")
+        val v11 = game(11, listOf(first))
+        val running = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val dataName = "localizations-asset-tables-arabic(ar)_assets_all.obb"
+        val written = Collections.synchronizedList(mutableListOf<String>())
+        val awkward = packedContents.copy(
+            layout = ReleaseLayout.Planned(apk = packedApk, obb = mapOf(packedData to dataName), skipped = emptyList()),
+        )
+        val tasks = packedManager(running, listOf(first), contents = awkward, write = writer(written))
+        try {
+            tasks.start(v11)
+
+            val state = finalStateOn(tasks, v11)
+            assertEquals("was: $state", TaskState.Done, state)
+            assertEquals("written under its own name: $written", listOf("Beat.apk", dataName), written.toList())
+            assertTrue("the release's own data name was placed: $events", events.any { it.startsWith("place:") })
+        } finally {
+            running.cancel()
+        }
+    }
+
     @Test
     fun gameDataNamedWithCharactersQuestShelfCannotUseIsRefusedRatherThanRenamed() {
         val first = serve("/beat.7z.001", "PART-ONE")
@@ -1262,7 +1292,7 @@ class UpdatePipelineTest {
         val awkward = packedContents.copy(
             layout = ReleaseLayout.Planned(
                 apk = packedApk,
-                obb = mapOf(packedData to "main.11 (old).$pkg.obb"),
+                obb = mapOf(packedData to "main.11:old.$pkg.obb"),
                 skipped = emptyList(),
             ),
         )

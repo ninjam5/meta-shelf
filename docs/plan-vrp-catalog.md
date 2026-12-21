@@ -794,3 +794,33 @@ thirty seconds is the mirror list load, because it leans on OkHttp, TLS, HTTP/2,
 serialization at once. Note also that a debug-signed and a release-signed copy cannot replace one
 another: the first release install needs an uninstall, which clears QuestShelf's records and any download
 in progress.
+
+## 18. The first big release, and the name rule it broke (2026-12-21)
+
+`Little Nightmares VR- Altered Echoes v27+1.0.31 -JF3` downloaded completely on the Quest 3 - **15
+volumes, 6,961,579,141 bytes (6.48 GiB), 500 MiB each but the last** - and was then refused at the step
+that decides what to write, before a single byte was written:
+
+> Little Nightmares VR- Altered Echoes's release cannot be unpacked because it keeps its game data under
+> a name QuestShelf cannot use (localizations-asset-tables-arabic(ar)_assets_all.obb). Nothing was
+> changed.
+
+The cause was ours, and it was a rule rather than a limit: `RemoteFile.fileName` replaced every
+character outside `A-Z a-z 0-9 . _ space -`, and game data has to keep its exact name because a game
+looks its own files up by name - so the brackets in one Unity localization bundle refused the whole
+release. The rule is a blacklist now: separators, control characters and `: * ? " < > |`. Brackets,
+square brackets and accented letters are kept as they came. `util/SafePaths.kt` remains the only
+containment check and is unchanged, and
+`CatalogTest.aNameThatIsSafeIsKeptExactlyAsItCame` plus
+`UpdatePipelineTest.gameDataNamedWithBracketsOrAccentsIsWrittenUnderExactlyThatName` hold the new line
+(both red against the old rule).
+
+Two facts from the same night are worth keeping. The download folder **survived** the refusal, which is
+the design: a refused release keeps its archive, so a retry costs the header read rather than 6.5 GB -
+and an **uninstall** of QuestShelf would have taken `/sdcard/Android/data/dev.questshelf/files/` with
+it, which is how switching to the release-signed build in the middle of a big download can cost you the
+download. And the list's `Size (MB)` column is again not the download size: that row says 8360 while the
+archive on the mirror is 6.96 GB.
+
+Still unmeasured, because the retry has not run yet: how long ~6.5 GB of solid LZMA2 takes to decode on
+a Quest 3, and what its peak heap is. Those are the numbers section 10 asked for.

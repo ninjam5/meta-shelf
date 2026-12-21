@@ -111,6 +111,22 @@ data class RemoteFile(
     val isValid: Boolean get() = size >= 0 && url.toHttpUrlOrNull() != null
 
     private companion object {
-        val UNSAFE_NAME_CHARS = Regex("[^A-Za-z0-9._ -]")
+        /**
+         * The characters a file name may not keep. This used to be an allow-list of ASCII letters,
+         * digits, dot, underscore, space and hyphen - which quietly refused names that are perfectly
+         * safe on the headset and common in real releases: a game on the Rookie mirror keeps its Unity
+         * localization bundles as `localizations-asset-tables-arabic(ar)_assets_all.obb`, and because
+         * game data must be written under exactly the name the game reads it by, the brackets refused
+         * the whole release, a 7 GB download and all. So this refuses a blacklist instead: the
+         * characters that could turn a name into a path (separators), mean no character at all (NUL and
+         * the rest of the control range), or are reserved on some filesystem this app might one day
+         * write to. Everything else is kept as it came.
+         *
+         * This is not the containment check, and is not meant to be: `util/SafePaths.kt` is the only
+         * check that decides whether a name stays inside a folder, and it is unchanged. What is
+         * guaranteed here is that the result is one path segment - no separator survives, leading dots
+         * are trimmed, and an empty result becomes `file`.
+         */
+        val UNSAFE_NAME_CHARS = Regex("[\\u0000-\\u001F\\u007F/\\\\:*?\"<>|]")
     }
 }
