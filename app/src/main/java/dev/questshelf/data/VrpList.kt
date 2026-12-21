@@ -43,7 +43,7 @@ object VrpList {
      * cannot do without, because both mean the format changed under us and showing half a library
      * would be worse than saying so.
      */
-    fun parse(text: String, mirror: VrpMirror): Catalog {
+    fun parse(text: String, mirror: VrpMirror, notes: Map<String, String> = emptyMap()): Catalog {
         val lines = text.removePrefix("\uFEFF").lineSequence()
             .map { it.trimEnd('\r') }
             .filter { it.isNotBlank() }
@@ -59,7 +59,7 @@ object VrpList {
             )
         }
 
-        val games = lines.drop(1).mapNotNull { line -> row(splitRow(line), index, mirror) }
+        val games = lines.drop(1).mapNotNull { line -> row(splitRow(line), index, mirror, notes) }
         if (games.isEmpty()) throw CatalogFormatException("The mirror's list had no usable rows.")
         return Catalog(name = CATALOG_NAME, games = games)
     }
@@ -70,7 +70,12 @@ object VrpList {
      * [Game.isValid] refuses it — an entry that reaches the app from here has passed the same checks
      * as one written by hand.
      */
-    private fun row(fields: List<String>, index: Map<String, Int>, mirror: VrpMirror): Game? {
+    private fun row(
+        fields: List<String>,
+        index: Map<String, Int>,
+        mirror: VrpMirror,
+        notes: Map<String, String>,
+    ): Game? {
         fun column(name: String): String = index[name]?.let { fields.getOrElse(it) { "" } }?.trim() ?: ""
 
         val title = column(COL_GAME)
@@ -89,6 +94,12 @@ object VrpList {
             title = title,
             packageName = pkg,
             versionCode = version,
+            // The list has no description column (its nine columns are named in this file's header
+            // comment). What the Windows client shows as a release's text is its note file inside the
+            // same archive, named after the release - so that is what [notes] carries, keyed by release
+            // name. 458 of the live list's 3,085 rows have one; the rest stay without a description,
+            // which is the truth rather than a gap.
+            description = notes[release].orEmpty(),
             updatedAt = isoDate(column(COL_UPDATED)),
             apks = listOf(RemoteFile(url = volume, name = volume.substringAfterLast('/'), size = sizeMb?.times(MB) ?: 0L)),
         )

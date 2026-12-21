@@ -95,6 +95,21 @@ carry and what the app shows.
   Android's status intents carry `PackageInstaller.EXTRA_SESSION_ID` for both `STATUS_PENDING_USER_ACTION`
   and the final result of an install, and none for an uninstall; the receiver also works if they do not.
 
+### A2e. A download that finished while QuestShelf was not in front
+- **Do:** press Download on a title, then leave the panel (another app, or take the headset off) and let
+  the download finish there. Come back to QuestShelf. Then repeat with "Install unknown apps" turned off,
+  and allow QuestShelf from the system screen while the task is waiting (QuestShelf must still be running
+  behind the settings screen — a job does not wake a stopped app).
+- **Expect:** while you are away the task says it is ready to install and why (not on screen / not allowed
+  yet). As soon as QuestShelf is in front of you again — or as soon as it is allowed — Android's install
+  confirmation appears **by itself**, with no press of Install. What stays manual: a prompt you closed and
+  an install you stopped (those are your answer, and nothing re-offers them), and a download found already
+  finished after QuestShelf was restarted.
+- **Code:** `awaitInstallAllowed` (`tasks/GameTaskManager.kt:1149`, called at `:1131` and `:1134`). The PC
+  tests are `aGameThatWasReadyWhileQuestShelfWasOffScreenHandsItselfOverWhenItComesBack` and
+  `aGameThatWaitedForTheInstallPermissionIsHandedOverAsSoonAsItIsAllowed` (`PipelineSafetyTest`); nobody
+  has seen either on a headset.
+
 ### A3. Download and install an APK (the system prompt flow)
 - **Do:** with QuestShelf in front, open "Fossify File Manager" and press Download.
 - **Expect:** the task goes through "Getting ready", a progress bar with size, speed and time left
@@ -193,6 +208,19 @@ carry and what the app shows.
   still never run on a device, because nothing has ever been downloaded.
 - **Code:** `data/VrpMirror.kt`, `data/VrpCatalogSource.kt`, `data/VrpList.kt`,
   `data/CatalogRepository.kt` (`sourceFor`), `ui/SettingsScreen.kt` (`VrpMirrorCard`).
+
+### A9b. The covers and the note that ride along with the list
+- **Do:** turn on the mirror, load the list, look at the Library grid; then open a title and look at its
+  page.
+- **Expect:** most tiles show the game's real cover instead of the coloured letter tile (97% of the
+  mirror's packages have a picture, so a few letters are normal and not a fault). A title whose release
+  has a note shows that text under "About"; roughly one release in seven has one, so most pages have no
+  About section at all — the mirror publishes no descriptions.
+- **Also check:** restarting the app and loading again should not feel slower: covers already on disk at
+  the size the mirror states are not written again. Clearing the app's cache removes them and the next
+  mirror load brings them back; nothing else about the library is affected.
+- **Code:** `data/Thumbnails.kt`, `data/VrpCatalogSource.kt` (`readExtras`), `ui/Common.kt` (`GameArt`).
+  PC-tested by `ThumbnailCacheTest` and the mirror-source tests; nobody has seen a cover on a headset.
 
 ### A10. A packed release, unpacked on the headset
 - **Do:** with the mirror on, download a release of a few hundred MB (rule 21).

@@ -2,6 +2,7 @@ package dev.questshelf
 
 import dev.questshelf.data.CatalogFormatException
 import dev.questshelf.data.VrpCatalogSource
+import dev.questshelf.data.ThumbnailCache
 import dev.questshelf.data.VrpMirror
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
@@ -45,12 +46,27 @@ class VrpCatalogSourceTest {
         scratch.walkBottomUp().forEach { it.delete() }
     }
 
-    private fun source(password: String = "testpass", base: String = server.url("/").toString()) = VrpCatalogSource(
+    private fun source(
+        password: String = "testpass",
+        base: String = server.url("/").toString(),
+        thumbnails: ThumbnailCache = ThumbnailCache(Files.createTempDirectory("vrp-covers").toFile()),
+    ) = VrpCatalogSource(
         mirror = VrpMirror(base, key, agent),
         password = password,
         client = OkHttpClient(),
         scratchDir = scratch,
+        thumbnails = thumbnails,
     )
+
+    /**
+     * A `meta.7z` shaped like the mirror's in the way these tests ask about: the list last, covers under
+     * `.meta/thumbnails/`, notes under `.meta/notes/`, and something nobody asked for. It is solid LZMA2
+     * with an encrypted header, written with the same 7-Zip the mirror's own archive came from, so the
+     * backslash-separated entry names are the real thing and not a convenience - and it carries the same
+     * password the rest of these fixtures use.
+     */
+    private val mirrorShape get() = "meta-shape.7z"
+
 
     private fun fixture(name: String): MockResponse =
         MockResponse().setBody(Buffer().apply { readFrom(FileInputStream(File("src/test/resources/vrp/$name"))) })
@@ -212,6 +228,7 @@ class VrpCatalogSourceTest {
             .connectionPool(okhttp3.ConnectionPool(0, 1, java.util.concurrent.TimeUnit.MILLISECONDS))
             .build(),
         scratchDir = scratch,
+        thumbnails = ThumbnailCache(Files.createTempDirectory("vrp-covers").toFile()),
     )
 
     /** An answer whose length is [length] bytes. MockWebServer states the length from the bytes. */
@@ -246,14 +263,16 @@ class VrpCatalogSourceTest {
     }
 
     @Test
-    fun `a part with no usable length keeps the size of the whole archive only on the first`() {
+    fun `a part with no stated length is unknown, never the release's size`() {
+        // The list states a whole release in whole megabytes. A part is one piece of it, and handing
+        // that figure to the first part made a promise the server could not keep - which is how a real
+        // download on a Quest ended in "the catalog says 107 MB but the server's file is 91.3 MB".
         server.enqueue(head(0))
         server.enqueue(head(0))
         server.enqueue(MockResponse().setResponseCode(404))
         val url = server.url("/abc/abc.7z.001").toString()
         val parts = partsOf(url, size = 4_000L)
-        assertEquals("the list's own size is not thrown away", 4_000L, parts.first().size)
-        assertEquals("nothing is guessed for the next part", 0L, parts[1].size)
+        assertEquals("no part is promised at the whole release's size", listOf(0L, 0L), parts.map { it.size })
     }
 
     @Test
@@ -272,6 +291,63 @@ class VrpCatalogSourceTest {
         val message = (failure as CatalogFormatException).message.orEmpty()
         assertFalse("the key must not reach the screen: $message", message.contains(key))
         assertFalse("the password must not reach the screen: $message", message.contains("testpass"))
+    }
+
+    @Test
+    fun `the covers and notes that ride along with the list arrive with it`() {
+        val covers = Files.createTempDirectory("vrp-covers").toFile()
+        server.enqueue(fixture(mirrorShape))
+        val cache = ThumbnailCache(covers)
+
+        val catalog = runBlocking { source(thumbnails = cache).load() }
+
+        val one = catalog.games.first { it.packageName == "com.example.one" }
+        val two = catalog.games.first { it.packageName == "com.example.two" }
+        assertEquals("A small game about boxes.", one.description)
+        assertEquals("a release with no note keeps none", "", two.description)
+        val picture = File(covers, "com.example.one.jpg")
+        assertTrue("the cover should be on disk: ${covers.list()?.toList()}", picture.isFile)
+        assertEquals("JPEG-BYTES", picture.readText())
+        assertEquals(
+            "a name that is not a package name never becomes a file",
+            listOf("com.example.one.jpg"),
+            covers.list()?.sorted(),
+        )
+        assertEquals("the tiles are told to look again, once", 1, cache.version.value)
+        covers.deleteRecursively()
+    }
+
+    @Test
+    fun `a cover already on disk at the size the archive states is not written again`() {
+        // A load happens on every start, and the live mirror carries 65 MB of covers: rewriting them
+        // each time would be the expensive part of a load that changed nothing.
+        val covers = Files.createTempDirectory("vrp-covers").toFile()
+        val cache = ThumbnailCache(covers)
+
+        server.enqueue(fixture(mirrorShape))
+        runBlocking { source(thumbnails = cache).load() }
+        server.enqueue(fixture(mirrorShape))
+        runBlocking { source(thumbnails = cache).load() }
+
+        assertEquals("the second load wrote nothing new", 1, cache.version.value)
+        assertEquals("the picture is still there and still right", "JPEG-BYTES", File(covers, "com.example.one.jpg").readText())
+        covers.deleteRecursively()
+    }
+
+    @Test
+    fun `a release download is given the identity the mirror asks for`() {
+        // The mirror guards its release files exactly as it guards the list (measured on the live
+        // mirror: a request without the key, or with okhttp's own User-Agent, is answered 403). The
+        // job asks its source for headers per file, so this is the whole of what a download gets.
+        val headers = source().headersFor(server.url("/fde5c156e1c0923a6d6aa230c7d82b26/fde5c156e1c0923a6d6aa230c7d82b26.7z.001").toString())
+        assertEquals(key, headers["X-API-Key"])
+        assertEquals(agent, headers["User-Agent"])
+    }
+
+    @Test
+    fun `the mirror's key is never sent to another host`() {
+        // A catalog may point an icon or a file at some other server; the key must not travel with it.
+        assertTrue(source().headersFor("https://some-elsewhere.example/art.png").isEmpty())
     }
 
     @Test

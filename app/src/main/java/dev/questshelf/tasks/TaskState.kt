@@ -23,7 +23,11 @@ enum class CheckKind {
     App,
 }
 
-/** Why a downloaded task waits for the Install button. */
+/**
+ * Why a downloaded task is not at the system prompt yet. The job keeps waiting on its own for the
+ * first two ([ReadyWhy.NotOnScreen], [ReadyWhy.NoPermission]) and hands the app over when they clear;
+ * the last two are the user's own answer, which the job does not go back on.
+ */
 enum class ReadyWhy {
     /** Found complete on disk (after a restart, or nothing left to download). */
     Downloaded,

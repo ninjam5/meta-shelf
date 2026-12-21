@@ -4,6 +4,7 @@ import android.content.Intent
 import dev.questshelf.archive.ArchiveController
 import dev.questshelf.data.CatalogState
 import dev.questshelf.data.Game
+import dev.questshelf.data.LocalThumbnails
 import dev.questshelf.install.InstallResult
 import dev.questshelf.install.InstalledApp
 import dev.questshelf.install.InstalledLedger
@@ -41,6 +42,9 @@ interface AppServices {
 
     /** Short messages for the user (failed uninstalls, deletes that did not happen, ...). */
     val notices: Notices
+
+    /** Cover pictures the current library ships itself, by package name (`data/Thumbnails.kt`). */
+    val thumbnails: LocalThumbnails
 
     /** Available updates of installed games, and checking for them. */
     val updates: UpdateController

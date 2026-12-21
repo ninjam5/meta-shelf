@@ -1048,6 +1048,33 @@ class UpdatePipelineTest {
         }
     }
 
+    @Test
+    fun aSplitReleaseIsHeldToTheSizesOfItsPartsAndNotToTheSizeTheListGave() {
+        // The list states a release in whole megabytes, for the archive as a whole; what the mirror
+        // hands over is one volume of it (measured live: a row of 107 MB whose .001 is 95,783,841
+        // bytes). That number belongs on the library row, nowhere else: a stated file size is held to
+        // the byte, so a release promised at its own total would answer "does not match the catalog"
+        // every time, and a part already finished on disk could never be seen as finished.
+        val listed = serve("/beat.7z.001", "PART-ONE").copy(size = 40L)
+        val second = serve("/beat.7z.002", "PART-TWO")
+        val v11 = game(11, listOf(listed))
+        val running = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val tasks = splitManager(running) { listOf(listed.copy(size = 8L), second) }
+        try {
+            tasks.start(v11)
+
+            val state = finalStateOn(tasks, v11)
+            assertEquals("was: $state", TaskState.Done, state)
+            assertTrue(
+                "both parts were fetched at their own size: $requested",
+                requested.containsAll(listOf("/beat.7z.001", "/beat.7z.002")),
+            )
+            assertEquals("the first part is what reaches the installer today", "PART-ONE", installedApk)
+        } finally {
+            running.cancel()
+        }
+    }
+
     // ---- F: a release that has to be unpacked before it can be installed ----
 
     private val packedApk = "Big/Beat.apk"

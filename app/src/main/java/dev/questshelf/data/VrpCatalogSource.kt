@@ -5,6 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -20,6 +21,12 @@ import java.io.File
  * way out whatever happens. Nothing here buffers a whole archive in memory (measured at about 93 MB
  * of heap for the whole thing, `docs/plan-vrp-catalog.md` section 1).
  *
+ * Two other things live in the same archive and are taken in the same pass: the cover pictures under
+ * `.meta/thumbnails/`, which go to [thumbnails] (they cannot be catalog picture addresses, so they are
+ * looked up by package — see [LocalThumbnails]), and the short notes under `.meta/notes/`, which are a
+ * few dozen kilobytes in total and go into the entries as [Game.description]. Both are the mirror's own
+ * layout, so both names are matched exactly and anything else in the archive is skipped.
+ *
  * The key, the User-Agent and the address all come from [mirror]; the password is separate because
  * the mirror guards its archives with one. Both secrets stay out of every message this class can
  * produce — rule 9 of `AGENTS.md` for the ADB key, extended to these by `docs/plan-vrp-catalog.md`.
@@ -29,6 +36,7 @@ class VrpCatalogSource(
     private val password: String,
     private val client: OkHttpClient,
     private val scratchDir: File,
+    private val thumbnails: ThumbnailCache,
 ) : CatalogSource {
 
     /** An address reads well mid-sentence, and the address is what the user typed. */
@@ -48,7 +56,10 @@ class VrpCatalogSource(
             val scratch = File.createTempFile("vrp-meta-", ".7z", scratchDir)
             try {
                 scratch.outputStream().use { out -> body.byteStream().copyTo(out, COPY_BUFFER) }
-                VrpList.parse(readListEntry(scratch), mirror)
+                val contents = readArchive(scratch)
+                // Tiles already drawn on screen look again, once, if covers arrived in this load.
+                thumbnails.finishLoad()
+                VrpList.parse(contents.list, mirror, contents.notes)
             } finally {
                 // A 64 MB file that has already given up its one useful entry has no business
                 // staying in the app's cache. A failed delete is not worth failing the load over.
@@ -58,12 +69,21 @@ class VrpCatalogSource(
     }
 
     /**
+     * The same identity the list needed, on every file of the mirror's: it guards its releases the way
+     * it guards `meta.7z`, and a request that arrives as plain `okhttp` is answered 403 [measured on
+     * the live mirror]. [VrpMirror.headersFor] sends it only to the mirror's own host, so a key never
+     * travels to a server the catalog happens to mention elsewhere.
+     */
+    override fun headersFor(url: String): Map<String, String> = mirror.headersFor(url)
+
+    /**
      * The parts this release is cut into, with their real sizes where the mirror gives them.
      *
      * The list names the archive, never its parts ([VrpVolumes] explains why only a probe can answer),
      * so this asks the mirror for `.001`, `.002`, … until a part is not there. Sizes come back from the
-     * same request: a size the mirror does not give stays `0` ("unknown") rather than a guess, except
-     * for the first part, which keeps the size the list gave for the archive rather than losing it.
+     * same request: a size the mirror does not give stays `0` ("unknown") rather than a guess. The
+     * list's size for the archive is not a substitute for one part's — it counts every part, rounded up
+     * to whole megabytes, and `download/FileDownloader.kt` holds a stated size to the byte.
      *
      * A mirror that refuses, or does not answer, is a failure the user hears about: stopping the probe
      * early would download half a game and call it finished.
@@ -75,7 +95,10 @@ class VrpCatalogSource(
             RemoteFile(
                 url = part.url,
                 name = part.url.substringAfterLast('/'),
-                size = if (part.size > 0) part.size else if (part.url == file.url) file.size else 0L,
+                // What the mirror states for this one volume, or 0 for "unknown". The list's figure is
+                // never used, not even on the first part: it is the whole release in whole megabytes,
+                // and a promise the server cannot meet fails the download outright.
+                size = part.size,
             )
         }
     }
@@ -118,8 +141,18 @@ class VrpCatalogSource(
         }
     }
 
+    /** The list, and the notes the archive carries for some releases. */
+    private class ArchiveContents(val list: String, val notes: Map<String, String>)
+
     /**
-     * Reads [LIST_NAME] out of the archive at [archive], with the password.
+     * Reads the list out of the archive at [archive], with the password, and takes the covers and notes
+     * on the way.
+     *
+     * Two opens, like unpack/ReleaseArchive.kt: the first reads only the header to learn which entry is
+     * the list, the second walks the archive once. The walk does not stop at the list, because the
+     * mirror has the list last today and could put it first tomorrow: everything before the list has to
+     * be streamed through anyway to reach it, and everything after it is streamed anyway to finish the
+     * archive, so reading the covers in the same pass costs no decoding at all — only the writes.
      *
      * A wrong password, a damaged download and an archive without the list all arrive as different
      * exceptions from the library (and the library's wording is not something to show a user on a
@@ -127,7 +160,7 @@ class VrpCatalogSource(
      * here repeats the password: it would end up on screen and in a notice, which is exactly what
      * rule 9 forbids for a secret. A cancelled job is passed straight back.
      */
-    private fun readListEntry(archive: File): String {
+    private fun readArchive(archive: File): ArchiveContents {
         // Two opens, like unpack/ReleaseArchive.kt: the first reads only the header to learn which
         // entry is the list, the second walks to that entry and reads it. A header read is cheap and
         // choosing before reading means an archive that offers nothing fails before any bytes move.
@@ -136,12 +169,52 @@ class VrpCatalogSource(
                 "The mirror's archive did not contain its list (${LIST_NAMES.joinToString(" or ")}).",
             )
         return open(archive) { file ->
+            var list: String? = null
+            val notes = LinkedHashMap<String, String>()
             var entry = file.nextEntry
             while (entry != null) {
-                if (!entry.isDirectory && entry.name == wanted) return@open readAll(file)
+                if (!entry.isDirectory) {
+                    if (list == null && entry.name.segmentName() == wanted) list = readAll(file)
+                    else readExtras(file, entry, notes)
+                }
                 entry = file.nextEntry
             }
-            throw CatalogFormatException("The mirror's archive lost its list ($wanted) while reading it.")
+            ArchiveContents(
+                list ?: throw CatalogFormatException("The mirror's archive lost its list ($wanted) while reading it."),
+                notes,
+            )
+        }
+    }
+
+    /**
+     * Uses one entry that is not the list, if it is one of the two things the mirror ships beside it.
+     *
+     * Both names are matched exactly, because they are the mirror's own layout: a cover is
+     * `.meta/thumbnails/<package>.jpg` and a note is `.meta/notes/<release name>.txt`. A cover whose
+     * `<package>` is not a package name is skipped rather than turned into a path (section 5 of
+     * `AGENTS.md`), and a note is kept only for the release its file name names — which is why the note
+     * for a release reaches the app as that entry's [Game.description] and no lookup by name is needed
+     * later. The whole notes set on the live mirror is 458 files and 36 KB, so holding them costs
+     * nothing; the caps are there so an archive that changed shape cannot fill the heap.
+     *
+     * Neither is worth failing a load over: a game with no cover, or no note, is the ordinary case.
+     */
+    private fun readExtras(file: SevenZFile, entry: SevenZArchiveEntry, notes: MutableMap<String, String>) {
+        val path = entry.name.replace('\\', '/')
+        when {
+            path.startsWith(THUMBNAIL_DIR) && path.endsWith(".jpg") -> {
+                val packageName = path.substringAfterLast('/').removeSuffix(".jpg")
+                if (thumbnails.needsWrite(packageName, entry.size.coerceAtLeast(0L))) {
+                    // A picture that will not reach the disk leaves that tile as it was (optional work).
+                    runCatching { thumbnails.write(packageName) { buffer -> file.read(buffer) } }
+                }
+            }
+            path.startsWith(NOTE_DIR) && path.endsWith(".txt") && notes.size < MAX_NOTES -> {
+                val release = path.substringAfterLast('/').removeSuffix(".txt")
+                val text = runCatching { readAll(file).trim() }.getOrNull().orEmpty()
+                if (release.isNotBlank() && text.isNotEmpty() && text.length <= MAX_NOTE_CHARS) notes[release] = text
+            }
+            else -> Unit
         }
     }
 
@@ -208,6 +281,16 @@ class VrpCatalogSource(
          * spelling first, so an archive that somehow carried both would be read as the mirror reads it.
          */
         val LIST_NAMES = listOf("GameList.txt", LIST_NAME)
+
+        /** The mirror's covers, one per package (see [LocalThumbnails]). */
+        const val THUMBNAIL_DIR = ".meta/thumbnails/"
+
+        /** The mirror's short per-release notes, which become [Game.description]. */
+        const val NOTE_DIR = ".meta/notes/"
+
+        /** Bounds on what is held in memory: the live archive is far under both. */
+        const val MAX_NOTES = 4_096
+        const val MAX_NOTE_CHARS = 4_096
 
         private const val COPY_BUFFER = 64 * 1024
     }

@@ -573,8 +573,8 @@ question for the first real run (Gate D), not a guess to code around now.
 
 The sections above are the plan as written, stage by stage, and are **not kept up to date**; this
 section is the current state, and `git log` on this branch is the detail. Everything here is PC-tested
-only — **nothing has run on a headset**, and the mirror has never answered a request from this PC
-(`403` on every path, `meta.7z` included).
+only — and section 14 was written before the mirror had answered a Quest 3 at all. **Section 15 is
+what has since been measured on a headset**, including one release installed and played.
 
 Built, tested and committed on `vrp-catalog-impl` (14 commits over `4be7325`):
 
@@ -583,7 +583,7 @@ Built, tested and committed on `vrp-catalog-impl` (14 commits over `4be7325`):
 | 0 | Gate 0 passed: the mirror's format decodes inside a realistic Quest memory budget | measurements in sections 1-2 |
 | 1 | the mirror's request identity and its address rule | `data/VrpMirror.kt` |
 | 2 | the list read out of `meta.7z`, the switch that picks it, the settings it reads | `data/VrpList.kt`, `data/VrpCatalogSource.kt`, `Settings`, `CatalogRepository.sourceFor`, `ui/SettingsScreen.kt` |
-| 3 | how many parts a release has, a job that downloads every part, the parts read as one archive, what a release means, `install.txt` read as requests, its contents read from the header, **and the job step that unpacks it** | `data/VrpVolumes.kt`, `CatalogSource.volumesOf` + `releasePasswordOf`, `GameTaskManager.extraPartsOf` + `unpackRelease`, `unpack/VolumeChannel.kt`, `unpack/ReleaseUnpacker.kt`, `unpack/ReleaseArchive.kt`, `unpack/ReleaseLayout.kt`, `unpack/ReleaseInstructions.kt` |
+| 3 | how many parts a release has, a job that downloads every part, the parts read as one archive, what a release means, `install.txt` read as requests, its contents read from the header, **and the job step that unpacks it** | `data/VrpVolumes.kt`, `CatalogSource.volumesOf` + `releasePasswordOf` + `headersFor`, `GameTaskManager.partsOf` + `unpackRelease`, `unpack/VolumeChannel.kt`, `unpack/ReleaseUnpacker.kt`, `unpack/ReleaseArchive.kt`, `unpack/ReleaseLayout.kt`, `unpack/ReleaseInstructions.kt` |
 
 **So a mirror release can now be installed**, end to end in the code: parts downloaded, unpacked into
 the game's download folder, the app checked and installed, its game data placed by `ObbInstaller`, the
@@ -683,3 +683,78 @@ is the one the job already does for every source.
   and call `ensureActive()` on it, or Pause waits for a multi-gigabyte loop to finish on its own.
 - A `git checkout` of a file with uncommitted work reverts it to the commit, not to the state you
   verified. Two slices lost a cycle to that.
+
+## 15. The first headset sessions (2026-12-21)
+
+The mirror now works on a Quest 3, and one release went all the way: **downloaded, unpacked,
+installed and played**. `com.ZynkSoftware.SecondsMatter` version 3, from the row
+`10 Seconds;10 Seconds v3+1.0 -VRP v76;…;107` — installed 15:32:06, its record in
+`files/updates/installed.json`, its download folder cleaned, no OBB placed (that release carries
+none). Three things were learned the hard way, and each is now a test:
+
+1. **The mirror guards its release files exactly as it guards `meta.7z`** — key, `rclone` User-Agent
+   and HTTP/2, all three, on every request. The list load sent them; a download did not, because
+   `VrpCatalogSource` had no `headersFor`, so the first attempt ended in `403` and the app's generic
+   wording guessed "it may need a sign-in". Fixed by the source handing the job the same identity,
+   for the mirror's own host only, so a key never travels to a server a catalog mentions elsewhere.
+2. **The list's `Size (MB)` is not the size of the file on the server.** Measured on that row:
+   `.001` is 95,783,841 bytes (`HEAD` says so; a one-byte range confirms the total) and `.002` is `404`
+   — a *single*-volume release whose list figure is 107. What the column measures is unproven
+   (its installed size is the likely answer); what matters is that it can never be a promise, because
+   `download/FileDownloader.kt` holds a stated size to the byte. The job therefore now takes **all**
+   of a release's files, first part included, from the source's answer: `GameTaskManager.partsOf`
+   replaced `extraPartsOf`, and `VrpCatalogSource` no longer lets the first part inherit the archive's
+   figure — a part whose length the mirror does not state is unknown (`0`), never a guess. Sizes for
+   the room check, the progress totals and the resume rules are the mirror's byte counts; the rounded
+   figure stays on the library row.
+3. **A release can be one volume.** Every mirror address ends `.7z.001` whether or not there is a
+   `.002`, so the probe is what tells the two apart. Two empty folders from the attempts before the
+   fix (`WobblyKnightMaster_119-…`, `siege.metaquest_13-…`) show a refused file leaves nothing behind
+   but its folder.
+
+The list itself measured on the headset: 66,924,884 bytes in about 30 s over Wi-Fi, peak heap about
+113 MB of the Quest 3's 256 MB growth limit, `vrp_catalog_cache.json` 1,061,950 bytes afterwards.
+The 107 MB release downloaded and unpacked inside the same budget, unnoticed — but that was one
+title, not a 6 GB one; the memory question for a large solid archive is still open (section 10).
+
+Still open after these sessions: `scripts/vrp-toc.java` still pinning HTTP/1.1 (it would now be
+refused), and the list fetched again on every start instead of revalidated.
+
+## 16. Covers and notes, taken in the same pass (2026-12-21)
+
+What else the archive carries, measured on the live mirror and counted from its own listing:
+
+| Entry | Count | Bytes | What it is |
+| --- | --- | --- | --- |
+| `.meta/thumbnails/<package>.jpg` | 2,984 | 65.5 MB | cover art; matches 2,974 of the list's 3,055 packages (97%) |
+| `.meta/notes/<release name>.txt` | 458 | 35,778 | the per-release text the Windows client shows (9-169 bytes: one-liners) |
+| `.meta/nouns/whitelist.txt`, `blacklist.txt` | 2 | 0.5 MB | word lists for whoever uploads; nothing per game |
+| `.meta/upload.config` | 1 | small | the same |
+
+**There is no description anywhere in the archive, and no JSON.** The list's nine columns are Game Name,
+Release Name, Package Name, Version Code, Last Updated, Size (MB), Downloads, Rating, Rating Count. That
+the client's text panel is the note file is not a guess: its own code reads
+`Path.Combine(NotesFolder, $"{releaseName}.txt")` into `notesRichTextBox`. So "the game descriptions"
+means, on this mirror, those 458 notes — about one release in seven. A real description needs a source
+the mirror does not have, which is the owner's decision and not this file's.
+
+Built on `vrp-catalog-impl`, in one pass over the archive (`data/Thumbnails.kt`,
+`VrpCatalogSource.readExtras`, `ui/Common.kt` `GameArt`):
+
+- Covers are written to `ThumbnailCache` in the app's **cache** folder (every one can be fetched again)
+  and looked up **by package name**, never put in `Game.iconUrl`: `sanitizeCatalog` refuses a picture
+  address that is not http(s), and that rule stays exactly as it was.
+- A cover is written as `<package>.jpg.part` and moved in one rename, so the image loader is never handed
+  half a JPEG, and a name that is not a package name never becomes a path.
+- A cover already on disk at the size the archive states is **not** written again, so a load of an
+  unchanged mirror writes nothing. `GameList.txt` is the archive's last entry, so by the time the list is
+  read every cover has already streamed past: taking them costs writes, not decoding.
+- Notes are held in memory (35 KB) and become the entry's `description`, which the detail page already
+  shows under "About" when there is one.
+- A test fixture (`app/src/test/resources/vrp/meta-shape.7z`) is the mirror's shape in miniature: solid
+  LZMA2, encrypted header, backslash-separated entry names, list last, covers, notes and a name that is
+  not a package.
+
+Not built, on purpose: any pruning of covers that leave the list (they are cache, and Android takes the
+folder when it needs the room), and descriptions from anywhere else. **What has not been seen is the
+thing itself: no human has looked at a cover on a headset** (`docs/HEADSET-TESTING.md` A9b).

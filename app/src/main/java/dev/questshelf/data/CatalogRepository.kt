@@ -100,6 +100,8 @@ class CatalogRepository(
     private val clock: () -> Long = System::currentTimeMillis,
     /** False when the headset has no network at all. Replaced in tests. */
     private val isOnline: () -> Boolean = { hasNetwork(context) },
+    /** Where a source's own cover pictures live, for the source that ships them (`VrpCatalogSource`). */
+    private val thumbnails: ThumbnailCache = ThumbnailCache(File(context.cacheDir, "thumbnails")),
 ) : CatalogStore {
     /** The source currently in use. Downloads ask it for request headers. */
     @Volatile
@@ -217,6 +219,7 @@ class CatalogRepository(
         password = settings.vrpArchivePassword.value.ifBlank { VrpMirror.DEFAULT_PASSWORD },
         client = client,
         scratchDir = context.cacheDir,
+        thumbnails = thumbnails,
     )
 
     @Serializable

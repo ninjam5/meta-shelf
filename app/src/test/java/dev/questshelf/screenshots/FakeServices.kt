@@ -215,6 +215,9 @@ class FakeServices(
         }
     }
 
+    /** No library in a screenshot ships its own covers, so every tile keeps its letter. */
+    override val thumbnails: dev.questshelf.data.LocalThumbnails = dev.questshelf.data.NoThumbnails
+
     override val helper = object : HelperController {
         override val state: StateFlow<HelperState> = MutableStateFlow(helperState)
         override fun connect() {

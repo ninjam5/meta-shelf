@@ -51,6 +51,7 @@ import dev.questshelf.NoticeKind
 import dev.questshelf.archive.ArchivedApp
 import dev.questshelf.archive.olderCatalogText
 import dev.questshelf.data.Game
+import dev.questshelf.data.NoThumbnails
 import dev.questshelf.install.InstallResult
 import dev.questshelf.launchReporting
 import dev.questshelf.uninstallProblem
@@ -302,6 +303,12 @@ fun rememberCanInstall(): Boolean {
 @Composable
 fun GameArt(game: Game, modifier: Modifier = Modifier, preferBanner: Boolean = true) {
     val url = if (preferBanner) game.bannerUrl ?: game.iconUrl else game.iconUrl ?: game.bannerUrl
+    val shipped = LocalContainer.current?.thumbnails ?: NoThumbnails
+    val artworkVersion by shipped.version.collectAsStateWithLifecycle()
+    // A cover the library itself shipped (the mirror's, in its cache) comes first: it is already on the
+    // headset, and it belongs to this entry the way nothing fetched from elsewhere does.
+    val local = remember(game.packageName, artworkVersion) { shipped.fileFor(game.packageName) }
+    val shown: Any? = local ?: url
     val hue = remember(game.id) { game.id.hashCode().mod(360).toFloat() }
     Box(
         modifier = modifier
@@ -319,9 +326,9 @@ fun GameArt(game: Game, modifier: Modifier = Modifier, preferBanner: Boolean = t
             fontWeight = FontWeight.Bold,
             color = Color.White.copy(alpha = 0.85f),
         )
-        if (url != null) {
+        if (shown != null) {
             AsyncImage(
-                model = url,
+                model = shown,
                 contentDescription = null,
                 modifier = Modifier.matchParentSize(),
                 contentScale = ContentScale.Crop,

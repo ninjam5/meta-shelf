@@ -8,6 +8,7 @@ import dev.questshelf.archive.AndroidAppFacts
 import dev.questshelf.archive.ArchiveManager
 import dev.questshelf.archive.ArchiveStore
 import dev.questshelf.data.CatalogRepository
+import dev.questshelf.data.ThumbnailCache
 import dev.questshelf.data.Settings
 import dev.questshelf.download.FileDownloader
 import dev.questshelf.install.AndroidPackageFacts
@@ -98,7 +99,13 @@ class AppContainer(app: Application) : AppServices {
     private val foreground = AppForeground(app, onEnter = { onAppVisible() })
 
     override val settings = Settings(app)
-    override val catalog = CatalogRepository(app, settings, http, scope)
+
+    /**
+     * The cover pictures a library ships inside its own archive (the mirror's), in the cache because
+     * every one can be fetched again; screens look them up by package name (`data/Thumbnails.kt`).
+     */
+    override val thumbnails = ThumbnailCache(File(app.cacheDir, "thumbnails"))
+    override val catalog = CatalogRepository(app, settings, http, scope, thumbnails = thumbnails)
 
     /** Loads the saved ledger of installed apps, then scans (see InstalledApps). */
     override val installedApps = InstalledApps(

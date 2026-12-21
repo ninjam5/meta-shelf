@@ -51,7 +51,8 @@ Terms:
         |      slot, then downloadAll: FileDownloader per file (Range + If-Range resume, catalog size
         |      is the limit, SHA-256 check = Verifying). A ready game skips the slot.
         | 3. check the downloaded APK (Checking(App)) before the system prompt
-        | 4. wait for the install lock (on screen / permission checked again after it); installAll:
+        | 4. wait to be able to show the system prompt, then wait for the install lock (the first is
+        |      re-checked after the lock too); installAll:
         |      new-named game data (PlacingData), APK copied to the installer (HandingOver), then
         |      POINT OF NO RETURN: the APK is committed; system prompt (Installing); Android's answer
         | 5. after Android installed it, never cut short: pending data adopted, same-named game data
@@ -109,7 +110,7 @@ in this order, and later ones use earlier ones:
 | Package | Responsibility |
 | --- | --- |
 | root | `AppServices.kt` (interfaces the screens read), `Notices.kt` (user messages), `QuestShelfApp.kt` (`AppContainer`), `MainActivity.kt` |
-| `data/` | catalog model and sanitising (`Catalog.kt`, `CatalogSource.kt`), the Rookie mirror (`VrpMirror.kt`, `VrpList.kt`, `VrpCatalogSource.kt`), `CatalogRepository` (and `catalogProblemText`), `Settings` (catalog address, last check time, playful switch, welcome seen) |
+| `data/` | catalog model and sanitising (`Catalog.kt`, `CatalogSource.kt`), the Rookie mirror (`VrpMirror.kt`, `VrpList.kt`, `VrpCatalogSource.kt`), the covers a library ships itself (`Thumbnails.kt`), `CatalogRepository` (and `catalogProblemText`), `Settings` (catalog address, last check time, playful switch, welcome seen) |
 | `unpack/` | a mirror release read as one archive from its split parts (`VolumeChannel.kt`), and the files inside it written out - temp name first, one move into place, CRC checked against the archive (`ReleaseUnpacker.kt`). Which entry goes where, and whether a place is allowed, is the caller's job (`util/SafePaths.kt`); nothing calls this module yet |
 | `search/` | `SearchIndex` (in-memory ranked fuzzy search) |
 | `download/` | `FileDownloader` (one file, resumable with `If-Range`, never writes past the catalog size, abortable, hashing with progress); `DownloadService` (foreground notification and locks only) |
@@ -126,7 +127,10 @@ in this order, and later ones use earlier ones:
 
 1. **Pick a source** (`data/CatalogRepository.kt`): the mirror when its switch is on
    (`VrpCatalogSource`, which fetches `meta.7z`, decodes it with the archive password and reads the list
-   it holds); otherwise a blank catalog URL means `AssetCatalogSource`, and anything else
+   it holds — and takes the two things riding along in the same pass: the covers under
+   `.meta/thumbnails/`, written to `ThumbnailCache` in the cache folder and looked up by package name
+   (they cannot be catalog picture addresses, so `GameArt` asks `LocalThumbnails`), and the short notes
+   under `.meta/notes/`, which are a few dozen kilobytes and become the entries' `description`); otherwise a blank catalog URL means `AssetCatalogSource`, and anything else
    `UrlCatalogSource` (HTTP GET on IO, `data/CatalogSource.kt:91`).
 2. **Parse and sanitise** (`parseCatalog`, `data/CatalogSource.kt:40`; `sanitizeCatalog`, `:61`). Bad JSON
    becomes a `CatalogFormatException` (`:31`) with a readable message. Relative links are resolved against
@@ -205,9 +209,13 @@ in this order, and later ones use earlier ones:
    `update/UpdatePlanner.kt:159`: there is an APK and the catalog `versionCode` is not already installed),
    `checkDownloadedApk` runs in state `Checking(App)`. A block ends the job as `Failed(blocked = true)`
    with its message and changes nothing on the headset.
-9. **Gate** (`waitsForTheUser`, `:971`, called at `:959` and again at `:962`, after the install lock was
-   obtained): if the app is not on screen or "Install unknown apps" is off, the task becomes
-   `ReadyToInstall(NotOnScreen | NoPermission)` and waits for the user.
+9. **Gate** (`awaitInstallAllowed`, `:1149`, called at `:1131` and again at `:1134`, after the install lock
+   was obtained): while the app is not on screen or "Install unknown apps" is off, the task becomes
+   `ReadyToInstall(NotOnScreen | NoPermission)` and the job **stays alive and waits**, handing the app to
+   Android by itself once the reason clears (`installWaitPollMs`, one second; shortened in tests). The
+   Install button is then a way to get there sooner, not a step needed to finish a download. Two answers
+   are not waited out, because they are the user's: a closed prompt (`PromptClosed`) and a stopped install
+   (`Stopped`) both end the job.
 10. **Install** (`installAll`, `:1285`; `withInstallLock`, `:1015`: while another game installs the task is
    `WaitingForInstall(holder)`), the order that keeps a working game at every step:
    - a fresh scan again. If it shows something other than what was installed when the job decided
@@ -294,7 +302,7 @@ header and the activity indicator is `taskCounts` (`ui/TaskCounts.kt:74`, sectio
 | `Verifying(done, total, fileName, file, files, jobDone, jobTotal)` | Checking a finished file against the catalog's SHA-256, measured; Pause works during it. `jobDone`/`jobTotal` keep the bar on the whole download while a file is read. |
 | `Unpacking(done, total)` | Writing the files inside a packed release into its download folder, measured by the bytes the archive's header promises (`total` -1 when it says none). Stoppable: what is written stays in the folder, and a later run leaves a file that is already whole. Only a packed release runs it (rule 21). |
 | `Paused(done, total, toCheckBytes, byUser)` | Stopped, partial data kept. `byUser` false when QuestShelf closed (restored from disk). `total` is -1 for a packed entry, whose other parts are not known without asking the mirror. |
-| `ReadyToInstall(why)` | Nothing left to download; waiting for the user. `why`: `Downloaded`, `NotOnScreen`, `NoPermission`, `PromptClosed`, `Stopped`. |
+| `ReadyToInstall(why)` | Nothing left to download; not at the system prompt yet. `why`: `Downloaded`, `NotOnScreen`, `NoPermission`, `PromptClosed`, `Stopped`. The job waits on its own for `NotOnScreen` and `NoPermission`; `Downloaded`, `PromptClosed` and `Stopped` wait for the user. |
 | `WaitingForInstall(holder)` | Downloaded and checked; another game holds the install lock. |
 | `HandingOver(done, total)` | Copying the APK into Android's installer session (measured); when both are equal the APK is committed and the job waits for Android's answer. |
 | `Installing` | Android showed its install prompt (`InstallProgress.promptShown`). The user must answer it; there is no signal when they do, so the state also covers an install already running. |

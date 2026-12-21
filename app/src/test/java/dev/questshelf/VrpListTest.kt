@@ -29,6 +29,21 @@ class VrpListTest {
     private fun parse(vararg rows: String) = VrpList.parse((listOf(header) + rows).joinToString("\n"), mirror)
 
     @Test
+    fun theNoteForAReleaseBecomesThatEntryDescriptionAndNothingElseGetsOne() {
+        // The list has no description column. What the Windows client shows as a release's text is its
+        // note file from the same archive, named after the release - and only 458 of the live list's
+        // 3,085 rows have one, so "no description" has to stay the ordinary answer, not a guess.
+        val one = "One;One v1+1.0 -VRP;com.example.one;1;2026-01-02 10:00 UTC;4;0;0;0"
+        val two = "Two;Two v2+2.0 -VRP;com.example.two;2;2026-01-02 10:00 UTC;4;0;0;0"
+        val notes = mapOf("One v1+1.0 -VRP" to "A small game about boxes.")
+
+        val catalog = VrpList.parse(listOf(header, one, two).joinToString("\n"), mirror, notes)
+
+        assertEquals("A small game about boxes.", catalog.games.first { it.packageName == "com.example.one" }.description)
+        assertEquals("", catalog.games.first { it.packageName == "com.example.two" }.description)
+    }
+
+    @Test
     fun readsARealRowIntoADownload() {
         val catalog = parse(
             "BattleGlide;BattleGlide v52+0.4.0 -VRP;com.bigscreen.battleglide;52;2025-11-04 18:22 UTC;1412;31;4.5;12",

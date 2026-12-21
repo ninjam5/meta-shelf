@@ -164,7 +164,11 @@ class PipelineSafetyTest {
         /** How often QuestShelf asked Android to drop a committed session. */
         val abandonRequests = MutableStateFlow(0)
 
-        override fun canInstall() = true
+        /** Whether QuestShelf is allowed to install apps ("Install unknown apps"); set per test. */
+        @Volatile
+        var canInstallAllowed = true
+
+        override fun canInstall() = canInstallAllowed
 
         /** Android drops a committed session when asked (as it may); by default it ignores the request. */
         @Volatile
@@ -317,6 +321,7 @@ class PipelineSafetyTest {
         hash = { file, progress -> checkHash(file, progress) },
         installedListTimeoutMs = 5_000,
         retryDelayMs = 1,
+        installWaitPollMs = 20,
         onStateChange = { id, state ->
             history += id to state
             if (state == TaskState.Finishing(FinishStep.ConfirmingInstall) && recordWhenConfirming == null) {
@@ -657,7 +662,48 @@ class PipelineSafetyTest {
         android.confirm("com.example.first")
 
         assertEquals(TaskState.ReadyToInstall(ReadyWhy.NotOnScreen), finalState(second.id))
-        assertEquals(listOf("com.example.first"), android.handedOver.toList())
+        assertEquals("nothing was handed over while QuestShelf was off screen", listOf("com.example.first"), android.handedOver.toList())
+
+        // ...and it does not wait to be asked: coming back on screen is enough.
+        onScreen = true
+        task(second.id, 20_000) { it?.state == TaskState.Installing }
+        assertEquals(listOf("com.example.first", "com.example.second"), android.handedOver.toList())
+        android.confirm("com.example.second")
+    }
+
+    // ---- F11: the wait to hand over ends by itself ----
+
+    @Test
+    fun aGameThatWasReadyWhileQuestShelfWasOffScreenHandsItselfOverWhenItComesBack() {
+        // The system prompt is only worth showing while QuestShelf is in front of the user, so a
+        // download that finished behind the panel stops there and says so - but it is the app's job to
+        // notice, not the user's: coming back to the foreground hands it over by itself.
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")))
+        onScreen = false
+        m.start(v11)
+
+        task(v11.id) { it?.state == TaskState.ReadyToInstall(ReadyWhy.NotOnScreen) }
+        assertEquals("nothing was handed over while QuestShelf was off screen", emptyList<String>(), android.handedOver.toList())
+
+        onScreen = true
+        task(v11.id, 20_000) { it?.state == TaskState.Done }
+        assertEquals(listOf(pkg), android.handedOver.toList())
+    }
+
+    @Test
+    fun aGameThatWaitedForTheInstallPermissionIsHandedOverAsSoonAsItIsAllowed() {
+        // The other reason the prompt cannot appear. "Install unknown apps" is granted away from
+        // QuestShelf, so the job waits for it the same way and continues on its own when it arrives.
+        android.canInstallAllowed = false
+        val v11 = game(11, apks = listOf(serve("/beat.apk", "APK 11")))
+        m.start(v11)
+
+        task(v11.id) { it?.state == TaskState.ReadyToInstall(ReadyWhy.NoPermission) }
+        assertEquals("nothing was handed over without the permission", emptyList<String>(), android.handedOver.toList())
+
+        android.canInstallAllowed = true
+        task(v11.id, 20_000) { it?.state == TaskState.Done }
+        assertEquals(listOf(pkg), android.handedOver.toList())
     }
 
     // ---- F12: the install record is saved before the download is deleted ----

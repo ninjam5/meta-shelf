@@ -203,6 +203,8 @@ class GameTaskManager(
     private val retryDelayMs: Long = RETRY_DELAY_MS,
     /** With no byte for this long, a download is shown as waiting for the server. Replaced in tests. */
     private val stallAfterMs: Long = STALL_AFTER_MS,
+    /** How often a job that cannot show the system prompt yet looks again (shortened in tests). */
+    private val installWaitPollMs: Long = INSTALL_WAIT_POLL_MS,
     /** Told of every state a task is set to, in the order they are set; tests check the order of phases with it. */
     private val onStateChange: (gameId: String, state: TaskState) -> Unit = { _, _ -> },
     /** Downloads one file ([FileDownloader.download]). Replaced in tests by a server that misbehaves in ways a real one rarely does. */
@@ -935,20 +937,30 @@ class GameTaskManager(
      *
      * A mirror release is one 7z archive in pieces, and its list names only the archive, so the other
      * pieces have to be asked for. Asked here, once per job, where the list of files to download is
-     * made: the total, the room check and the download then all count the same bytes. The first part is
-     * not returned, because the entry's own file list already carries it.
+     * made: the total, the room check and the download then all count the same bytes.
+     *
+     * A planned file is replaced by its parts **including the first one**, because the sizes have to
+     * come from the same answer: the list states a release in whole megabytes for the whole archive,
+     * which is not a promise about one volume [measured on the live mirror: a row of 107 MB whose
+     * `.001` is 95,783,841 bytes]. Held to that figure, every split release would fail as "does not
+     * match the catalog" and a finished part could never be recognised as finished.
      *
      * These are deliberately not merged into [Game.apks]: that list means "the APK set to hand to
      * Android", which is a different thing from "the files to fetch" — a split APK is installed as
      * several files, a split archive is unpacked into one. A source that stores one file answers with
-     * that file, so this is empty and nothing changes for it.
+     * that file, so nothing changes for it.
      *
      * A mirror that will not answer is not guessed at: the failure travels up as it is, and the task
      * says what the mirror said.
      */
-    private suspend fun extraPartsOf(game: Game): List<RemoteFile> {
-        val archive = game.apks.firstOrNull() ?: return emptyList()
-        return volumesOf(archive).drop(1)
+    private suspend fun partsOf(game: Game, planned: List<RemoteFile>): List<RemoteFile> {
+        val archive = game.apks.firstOrNull()?.url ?: return planned
+        var asked: List<RemoteFile>? = null // One answer per job: the mirror is paced, and probing twice is two visits.
+        return planned.flatMap { file ->
+            if (file.url != archive) return@flatMap listOf(file)
+            val parts = asked ?: volumesOf(file).also { asked = it }
+            parts.ifEmpty { listOf(file) }
+        }
     }
 
     /**
@@ -1116,23 +1128,35 @@ class GameTaskManager(
             }
         }
 
-        if (needsApk && waitsForTheUser(game)) return
+        if (needsApk) awaitInstallAllowed(game)
         withInstallLock(game) {
             // Waiting for another game's install may have taken long: check again before handing over.
-            if (needsApk && waitsForTheUser(game)) return@withInstallLock
+            if (needsApk) awaitInstallAllowed(game)
             installAll(game, contents, dir, decidedOn, needsApk, apkVersion, prepared.checked, gate)
         }
     }
 
     /**
-     * True (and the task is ready to install, saying why) if the system prompt could not be shown
-     * now: QuestShelf is not on screen, or not allowed to install apps.
+     * Waits, and says why while it waits, until the system prompt could be shown: QuestShelf on screen
+     * and allowed to install apps.
+     *
+     * A download that finished behind the panel — or before that permission was ever granted — is not
+     * something the user has to notice and then act on: the job stays alive and hands the app over by
+     * itself the moment it can, so the Install button is a way to get there sooner, not a step that is
+     * required. What the job does not do is offer a prompt again on its own after the user closed it or
+     * stopped it ([ReadyWhy.PromptClosed], [ReadyWhy.Stopped]): that job has ended, on purpose.
      */
-    private fun waitsForTheUser(game: Game): Boolean {
-        val onScreen = isAppInForeground()
-        if (onScreen && apkInstaller.canInstall()) return false
-        setState(game, TaskState.ReadyToInstall(if (!onScreen) ReadyWhy.NotOnScreen else ReadyWhy.NoPermission))
-        return true
+    private suspend fun awaitInstallAllowed(game: Game) {
+        while (true) {
+            val onScreen = isAppInForeground()
+            if (onScreen) {
+                if (withContext(Dispatchers.IO) { apkInstaller.canInstall() }) return
+                setState(game, TaskState.ReadyToInstall(ReadyWhy.NoPermission))
+            } else {
+                setState(game, TaskState.ReadyToInstall(ReadyWhy.NotOnScreen))
+            }
+            delay(installWaitPollMs)
+        }
     }
 
     /**
@@ -1232,7 +1256,7 @@ class GameTaskManager(
         }
         // Anything that changed while it was being checked is downloaded again.
         // Parts of a split archive follow the file they belong to, so they are fetched in order.
-        val files = plan.download + extraPartsOf(game) + plan.toCheck
+        val files = partsOf(game, plan.download + plan.toCheck)
         val toFetch = files.filterNot { isComplete(dir, it) }
         if (toFetch.isNotEmpty() && stepsOf[game.id]?.contains(JobStep.Download) == false) {
             stepsOf[game.id] = jobSteps(
@@ -2032,6 +2056,9 @@ class GameTaskManager(
         const val MAX_RETRIES = 5
         private const val RETRY_DELAY_MS = 1500L
         private const val STALL_AFTER_MS = 5_000L
+
+        /** How long a job waits before asking again whether the install prompt can be shown. */
+        private const val INSTALL_WAIT_POLL_MS = 1_000L
         private const val STALL_POLL_MS = 1_000L
         private const val SAMPLE_INTERVAL_NS = 300_000_000L
         private const val INSTALLED_POLL_MS = 500L
