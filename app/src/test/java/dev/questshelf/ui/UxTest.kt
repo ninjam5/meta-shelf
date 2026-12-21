@@ -674,6 +674,19 @@ class UxTest {
         assertFalse(exists("Downloads 1.1 GB: the app (1.1 GB, always in full)"))
     }
 
+    @Test
+    fun theMirrorSwitchAsksForThatLibraryAtOnce() {
+        val world = FakeServices(catalog = demo())
+        show(world)
+        openTab("Settings")
+        composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("Rookie mirror"))
+        composeRule.onNodeWithTag("vrp-switch").performClick()
+        composeRule.waitForIdle()
+        assertTrue(world.calls.contains("setVrpMirrorEnabled(true)"))
+        // Switching library sources is a request to load that source, not a note for the next reload.
+        assertTrue(world.calls.contains("catalog.refresh"))
+    }
+
     // ---- B24: no unverified behaviour stated as fact ----
 
     @Test

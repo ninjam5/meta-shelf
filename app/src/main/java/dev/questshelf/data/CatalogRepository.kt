@@ -49,18 +49,35 @@ fun catalogHost(source: String): String = source.toHttpUrlOrNull()?.host ?: sour
  * messages QuestShelf writes itself (a bad answer, invalid JSON) are already plain and are kept.
  * [online] false means the headset has no network at all.
  */
-fun catalogProblemText(e: Throwable, source: String, online: Boolean): String {
+fun catalogProblemText(e: Throwable, source: String, online: Boolean, mirror: Boolean = false): String {
     val host = catalogHost(source)
+    // Offline comes first whatever the source: nothing else is worth saying until that is fixed.
+    if (!online) return "The headset is offline. Connect it to Wi-Fi and try again."
+    // [mirror] matters because the advice differs. "Is the PC server running?" is the right question
+    // about an address the user typed; asked about the mirror it is nonsense, and the way back is to
+    // turn the mirror off. A list load fetches nothing else, so "nothing was downloaded" is true.
+    if (mirror) return when (e) {
+        is CatalogFormatException -> oneSentence(e.message.orEmpty())
+        is UnknownHostException -> "Can't find $host. Check the mirror address in Settings."
+        is SocketTimeoutException ->
+            "$host did not answer in time. Nothing was downloaded. Try again, or turn the mirror off " +
+                "in Settings to use your own library."
+        is ConnectException, is NoRouteToHostException ->
+            "Can't reach the mirror at $host. Try again, or turn it off in Settings."
+        else -> "The connection to $host broke off while loading its list. Nothing was downloaded. Try again."
+    }
     return when {
-        !online -> "The headset is offline. Connect it to Wi-Fi and try again."
         e is UnknownHostException -> "Can't find $host. Check the catalog address in Settings."
         e is SocketTimeoutException -> "$host did not answer in time. Is the PC server running, on the same Wi-Fi as the headset?"
         e is ConnectException || e is NoRouteToHostException ->
             "Can't reach $host. Is the PC server running, on the same Wi-Fi as the headset?"
-        e is CatalogFormatException -> e.message.orEmpty().let { if (it.endsWith(".")) it else "$it." }
+        e is CatalogFormatException -> oneSentence(e.message.orEmpty())
         else -> "The connection to $host broke off while loading the catalog. Try again."
     }
 }
+
+/** One sentence, shown the way the app's own messages are shown: with a full stop. */
+private fun oneSentence(text: String): String = if (text.endsWith(".")) text else "$text."
 
 /** The bundled demo listing, shown until a catalog address is set. */
 class AssetCatalogSource(
@@ -142,7 +159,12 @@ class CatalogRepository(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val problem = catalogProblemText(e, current.label, online = runCatching(isOnline).getOrDefault(true))
+                val problem = catalogProblemText(
+                    e,
+                    current.label,
+                    online = runCatching(isOnline).getOrDefault(true),
+                    mirror = current is VrpCatalogSource,
+                )
                 val cached = loadCache(current)
                 publish(
                     generation,

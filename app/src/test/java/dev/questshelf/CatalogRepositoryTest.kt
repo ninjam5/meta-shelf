@@ -177,6 +177,26 @@ class CatalogRepositoryTest {
         assertFalse(state.fromSavedCopy)
     }
 
+    /**
+     * The words themselves are [dev.questshelf.data.catalogProblemText]'s business; what this proves is
+     * that a mirror load is *passed* as a mirror, so the user is not told to check a PC server they do
+     * not run. It failed when the call site still said `mirror = false`.
+     */
+    @Test
+    fun aMirrorThatCannotBeReachedIsSaidAsAMirrorProblem() {
+        val port = java.net.ServerSocket(0).use { it.localPort }
+        settings.setCatalogUrl("http://own-server/catalog.json")
+        settings.setVrpMirrorEnabled(true)
+        settings.setVrpMirrorUrl("http://127.0.0.1:$port/")
+        val repo = repository()
+        repo.refresh()
+        val state = settled(repo)
+        assertEquals(
+            "Can't reach the mirror at 127.0.0.1. Try again, or turn it off in Settings.",
+            state.error,
+        )
+    }
+
     @Test
     fun aSavedCopyIsMarkedAsOne() {
         val url = server.url("/catalog.json").toString()

@@ -352,7 +352,14 @@ private fun VrpMirrorCard() {
             Spacer(Modifier.width(12.dp))
             Switch(
                 checked = enabled,
-                onCheckedChange = { container.settings.setVrpMirrorEnabled(it) },
+                onCheckedChange = {
+                    container.settings.setVrpMirrorEnabled(it)
+                    // This switch decides which library is loaded, so pressing it is the request to
+                    // load it - the mirror's list, or their own address again. The catalog-address card
+                    // has always reloaded on save; a switch that only took effect on the next reload
+                    // read as dead, which is what it did on a headset.
+                    container.catalog.refresh()
+                },
                 modifier = Modifier.testTag("vrp-switch"),
             )
         }

@@ -5,6 +5,7 @@ import dev.questshelf.data.catalogHost
 import dev.questshelf.data.catalogProblemText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 import java.net.ConnectException
@@ -33,6 +34,33 @@ class CatalogProblemTextTest {
         val other = catalogProblemText(IOException("unexpected end of stream on http://192.168.1.20:8000/..."), url, online = true)
         assertEquals("The connection to 192.168.1.20 broke off while loading the catalog. Try again.", other)
         assertFalse(other.contains("unexpected end of stream"))
+    }
+
+    @Test
+    fun aMirrorProblemIsSaidAboutTheMirror() {
+        val host = "go.srcdl1.xyz"
+        // Never the PC-server advice: the mirror is not a PC the user runs.
+        val timeout = catalogProblemText(SocketTimeoutException("timeout"), host, online = true, mirror = true)
+        assertTrue(timeout.startsWith("go.srcdl1.xyz did not answer in time."))
+        assertFalse(timeout.contains("PC server"))
+        // The way out of a mirror that will not serve is named, because it is the user's own library.
+        assertTrue(
+            catalogProblemText(ConnectException("x"), host, online = true, mirror = true)
+                .contains("turn it off in Settings"),
+        )
+        assertTrue(
+            catalogProblemText(UnknownHostException("x"), host, online = true, mirror = true)
+                .contains("Check the mirror address in Settings"),
+        )
+        assertEquals(
+            "The mirror refused the request (403).",
+            catalogProblemText(CatalogFormatException("The mirror refused the request (403)"), host, online = true, mirror = true),
+        )
+        // Offline still outranks all of it.
+        assertEquals(
+            "The headset is offline. Connect it to Wi-Fi and try again.",
+            catalogProblemText(UnknownHostException("x"), host, online = false, mirror = true),
+        )
     }
 
     @Test
