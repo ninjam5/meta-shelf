@@ -612,5 +612,14 @@ is the one the job already does for every source.
   accessor is **signed**, so compare masked to 32 bits.
 - Android's platform jar carries a partial `org.apache.commons.compress`; a missing dependency shows up
   as `Unresolved reference`, not as a missing class.
+- A `7z` header is cheap and its bytes are not: `SevenZFile.entries` gives names and sizes from the end
+  of the archive without unpacking, but reaching one entry's content in a *solid* block means reading
+  past everything before it. That is why `ReleaseArchive` reads the header first and opens the archive
+  again only when a sheet is there to read.
+- Tests can build archives with `SevenZOutputFile` (plain, single-part, and the password is ignored when
+  nothing is encrypted) — fine for questions about the job's decisions, never for questions about split,
+  solid or CRC behaviour, which need the real fixtures in `app/src/test/resources/vrp/`.
+- A progress callback that is not `suspend` cannot notice a stop: capture `currentCoroutineContext().job`
+  and call `ensureActive()` on it, or Pause waits for a multi-gigabyte loop to finish on its own.
 - A `git checkout` of a file with uncommitted work reverts it to the commit, not to the state you
   verified. Two slices lost a cycle to that.
