@@ -635,6 +635,16 @@ is the one the job already does for every source.
 - `Game.apks` means "the APK set to hand to Android". Split archive parts are a separate download list
   (`extraPartsOf`); merging them into `apks` hands the installer three files.
 - OkHttp reports **no body length for a `HEAD`** — read `Content-Length`.
+- **A nearly full `C:` makes task tests fail, and it looks like a code regression.** The task tests
+  download into the system temp folder, and `GameTaskManager` refuses a download whose reservation
+  (the rest of the file, the APK copy, the working copy, 256 MB) will not fit — so with a couple of
+  hundred MB left on the volume the job is refused before it asks the server anything, and ~34 tests
+  in `GameTaskManagerTest`/`PipelineSafetyTest`/`TaskPhasesTest` fail on an assertion that the server
+  was never asked. Measured 2026-12-21: the same tree went from 933 green to 34 red with no source
+  change, then went green again (936) with the tests' temp moved to another volume by a
+  command-line property (`JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=E:/qs-tmp`, `JAVA_HOME` still the JBR —
+  forgetting that second variable drops Gradle to system Java 8 and looks like a different failure).
+  Nothing was edited in the build and no test was skipped: the cure is room on the volume (rule 3).
 - **The mirror refuses bursts.** Rookie's own release notes say it now paces mirror requests — one
   minute after an error, growing to thirty — "instead of retrying in a burst". A script that polled
   every two minutes kept itself blocked for an hour. One request, then back off; `scripts/vrp-survey.sh`
