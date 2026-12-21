@@ -137,6 +137,32 @@ class TaskTextTest {
     }
 
     @Test
+    fun unpackingSaysWhatItHasWrittenOut() {
+        assertEquals(
+            "Writing the files out of the archive  ·  1.0 MB of 4.0 MB",
+            line(TaskState.Unpacking(mb, 4 * mb)),
+        )
+        // A bar where there is a number, a busy bar where there is not: never a silent spinner.
+        assertEquals(0.25f, measuredFraction(TaskState.Unpacking(mb, 4 * mb))!!, 0.001f)
+        assertEquals(Bar.Busy, taskStatus(task(TaskState.Unpacking(3 * mb, -1)), now = 0).bar)
+        assertEquals("Writing the files out of the archive  ·  3.0 MB", line(TaskState.Unpacking(3 * mb, -1)))
+        assertEquals("Unpacking 25%", shortTaskLabel(TaskState.Unpacking(mb, 4 * mb)))
+        // Why the pause in the middle of a download exists at all: the files are inside the archive.
+        assertTrue(taskStatus(task(TaskState.Unpacking(mb, 4 * mb)), now = 0).detail!!.contains("written out"))
+        // No playful line: none is written for this state (rule 18).
+        assertNull(taskStatus(task(TaskState.Unpacking(mb, 4 * mb)), now = 0).quip)
+    }
+
+    @Test
+    fun anUnpackingTaskBelongsToTheInstallAndCanStillBeDeleted() {
+        // After the download, and before the app is checked: the install stage, not a download - so the
+        // delete dialog offers "Keep", not "Keep downloading".
+        assertEquals(TaskGroup.Installing, taskGroup(TaskState.Unpacking(0, 1)))
+        assertEquals("Keep", deleteDownloadKeepLabel(TaskState.Unpacking(0, 1)))
+        assertTrue(deleteDownloadAllowed(TaskState.Unpacking(0, 1)))
+    }
+
+    @Test
     fun finishingNeverAsksTheUserToConfirm() {
         for (step in FinishStep.entries) {
             val text = line(TaskState.Finishing(step))

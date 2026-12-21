@@ -167,17 +167,45 @@ carry and what the app shows.
 - **Expect:** the list appears after a few seconds (its archive is about 64 MB). A refused request says
   the mirror refused and does not repeat the key or the password anywhere. Turning the switch off brings
   back the catalog address or the demo list, and each keeps its own saved copy.
-- **Download, today:** a mirror release downloads as its split parts (`.001`, `.002`, …), each
-  resumed on its own. It then fails at the check of the downloaded file, because unpacking the archive
-  into an APK and game data is not built yet. The parts are what to look at: they are fetched in order,
-  the total counts all of them, and a mirror that refuses mid-probe ends the job saying so instead of
+- **Download, today:** a mirror release downloads as its split parts (`.001`, `.002`, …), each resumed
+  on its own; when the last part is in, its app and game data are written out into that same folder and
+  installed like any other game's. The parts are what to look at first: they are fetched in order, the
+  total counts all of them, and a mirror that refuses mid-probe ends the job saying so instead of
   downloading a shorter list.
 - **Not known yet:** whether the headset's own HTTP client passes the mirror's Cloudflare rule (this PC
   is refused today), how long a list load takes on a Quest, and the memory a decode needs. Measuring the
-  same decode on this PC is in `docs/plan-vrp-catalog.md`. Until the switch is confirmed to work, do not
-  try to download a mirror game: a release arrives as split `.7z` volumes and nothing unpacks those yet.
+  same decode on this PC is in `docs/plan-vrp-catalog.md`. A9 has never been run on a device at all,
+  because the mirror refuses this PC: nothing about the switch, the list or the parts has been seen on a
+  headset.
 - **Code:** `data/VrpMirror.kt`, `data/VrpCatalogSource.kt`, `data/VrpList.kt`,
   `data/CatalogRepository.kt` (`sourceFor`), `ui/SettingsScreen.kt` (`VrpMirrorCard`).
+
+### A10. A packed release, unpacked on the headset
+- **Do:** with the mirror on, download a release of a few hundred MB (rule 21).
+- **Expect:** after the last part arrives the task says "Writing the files out of the archive · X of Y"
+  with a measured bar and "Step 3 of N: unpacking"; the service notification says "unpacking". Then the
+  usual check of the downloaded app, the system prompt, and the game data placed in
+  `Android/obb/<package>` by the normal path. At the end the whole download folder — archive and unpacked
+  files together — is deleted, so the game is not left using its own size twice.
+- **A release QuestShelf will not unpack** (an `install.txt` asking for something outside its rules, save
+  data in `Android/data`, an archive inside the archive, no app or two of them) says so *before* writing
+  anything, says nothing was changed, and keeps the downloaded archive. Its row offers "Check again", not
+  "Try again": the same release meets the same answer.
+- **No room for the contents:** the job stops after the download and before writing, naming what it needed
+  and what was free, saying nothing was installed and nothing deleted. Free space and press Try again —
+  the archive is still there, so nothing is fetched again.
+- **Pause or Stop while it unpacks:** it stops between files, never in the middle of one. What was written
+  stays in the folder, and the next run does not write those files again (the bar counts them when the
+  archive is read past them, so it can step — see below).
+- **Not known yet (these are measurements, not bugs to guess at):** how long a release takes to unpack on
+  a Quest, and the heap a solid LZMA2 + AES decode needs at the mirror's dictionary size (a PC JVM at
+  about 93 MB for the list archive: `docs/plan-vrp-catalog.md`); whether the headset's runtime ships its
+  own `commons-compress` that the app's bundled one does or does not reach; whether a bar that steps for
+  already-unpacked files reads as broken; whether writing a multi-gigabyte file into the app's own files
+  folder and moving it into place is quick enough to look continuous; and whether the free space Android
+  reports for that folder is the number the unpack should be asking for.
+- **Code:** `unpack/ReleaseArchive.kt`, `unpack/ReleaseLayout.kt`, `unpack/ReleaseInstructions.kt`,
+  `unpack/VolumeChannel.kt`, `unpack/ReleaseUnpacker.kt`, `GameTaskManager.unpackRelease`.
 
 ## Part B: archive mode
 

@@ -11,6 +11,7 @@ import dev.questshelf.install.InstallResult
 import dev.questshelf.install.InstalledVersions
 import dev.questshelf.install.ObbInstaller
 import dev.questshelf.tasks.GameTaskManager
+import dev.questshelf.tasks.FailureKind
 import dev.questshelf.tasks.ReadyWhy
 import dev.questshelf.tasks.TaskState
 import dev.questshelf.update.ApkFacts
@@ -21,6 +22,8 @@ import dev.questshelf.update.InstalledFacts
 import dev.questshelf.update.PackageFacts
 import dev.questshelf.update.RecordedFile
 import dev.questshelf.update.SigningFacts
+import dev.questshelf.unpack.ReleaseContents
+import dev.questshelf.unpack.ReleaseLayout
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -1040,6 +1043,212 @@ class UpdatePipelineTest {
             assertTrue("was: $state", state is TaskState.Failed)
             assertTrue((state as TaskState.Failed).message.contains("could not be asked"))
             assertTrue("nothing was downloaded before the parts were known: $requested", requested.isEmpty())
+        } finally {
+            running.cancel()
+        }
+    }
+
+    // ---- F: a release that has to be unpacked before it can be installed ----
+
+    private val packedApk = "Big/Beat.apk"
+    private val packedData = "Big/Android/obb/$pkg/$main11"
+
+    /** What the archive's header would answer for this release: an app, its game data, a cover nobody installs. */
+    private val packedContents = ReleaseContents.Planned(
+        layout = ReleaseLayout.Planned(apk = packedApk, obb = mapOf(packedData to main11), skipped = listOf("Big/cover.jpg")),
+        sizes = mapOf(packedApk to 7L, packedData to 8L),
+        outputBytes = 15L,
+    )
+
+    /**
+     * A manager that treats every entry as a release packed in one archive. The archive is read and
+     * written by fakes: these tests ask what the *job* does with the answer, in which order, and what it
+     * refuses to do at all. The library itself is covered on real split archives by `ReleaseArchiveTest`
+     * and `ReleaseUnpackerTest`.
+     */
+    private fun packedManager(
+        running: CoroutineScope,
+        parts: List<RemoteFile>,
+        contents: ReleaseContents = packedContents,
+        write: (volumes: List<File>, targetOf: (name: String) -> File?, onProgress: (Long, Long) -> Unit) -> Unit,
+    ) = GameTaskManager(
+        context = app, scope = running, downloader = FileDownloader(OkHttpClient()), apkInstaller = installer,
+        obbInstaller = obbInstaller, installedApps = installed, isAppInForeground = { true }, headersFor = { emptyMap() },
+        volumesOf = { parts }, releasePassword = { "test-password" },
+        readContents = { _, _, _ -> contents },
+        writeRelease = { _, volumes, targetOf, onProgress -> write(volumes, targetOf, onProgress) },
+        notices = notices, installRecords = records, packageFacts = facts, installedListTimeoutMs = listTimeoutMs,
+    )
+
+    /**
+     * The writer a working job needs: write what the job asks for, at the size the header promised, and
+     * remember the names. A file the job asks for that is already in the folder at that size is not asked
+     * for at all, which is what [written] shows.
+     */
+    private fun writer(written: MutableList<String>) =
+        { _: List<File>, targetOf: (String) -> File?, progress: (Long, Long) -> Unit ->
+            var done = 0L
+            listOfNotNull(
+                targetOf(packedApk)?.let { "APK-OUT" to it },
+                targetOf(packedData)?.let { "DATA-OUT" to it },
+            ).forEach { (content, file) ->
+                file.parentFile?.mkdirs()
+                file.writeText(content)
+                written += file.name
+                done += content.length
+                progress(done, 15)
+            }
+        }
+
+    @Test
+    fun aReleaseIsUnpackedIntoItsFolderAndItsGameDataIsPlacedLikeAnyOther() {
+        val first = serve("/beat.7z.001", "PART-ONE")
+        val second = serve("/beat.7z.002", "PART-TWO")
+        val v11 = game(11, listOf(first))
+        val running = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val written = Collections.synchronizedList(mutableListOf<String>())
+        val tasks = packedManager(running, listOf(first, second), write = writer(written))
+        try {
+            tasks.start(v11)
+
+            assertEquals("events: $events", TaskState.Done, finalStateOn(tasks, v11))
+            assertTrue("both parts were fetched first: $requested",
+                requested.containsAll(listOf("/beat.7z.001", "/beat.7z.002")))
+            assertEquals("what the job asked to have written: $written", listOf("Beat.apk", main11), written)
+            // Version 11 over 10 is an update, so game data with a new name goes in *before* the APK
+            // (installAll's order), and it goes in through ObbInstaller rather than a new path.
+            assertTrue("order of events: $events", events.indexOf("place:$main11") in 0 until events.indexOf("install"))
+            assertEquals("the app written out of the release, not the archive part", "APK-OUT", installedApk)
+            assertEquals("DATA-OUT", File(obbDir, main11).readText())
+            assertTrue("the folder, archive and unpacked files alike, went with the finished job",
+                File(tasks.downloadRoot, v11.safeId).list()?.isEmpty() != false)
+        } finally {
+            running.cancel()
+        }
+    }
+
+    @Test
+    fun aReleaseQuestShelfCannotUnpackFailsBeforeAByteIsWrittenAndKeepsItsDownload() {
+        val first = serve("/beat.7z.001", "PART-ONE")
+        val v11 = game(11, listOf(first))
+        val running = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        var askedToWrite = false
+        val tasks = packedManager(
+            running, listOf(first),
+            contents = ReleaseContents.Refused(
+                "This release brings its own save data in Android/data, which QuestShelf cannot put in place. " +
+                    "Nothing was changed.",
+            ),
+            write = { _, _, _ -> askedToWrite = true },
+        )
+        try {
+            tasks.start(v11)
+
+            val state = finalStateOn(tasks, v11)
+            assertTrue("was: $state", state is TaskState.Failed && state.blocked)
+            assertTrue((state as TaskState.Failed).message.contains("Nothing was changed"))
+            assertFalse("the archive was never opened for writing", askedToWrite)
+            assertTrue("nothing was placed or installed: $events", events.isEmpty())
+            assertEquals("PART-ONE", File(File(tasks.downloadRoot, v11.safeId), "beat.7z.001").readText())
+        } finally {
+            running.cancel()
+        }
+    }
+
+    @Test
+    fun aReleaseWhoseFilesWouldNotFitStopsBeforeWritingAndKeepsWhatItDownloaded() {
+        val first = serve("/beat.7z.001", "PART-ONE")
+        val v11 = game(11, listOf(first))
+        val running = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        var askedToWrite = false
+        // More room than any headset has, so the check is against the real free space of the folder.
+        val huge = packedContents.copy(outputBytes = 20L * 1024 * 1024 * 1024 * 1024)
+        val tasks = packedManager(running, listOf(first), contents = huge, write = { _, _, _ -> askedToWrite = true })
+        try {
+            tasks.start(v11)
+
+            val state = finalStateOn(tasks, v11)
+            assertTrue("was: $state", state is TaskState.Failed && state.kind == FailureKind.NotEnoughSpace)
+            assertTrue((state as TaskState.Failed).message.contains("unpack"))
+            assertFalse("nothing was written for a release that will not fit", askedToWrite)
+            assertTrue("nothing was placed or installed: $events", events.isEmpty())
+            assertEquals("PART-ONE", File(File(tasks.downloadRoot, v11.safeId), "beat.7z.001").readText())
+        } finally {
+            running.cancel()
+        }
+    }
+
+    /**
+     * An interrupted job must not have to write the release out again. Nothing is installed, so a fresh
+     * install leaves both unpacked files in the folder (game data of a first install goes in after the
+     * APK, and this install never got that far). Then the app is deleted, as a job cut off between two
+     * files would leave it: the next job asks for that one and not for the other.
+     */
+    @Test
+    fun aFileAlreadyWrittenOutOfTheArchiveIsNotWrittenAgain() {
+        val first = serve("/beat.7z.001", "PART-ONE")
+        val v11 = game(11, listOf(first))
+        installed.actual = emptyMap()
+        val running = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        installResult = InstallResult.Cancelled
+        val firstRun = Collections.synchronizedList(mutableListOf<String>())
+        val tasks = packedManager(running, listOf(first), write = writer(firstRun))
+        try {
+            tasks.start(v11)
+
+            assertEquals(TaskState.ReadyToInstall(ReadyWhy.PromptClosed), finalStateOn(tasks, v11))
+            assertEquals("both files came out", listOf("Beat.apk", main11), firstRun)
+            val folder = File(tasks.downloadRoot, v11.safeId)
+            assertTrue("the cut-off job kept its downloaded release", File(folder, "beat.7z.001").isFile)
+            File(folder, "Beat.apk").delete()
+
+            // The same job again: only the file that is not there at the size the archive promises is
+            // asked for. A five-gigabyte release must not be written out twice.
+            installResult = InstallResult.Success
+            val secondRun = Collections.synchronizedList(mutableListOf<String>())
+            val again = packedManager(running, listOf(first), write = writer(secondRun))
+            again.start(v11)
+
+            assertEquals("events: $events", TaskState.Done, finalStateOn(again, v11))
+            assertEquals("only what was missing was written: $secondRun", listOf("Beat.apk"), secondRun)
+            assertEquals("APK-OUT", installedApk)
+            // A first install places its game data after the app is installed (installAll's order).
+            assertTrue("order of events: $events", events.indexOf("install") in 0 until events.indexOf("place:$main11"))
+            assertEquals("DATA-OUT", File(obbDir, main11).readText())
+        } finally {
+            running.cancel()
+        }
+    }
+
+    /**
+     * A game looks its own data up by name, so a name the catalog's file-name rules would clean up is a
+     * release QuestShelf must not install rather than one it installs with the data renamed. The APK's own
+     * name may still be cleaned, because nothing reads it after the install - which is why only this half
+     * is refused.
+     */
+    @Test
+    fun gameDataNamedWithCharactersQuestShelfCannotUseIsRefusedRatherThanRenamed() {
+        val first = serve("/beat.7z.001", "PART-ONE")
+        val v11 = game(11, listOf(first))
+        val running = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        var askedToWrite = false
+        val awkward = packedContents.copy(
+            layout = ReleaseLayout.Planned(
+                apk = packedApk,
+                obb = mapOf(packedData to "main.11 (old).$pkg.obb"),
+                skipped = emptyList(),
+            ),
+        )
+        val tasks = packedManager(running, listOf(first), contents = awkward, write = { _, _, _ -> askedToWrite = true })
+        try {
+            tasks.start(v11)
+
+            val state = finalStateOn(tasks, v11)
+            assertTrue("was: $state", state is TaskState.Failed && state.blocked)
+            assertTrue((state as TaskState.Failed).message.contains("cannot use"))
+            assertTrue(state.message.contains("Nothing was changed"))
+            assertFalse("nothing was written for a name that would have been changed", askedToWrite)
+            assertTrue("nothing was placed or installed: $events", events.isEmpty())
         } finally {
             running.cancel()
         }

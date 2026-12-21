@@ -81,6 +81,13 @@ class VrpCatalogSource(
     }
 
     /**
+     * Every release on this mirror is one password-protected archive, so the job writes its app and its
+     * game data out of it before it installs them (`unpack/ReleaseArchive.kt` reads the archive,
+     * `unpack/ReleaseUnpacker.kt` writes it). The password itself never reaches a message.
+     */
+    override fun releasePasswordOf(game: Game): String = password
+
+    /**
      * Asks the mirror for [url]'s length without fetching it: its size, `0` when it gives none, or
      * null only when it says the file is not there (404).
      *

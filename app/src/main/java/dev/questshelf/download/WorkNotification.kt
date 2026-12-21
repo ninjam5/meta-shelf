@@ -14,6 +14,7 @@ import dev.questshelf.tasks.TaskState
 enum class WorkPhase(val word: String) {
     Downloading("downloading"),
     Checking("checking"),
+    Unpacking("unpacking"),
     Installing("installing"),
 }
 
@@ -24,6 +25,7 @@ enum class WorkPhase(val word: String) {
 fun workPhase(state: TaskState): WorkPhase? = when (state) {
     is TaskState.WaitingForDownload, is TaskState.Downloading -> WorkPhase.Downloading
     is TaskState.Preparing, is TaskState.Checking, is TaskState.Verifying -> WorkPhase.Checking
+    is TaskState.Unpacking -> WorkPhase.Unpacking
     is TaskState.HandingOver, is TaskState.PlacingData, is TaskState.Finishing -> WorkPhase.Installing
     is TaskState.Paused, is TaskState.ReadyToInstall, is TaskState.WaitingForInstall, TaskState.Installing,
     TaskState.Done, is TaskState.Failed -> null

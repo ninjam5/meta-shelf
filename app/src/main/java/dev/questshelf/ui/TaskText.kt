@@ -191,6 +191,8 @@ internal fun mustStayPlain(task: GameTask, archived: Boolean): Boolean {
             ReadyWhy.Downloaded, ReadyWhy.NotOnScreen, ReadyWhy.NoPermission, ReadyWhy.PromptClosed, ReadyWhy.Stopped -> true
         }
         TaskState.Installing, is TaskState.Paused, TaskState.Done, is TaskState.Failed -> true
+        // No playful line is written for unpacking yet; nothing about it forbids one either.
+        is TaskState.Unpacking,
         is TaskState.WaitingForDownload, is TaskState.Verifying, is TaskState.WaitingForInstall, is TaskState.PlacingData -> false
     }
 }
@@ -275,6 +277,12 @@ private fun stateStatus(task: GameTask, now: Long, inStateMs: Long, installedVer
         detail = "Making sure ${state.fileName} matches the catalog's checksum.",
         bar = verifyingBar(state),
         quip = QuipSituation.Verifying,
+    )
+    is TaskState.Unpacking -> TaskStatus(
+        line = "Writing the files out of the archive" +
+            (if (state.totalBytes > 0) "  ·  ${amount(state.doneBytes, state.totalBytes)}" else "  ·  ${formatBytes(state.doneBytes)}"),
+        detail = "The app and its game data are inside it, so they have to be written out before they can be installed.",
+        bar = fraction(state.doneBytes, state.totalBytes),
     )
     is TaskState.Paused -> {
         val checkNote = if (state.toCheckBytes > 0) {
@@ -392,6 +400,7 @@ fun shortTaskLabel(state: TaskState?): String? = when (state) {
     }
     // The same words as the status line ("Checking the downloaded file"); the number is the file's.
     is TaskState.Verifying -> "Checking file" + percent(state.doneBytes, state.totalBytes)
+    is TaskState.Unpacking -> "Unpacking" + percent(state.doneBytes, state.totalBytes)
     is TaskState.Paused -> if (state.byUser) "Paused" else "Stopped"
     is TaskState.ReadyToInstall -> "Ready to install"
     is TaskState.WaitingForInstall -> "Waiting to install"
@@ -414,6 +423,7 @@ private fun taskStatusBar(state: TaskState): Bar = when (state) {
     is TaskState.Verifying -> verifyingBar(state)
     is TaskState.HandingOver -> fraction(state.doneBytes, state.totalBytes)
     is TaskState.PlacingData -> fraction(state.doneBytes, state.totalBytes)
+    is TaskState.Unpacking -> fraction(state.doneBytes, state.totalBytes)
     is TaskState.Paused -> fraction(state.doneBytes, state.totalBytes)
     else -> Bar.None
 }
@@ -590,7 +600,8 @@ fun activitySummary(tasks: Collection<GameTask>, archive: Collection<ArchiveProg
         )
     }
     fun rank(state: TaskState): Int = when (state) {
-        is TaskState.Downloading, is TaskState.Verifying, is TaskState.Checking, is TaskState.HandingOver, is TaskState.PlacingData -> 1
+        is TaskState.Downloading, is TaskState.Verifying, is TaskState.Checking, is TaskState.HandingOver,
+        is TaskState.PlacingData, is TaskState.Unpacking -> 1
         is TaskState.Preparing, is TaskState.Finishing -> 2
         else -> 3
     }

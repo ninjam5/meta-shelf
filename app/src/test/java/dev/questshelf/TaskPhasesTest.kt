@@ -9,6 +9,7 @@ import dev.questshelf.install.InstallProgress
 import dev.questshelf.install.InstallResult
 import dev.questshelf.install.InstalledVersions
 import dev.questshelf.install.ObbInstaller
+import dev.questshelf.tasks.CheckKind
 import dev.questshelf.tasks.FinishStep
 import dev.questshelf.tasks.GameTaskManager
 import dev.questshelf.tasks.PrepStep
@@ -18,6 +19,8 @@ import dev.questshelf.update.ApkFacts
 import dev.questshelf.update.InstallRecordStore
 import dev.questshelf.update.InstalledFacts
 import dev.questshelf.update.PackageFacts
+import dev.questshelf.unpack.ReleaseContents
+import dev.questshelf.unpack.ReleaseLayout
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -208,6 +211,83 @@ class TaskPhasesTest {
         // Refused at once, never retried.
         assertTrue(states(g.id).toString(), states(g.id).none { (it as? TaskState.Downloading)?.retry != null })
         assertEquals(1, states(g.id).count { it is TaskState.Failed })
+    }
+
+    // ---- E4: a release that arrives as one archive ----
+
+    /**
+     * A manager whose library packs every release into one password-protected archive. The archive is
+     * read and written by fakes, because what these tests watch is *when* the job says it is unpacking,
+     * not whether the 7z library works (that is `ReleaseArchiveTest` and `ReleaseUnpackerTest`, on real
+     * archives).
+     */
+    private fun packedManager(
+        contents: ReleaseContents,
+        write: (volumes: List<File>, targetOf: (name: String) -> File?, onProgress: (Long, Long) -> Unit) -> Unit,
+    ) = GameTaskManager(
+        context = app,
+        scope = scope,
+        downloader = FileDownloader(OkHttpClient()),
+        apkInstaller = installer,
+        obbInstaller = ObbInstaller(obbRoot = { File(temp.root, "Android/obb") }),
+        installedApps = installed,
+        isAppInForeground = { true },
+        headersFor = { emptyMap() },
+        releasePassword = { "test-password" },
+        readContents = { _, _, _ -> contents },
+        writeRelease = { _, volumes, targetOf, onProgress -> write(volumes, targetOf, onProgress) },
+        notices = notices,
+        installRecords = records,
+        packageFacts = facts,
+        installedListTimeoutMs = 3_000,
+        onStateChange = { id, state -> seen += id to state },
+    )
+
+    @Test
+    fun unpackingIsShownAfterTheDownloadAndBeforeTheAppIsChecked() {
+        val apkEntry = "Big/Packed.apk"
+        val dataEntry = "Big/Android/obb/com.example.packed/main.1.com.example.packed.obb"
+        val contents = ReleaseContents.Planned(
+            layout = ReleaseLayout.Planned(apk = apkEntry, obb = mapOf(dataEntry to "main.1.com.example.packed.obb"), skipped = listOf("Big/cover.jpg")),
+            sizes = mapOf(apkEntry to 3L, dataEntry to 5L),
+            outputBytes = 8L,
+        )
+        val g = game("packed", "Packed Game", serve("/rel.7z.001", "PART-ONE"))
+        val m = packedManager(contents) { volumes, targetOf, progress ->
+            assertEquals("one archive, read across the parts that were downloaded", listOf("rel.7z.001"), volumes.map { it.name })
+            var done = 0L
+            // The cover is inside the release but belongs nowhere: the job does not ask for it.
+            assertTrue("a file the release does not use is left alone", targetOf("Big/cover.jpg") == null)
+            listOfNotNull(targetOf(apkEntry), targetOf(dataEntry)).forEach { file ->
+                file.parentFile?.mkdirs()
+                file.writeBytes(ByteArray(if (file.name.endsWith(".obb")) 5 else 3))
+                done += file.length()
+                progress(done, 8)
+            }
+        }
+
+        m.start(g)
+
+        finalState(m, g.id)
+        val order = states(g.id)
+        val unpack = order.indexOfFirst { it is TaskState.Unpacking }
+        assertTrue("unpacking was shown at all: $order", unpack >= 0)
+        assertTrue("after the download: $order", order.indexOfLast { it is TaskState.Downloading } in 0 until unpack)
+        assertTrue("before the app is checked: $order", unpack < order.indexOfFirst { it is TaskState.Checking && it.kind == CheckKind.App })
+        assertTrue("measured, not a spinner: $order", order.any { (it as? TaskState.Unpacking)?.totalBytes == 8L })
+        assertTrue("left behind once the files are out: $order", order.last() is TaskState.Done)
+        // The game data really came out of the archive and reached Android/obb by the usual path
+        // (ObbInstaller's move), which is the point of writing it into the download folder first.
+        val obb = File(temp.root, "Android/obb/com.example.packed/main.1.com.example.packed.obb")
+        assertTrue("the game data was placed: $obb", obb.isFile)
+        assertEquals(5L, obb.length())
+
+        // A library whose files are used exactly as listed never shows the step.
+        val plain = game("plain", "Plain Game", serve("/plain.apk", "APK"))
+        val plainManager = manager()
+        plainManager.start(plain)
+        finalState(plainManager, plain.id)
+        assertTrue(states(plain.id).toString(), states(plain.id).none { it is TaskState.Unpacking })
     }
 
     // ---- B2: the bar does not jump back while it retries ----

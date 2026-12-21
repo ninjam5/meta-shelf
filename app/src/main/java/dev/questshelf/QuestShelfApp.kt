@@ -149,6 +149,7 @@ class AppContainer(app: Application) : AppServices {
         isAppInForeground = { foreground.isForeground },
         headersFor = { url -> catalog.source.headersFor(url) },
         volumesOf = { file -> catalog.source.volumesOf(file) },
+        releasePassword = { game -> catalog.source.releasePasswordOf(game) },
         notices = notices,
         installRecords = installRecords,
         packageFacts = packageFacts,

@@ -187,6 +187,23 @@ doing (task phases, measured bars, an activity indicator on every page) and has 
     committed fact when `cancel` or `deleteDownloadFolder` runs, and every refusal is worded by
     `deleteRefusedReason` / `deleteRefusedText` there, so no page can be less strict or word it differently.
 
+21. **A release packed as an archive is unpacked into its own download folder, and nowhere else.** Only
+    `unpack/ReleaseUnpacker.kt` writes files out of an archive, and only into `downloads/<safeId>`: each to
+    a temporary name then one move, checked against the archive's CRC, so a damaged download fails before
+    anything is installed (the same rule `install/ObbInstaller.kt` follows). What reaches Android still
+    goes through `ApkInstaller` / `ObbInstaller`, so rule 15 gains no fourth way to delete game data, and
+    the archive and its unpacked output go with the download folder at `FinishStep.CleaningUp` — the step
+    that already deleted it for every source, which is why no rule-20 carve-out was needed. Which entry
+    means what belongs to `releaseLayout` / `releaseLayoutFromInstructions` (`unpack/ReleaseLayout.kt`,
+    `unpack/ReleaseInstructions.kt`), and every release they do not understand is **refused whole**
+    (`TaskState.Failed(blocked = true)`) before a byte is written; nothing is half-installed. Names out of
+    an archive are untrusted like catalog names: one plain segment each (`SafePaths.isSingleSegment`),
+    never one that collides with the archive's own part names, and a game-data name that the catalog's
+    file-name rules would have to clean is a refusal rather than a rename. The archive is opened by no second path
+    (`unpack/VolumeChannel.kt` is the only reader) and its password never reaches a message, a notice or a
+    log (rule 9, extended to it). The unpack step is `TaskState.Unpacking` / `JobStep.Unpack`, entered
+    after the download and before the downloaded APK is checked.
+
 ## 3. Environment, build and git facts (Windows 11; shells are PowerShell and Git Bash)
 
 - Command-line builds need Java 17+; the system Java is version 8 and fails. Android Studio's JDK is
@@ -233,6 +250,7 @@ assume which branch is checked out; look with `git status` / `git branch --show-
 | Change search ranking | `search/SearchIndex.kt`, `SearchIndexTest.kt` |
 | Change downloads (resume, checksum, retry, size limit) | `download/FileDownloader.kt` (one file, `If-Range`, `FileSizeMismatchException`), `tasks/GameTaskManager.kt` (`downloadAll`), `FileDownloaderTest.kt`, `PipelineSafetyTest.kt` |
 | Change what an update downloads, skips or removes, or which entries are refused | `update/UpdatePlanner.kt` (`planUpdate`, `gameDataRefusal`, pure), `UpdatePlannerTest.kt`; rule 15 |
+| Change what a packed release means, or how it is unpacked | `unpack/ReleaseArchive.kt` (what the archive holds, from its header), `unpack/ReleaseLayout.kt` + `unpack/ReleaseInstructions.kt` (which entry is the app, which is game data, what is refused), `unpack/VolumeChannel.kt` + `unpack/ReleaseUnpacker.kt` (read and write), `GameTaskManager.unpackRelease` (the job step); tests `ReleaseArchiveTest`, `ReleaseLayoutTest`, `ReleaseInstructionsTest`, `VolumeChannelTest`, `ReleaseUnpackerTest`, `UpdatePipelineTest` (section F). Rule 21 |
 | Change what happens to game data of an abandoned update | `update/PendingGameData.kt` (`resolveAbandoned`, pure), `GameTaskManager.cleanUpPending`, `PendingGameDataTest.kt`; rule 15 |
 | Change when an update is available, "Update all" | `update/Updates.kt` (`updateAvailable`, `updateAllChoice`), `UpdatesTest.kt` |
 | Change the Updates list (including entries not offered), check, refresh timing | `update/UpdateCenter.kt`, `ui/UpdatesScreen.kt`, `install/InstalledLedger.kt` (`refreshDue`), `AppContainer` init |
@@ -303,6 +321,16 @@ same change, including the hostile input.
 | `tasks/GameTaskManager.kt:1083-1090`, `update/UpdatePlanner.kt:58` | Refuses a download without enough free space (rest of the download, APK copy, largest game-data working copy, 256 MB); failure kind `NotEnoughSpace`. |
 | `ui/StorageScreen.kt:516-701`, `ui/Common.kt:522-593` | Every delete, uninstall or archive action asks for confirmation first, on Storage and on a game's page (rule 20). |
 
+**Packed releases (rule 21)**
+
+| Where | What it defends against |
+| --- | --- |
+| `unpack/VolumeChannel.kt:34-49` | The parts are all there, or the archive is not opened at all: a missing part is named, not read as a shorter archive (a shifted stream would otherwise be reported as a wrong password). |
+| `unpack/ReleaseUnpacker.kt` (`writeEntry`, `moveIntoPlace`) | An entry is written to `<name>.tmp` next to its target and moved in one step, checked against the archive's CRC, and two entries wanting one place is a failure, not a coin toss. A damaged download never becomes an installed game. |
+| `unpack/ReleaseLayout.kt` `releaseLayout`, `unpack/ReleaseInstructions.kt` `releaseLayoutFromInstructions` | A release that asks for more than QuestShelf can do (save data in `Android/data`, game data in sub-folders, no app or two of them, an `install.txt` command with no answer here, a nested archive) is refused whole, before a byte is written. `installListName` is the one rule for "this release has a sheet". |
+| `tasks/GameTaskManager.unpackRelease` `claim` | Names out of an archive are untrusted: one plain segment each (`SafePaths.isSingleSegment`), no two alike, and none colliding with the archive's own part names (writing the app must not overwrite bytes still being read). A **game-data** name must also survive `RemoteFile.fileName` unchanged — a game looks its own data up by name, so a name that needs cleaning refuses the release instead of installing it with the data renamed. An APK's name may be cleaned: nothing reads it after the install. |
+| `tasks/GameTaskManager.unpackRelease` (room) | The bytes the archive's header promises are checked against the folder's free space **before** anything is written; a shortage is `NotEnoughSpace` with `notEnoughSpaceToUnpackText`, which says nothing was installed and the archive is kept. |
+
 **Updates and the ledger**
 
 | Where | What it defends against |
@@ -372,7 +400,7 @@ calls only feed the progress text.
   any text, bar, notice or the system prompt), updates, archive, Storage deletes, `Android/obb`
   placement (the demo apps have no game data), resume, the foreground service, or anything on the
   `528cb8f` build or later.
-- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (907 test methods
+- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (930 test methods
   measured 2026-12-21: 0 failed, 0 skipped, 34 of them screenshot tests, 34 PNGs, 0 lint errors).
   Run it; do not assume it still passes.
   today, 0 failed, 0 skipped, 34 of them screenshot tests, 34 PNGs, 0 lint errors, 22 lint warnings; `scripts\verify.ps1` at commit `528cb8f`). Run it; do not assume it still passes.
@@ -385,7 +413,11 @@ calls only feed the progress text.
   `AndroidPackageFacts` reads, how long hashing or reading a multi-gigabyte file takes, what the package
   scan returns); `If-Range` resume against a real server, and a server file of another size than the catalog's; **all of the Rookie mirror** (whether the headset's own HTTP client passes the
   mirror's Cloudflare rule, and what a `meta.7z` load costs on a Quest - the 7z library's peak memory
-  and decode speed are measured only on this PC, in `docs/plan-vrp-catalog.md`), and **all of the UX upgrade as seen in a
+  and decode speed are measured only on this PC, in `docs/plan-vrp-catalog.md`); **all of unpacking a
+  release on the headset** (how long a release takes, the heap a solid LZMA2 + AES decode needs there,
+  whether the runtime's own `commons-compress` gets in the way, the word "unpacking" in the service
+  notification, and how a bar that steps for files already written reads — `docs/HEADSET-TESTING.md`
+  A10), and **all of the UX upgrade as seen in a
   headset** (legibility, target sizes, whether bars move on huge files, timing of the stall and retry
   texts, the notice bar at the panel edge). `docs/HEADSET-TESTING.md` is the list.
 - No direct tests: `DownloadService`, `AndroidAppFacts`, `AndroidPackageFacts`, `androidScan`,

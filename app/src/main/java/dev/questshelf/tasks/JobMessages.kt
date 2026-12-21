@@ -125,6 +125,18 @@ fun notEnoughSpaceText(title: String, neededBytes: Long, freeBytes: Long): Strin
         "${formatBytes(freeBytes)} is free. Free up at least ${formatBytes((neededBytes - freeBytes).coerceAtLeast(0))} " +
         "on the Storage page, then press Try again."
 
+/**
+ * Not enough free space to write the files inside [title]'s release out: what they need, what is free,
+ * and what was not done. Said apart from [notEnoughSpaceText] because the numbers and the next step
+ * differ: nothing needs fetching again — the archive is already on the headset, and is what the room
+ * is needed alongside.
+ */
+fun notEnoughSpaceToUnpackText(title: String, neededBytes: Long, freeBytes: Long): String =
+    "There is not enough free space to unpack $title: the files inside it need about ${formatBytes(neededBytes)} " +
+        "free, and ${formatBytes(freeBytes)} is free. Nothing was installed and nothing was deleted. Free up at " +
+        "least ${formatBytes((neededBytes - freeBytes).coerceAtLeast(0))} on the Storage page, then press Try " +
+        "again; the archive it downloaded is kept, so it is not fetched again."
+
 /** The one notice about downloads found cut off at start (QuestShelf closed while they ran); null when there are none. */
 fun interruptedDownloadsText(titles: List<String>): String? = when (titles.size) {
     0 -> null

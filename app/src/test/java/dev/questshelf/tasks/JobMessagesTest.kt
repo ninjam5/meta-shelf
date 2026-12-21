@@ -175,6 +175,25 @@ class JobMessagesTest {
         assertTrue(text, text.contains("Free up at least 2.0 GB on the Storage page"))
     }
 
+    /**
+     * The other half of the room problem: an archive that arrived but whose contents will not fit next
+     * to it. Said apart from [notEnoughSpaceText] because nothing needs fetching again, and because
+     * "nothing was installed" is the sentence that matters here (rule 13: removing the installed game is
+     * never offered as the way out of full storage).
+     */
+    @Test
+    fun noRoomToUnpackSaysWhatWasNotDoneAndThatTheArchiveIsKept() {
+        val gb = 1024L * 1024 * 1024
+        val text = notEnoughSpaceToUnpackText("Beat Game", neededBytes = 9 * gb, freeBytes = 2 * gb)
+        assertTrue(text, text.contains("to unpack Beat Game"))
+        assertTrue(text, text.contains("need about 9.0 GB free"))
+        assertTrue(text, text.contains("2.0 GB is free"))
+        assertTrue(text, text.contains("Nothing was installed and nothing was deleted"))
+        assertTrue(text, text.contains("is kept, so it is not fetched again"))
+        assertFalse(text, text.contains("uninstall", ignoreCase = true))
+        assertFalse(text, text.contains("remove", ignoreCase = true))
+    }
+
     @Test
     fun downloadsCutOffWhenQuestShelfClosedAreNamedInOneSentence() {
         assertNull(interruptedDownloadsText(emptyList()))
@@ -268,7 +287,8 @@ class JobMessagesTest {
             SocketException("x"), SSLHandshakeException("x"), IOException("The server answered 503 for beat.apk"),
             IOException("The server keeps rejecting the download of beat.apk"), IOException("Disk said no. Really."),
             IOException("write failed: ENOSPC (No space left on device)"),
-        ).map { text(it) } + notEnoughSpaceText("Beat Game", 3L shl 30, 1L shl 30)
+        ).map { text(it) } + notEnoughSpaceText("Beat Game", 3L shl 30, 1L shl 30) +
+            notEnoughSpaceToUnpackText("Beat Game", 9L shl 30, 2L shl 30)
         for (text in texts) {
             val first = text.substringBefore(". ")
             assertTrue(text, first.contains("Beat Game") || first.contains("beat.apk"))

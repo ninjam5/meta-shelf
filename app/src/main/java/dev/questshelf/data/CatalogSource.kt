@@ -35,6 +35,17 @@ interface CatalogSource {
      * answer always contains at least [file] itself.
      */
     suspend fun volumesOf(file: RemoteFile): List<RemoteFile> = listOf(file)
+
+    /**
+     * The password a release of [game] is packed with, or null when its listed files are used exactly
+     * as they are. A library that ships a release as one password-protected archive answers with it:
+     * the app and the game data then exist only inside that archive, so the job writes them out before
+     * it installs anything ([volumesOf] says what the archive was cut into).
+     *
+     * A password is a secret. It is never shown, never logged and never part of a message
+     * (`AGENTS.md` rule 9, extended to this password by `docs/plan-vrp-catalog.md`).
+     */
+    fun releasePasswordOf(game: Game): String? = null
 }
 
 /** A catalog that could not be used, with a message written for the user (a bad answer, invalid JSON, a bad address). */

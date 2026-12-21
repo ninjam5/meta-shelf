@@ -221,6 +221,14 @@ CheckApp.
 - **New `FailureKind`s**: the archive would not open (wrong password or a moved mirror), a volume was
   missing or truncated, the CRC did not match, no space during unpack, the archive held no APK. Each
   needs wording and a test — a swallowed `runCatching` here would be rule 7 broken.
+  - **As built: one kind, not five.** `FailureKind` answers one question — *can a screen offer something
+    for this?* — and only `NotEnoughSpace` is branched on today (`GameActions`). No room during unpack
+    reuses it, so the screen still offers the Storage page. A missing part, a CRC mismatch, an archive
+    with no app and a release whose shape is unsupported are carried by their **messages**: the first
+    three as `TaskState.Failed` (`Other`), the last as `Failed(blocked = true)`, because the same release
+    meets the same answer again. What the five kinds were asked for is in the text, where it belongs —
+    `ReleaseFormatException` for an archive that will not open, `notEnoughSpaceToUnpackText` for the
+    room, and the refusal texts of `unpack/ReleaseLayout.kt` and `unpack/ReleaseInstructions.kt`.
 - **Free space.** The existing reservation (`tasks/GameTaskManager.kt:671-682`,
   `update/UpdatePlanner.kt:58`) covers "rest of the download + APK copy + largest working copy +
   256 MB". Unpack needs volumes **and** extracted output on disk together, so the reservation becomes
@@ -238,10 +246,30 @@ CheckApp.
     19), and it must not suggest removing anything (rule 13). A future "extract volume by volume, then
     delete it" refinement could lower the peak, but that is a new delete rule and out of scope here
     (section 12).
+  - **As built: measured, not multiplied — and said as late as it can be known.** The header's own
+    uncompressed sizes are used (`unpack/ReleaseArchive.kt` reads them without unpacking), so no
+    multiplier is in the code. But the list gives only the *archive's* size, so the room for the output
+    can only be checked once the archive is on the headset: a title whose contents will not fit fails
+    **after** its download, with `tasks.JobMessages.notEnoughSpaceToUnpackText` — nothing installed,
+    nothing deleted, the archive kept, so freeing space does not mean fetching the game again. Refusing
+    the 57 GB title *before* downloading it would mean reading its header over a `Range` request first:
+    a measured question, not a coded one (the mirror answers `Range`; nobody has read a huge title's
+    header from a headset). A multiplier was rejected on purpose — these archives hold
+    already-compressed OBBs, so real ratios sit near 1.1–1.5 and a 2× floor would refuse games that fit.
 - **Where the output goes.** Extract into the game's download folder, then hand the APK and OBB to the
   **existing** placement code: `install/ApkInstaller.kt` and `install/ObbInstaller.kt` (atomic
   `.tmp` + rename) stay the only ways a file reaches Android. That keeps rule 15 intact: no new way to
   delete game data, because the extracted OBB is placed, not swapped in by a new path.
+  - **As built, with two consequences worth naming.** The unpacked files go into the game's download
+    folder under the release's own names, each checked by `SafePaths.isSingleSegment` and refused if it
+    collides with one of the archive's own part names, or if a **game-data** name is one the catalog's
+    file-name rules would clean (`RemoteFile.fileName`) — a game looks its data up by name, so renaming it
+    silently would break the game it just installed (`tasks/GameTaskManager.unpackRelease`) — writing
+    the app must not overwrite bytes that are still being read. So: the Storage page counts a packed
+    game's folder as roughly *twice* the game's size while it installs (they are downloaded bytes, which
+    is honest, and they go with the folder when the job finishes), and a paused packed download shows its
+    size with **no total**, because `stateFromDisk` cannot know the other parts without asking the mirror
+    — "1.2 GB" is true where "1.2 GB of 4 GB" would be a guess.
 - **What the volumes are.** They are the **download itself** — the `.7z.001` files in the game's
   download folder — not the APK. Unpack has already handed the APK to the installer and copied the
   OBB into `Android/obb`, so deleting the volumes afterwards **cannot affect the installed game**; the
@@ -276,13 +304,28 @@ CheckApp.
     itself fails becomes a notice, never a swallowed `runCatching` (rule 7).
   - A Settings switch (**"Delete game archives after install"**, default on) keeps the other behaviour
     available without a code change, which is also what makes the deletion testable in both positions.
+    - **As built, so far: the delete, without the switch.** `finish()` already deletes the download
+      folder when a job ends — for every source, inside `NonCancellable`, with a notice when it fails —
+      so the decision above cost nothing to honour and asked nothing of rule 20: nothing new is deleted,
+      and the archive goes with the folder it was downloaded into. A refusal and a no-room failure keep
+      it, which is what the "kept" wording promises. The switch (keeping the folder on purpose) is
+      **not** built: it is a Settings addition with wording of its own, and belongs with the owner's
+      call rather than smuggled in beside a job step.
 - **Pre-install checks still apply.** `update/ApkCheck.kt` runs on the **extracted** APK: package and
   version code checks work; the publisher-key comparison has nothing to compare, because the list has
   no developer — it must fall through to Android exactly as it does today for an unreadable key, and a
   test should pin that it never *blocks* on absence of data.
+  - **As built:** `runPipeline` hands `checkDownloadedApk` the unpacked file (`contents.apks.first()`),
+    and `UpdatePipelineTest.aReleaseIsUnpackedIntoItsFolderAndItsGameDataIsPlacedLikeAnyOther` pins that
+    the extracted app — not the archive part — is what reaches the installer.
 - **Progress.** A 174 MB archive unpacking with no bar looks like a hang, and the audit already lists
   "measured bars for the long silent steps" as a must. Unpack progress from the entry count or the
   uncompressed bytes, not a spinner.
+  - **As built:** the uncompressed bytes, from the header (`TaskState.Unpacking(doneBytes, totalBytes)`),
+    and a busy bar when the header gives no total. One honesty note for whoever sees a strange bar on a
+    headset: a job that resumes a partly-unpacked release leaves the files it already wrote whole, so the
+    bar counts them when the archive is read *past* them, and can step rather than climb. Whether that
+    reads well is a device question (`docs/HEADSET-TESTING.md`), not something a PC can tell anyone.
 
 ---
 

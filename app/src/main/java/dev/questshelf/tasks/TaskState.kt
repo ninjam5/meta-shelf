@@ -118,6 +118,13 @@ sealed interface TaskState {
     ) : TaskState
 
     /**
+     * Writing the files inside a packed release out into its download folder: [doneBytes] of
+     * [totalBytes] written (-1 for the total when the archive's header does not give sizes). The
+     * catalog's file list names the archive, so the app and the game data only exist once this has run.
+     */
+    data class Unpacking(val doneBytes: Long, val totalBytes: Long) : TaskState
+
+    /**
      * Stopped part way; what is downloaded is kept. [totalBytes] is what is left to download from
      * the server (-1 if sizes are not given); [toCheckBytes] is game data already on the headset that
      * is checked first and downloaded only if it changed. [byUser] is false when the download was
@@ -167,7 +174,7 @@ sealed interface TaskState {
     val isBusy: Boolean
         get() = when (this) {
             is Preparing, is WaitingForDownload, is Checking, is Downloading, is Verifying,
-            is WaitingForInstall, is HandingOver, Installing, is PlacingData, is Finishing -> true
+            is Unpacking, is WaitingForInstall, is HandingOver, Installing, is PlacingData, is Finishing -> true
             is Paused, is ReadyToInstall, Done, is Failed -> false
         }
 
@@ -183,7 +190,7 @@ sealed interface TaskState {
     val keepsServiceRunning: Boolean
         get() = when (this) {
             is Preparing, is WaitingForDownload, is Downloading, is Verifying, is Checking,
-            is HandingOver, is PlacingData, is Finishing -> true
+            is Unpacking, is HandingOver, is PlacingData, is Finishing -> true
             is Paused, is ReadyToInstall, is WaitingForInstall, Installing, Done, is Failed -> false
         }
 
@@ -191,7 +198,7 @@ sealed interface TaskState {
     val canStop: Boolean
         get() = when (this) {
             is Preparing, is WaitingForDownload, is Checking, is Downloading, is Verifying,
-            is WaitingForInstall, is HandingOver, Installing -> true
+            is Unpacking, is WaitingForInstall, is HandingOver, Installing -> true
             else -> false
         }
 
@@ -208,6 +215,9 @@ enum class JobStep(val label: String) {
     CheckData("checking game data"),
     Download("downloading"),
     CheckApp("checking the app"),
+
+    /** A packed release: writing its files out. Runs after the download and before [CheckApp]. */
+    Unpack("unpacking"),
     Install("installing"),
     Finish("finishing"),
 }
@@ -225,10 +235,15 @@ data class GameTask(
     val job: JobKind = JobKind.Install,
 )
 
-/** The steps a job runs: checking game data in place, downloading, checking the APK, installing, finishing. */
-fun jobSteps(checksData: Boolean, downloads: Boolean, checksApp: Boolean): List<JobStep> = listOfNotNull(
+/**
+ * The steps a job runs: checking game data in place, downloading, unpacking a packed release,
+ * checking the APK, installing, finishing. [unpacks] is true only for an entry whose files have to be
+ * written out of an archive first, so no other source's job claims a step it does not run.
+ */
+fun jobSteps(checksData: Boolean, downloads: Boolean, checksApp: Boolean, unpacks: Boolean = false): List<JobStep> = listOfNotNull(
     JobStep.CheckData.takeIf { checksData },
     JobStep.Download.takeIf { downloads },
+    JobStep.Unpack.takeIf { unpacks },
     JobStep.CheckApp.takeIf { checksApp },
     JobStep.Install,
     JobStep.Finish,
@@ -238,6 +253,7 @@ fun jobSteps(checksData: Boolean, downloads: Boolean, checksApp: Boolean): List<
 fun stepOf(state: TaskState): JobStep? = when (state) {
     is TaskState.Checking -> if (state.kind == CheckKind.GameData) JobStep.CheckData else JobStep.CheckApp
     is TaskState.Downloading, is TaskState.Verifying -> JobStep.Download
+    is TaskState.Unpacking -> JobStep.Unpack
     is TaskState.WaitingForInstall, is TaskState.HandingOver, TaskState.Installing, is TaskState.PlacingData -> JobStep.Install
     is TaskState.Finishing -> JobStep.Finish
     else -> null

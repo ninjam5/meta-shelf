@@ -25,7 +25,7 @@ enum class TaskGroup {
     /** Waiting for the one download slot. */
     InLine,
 
-    /** Checking the app, waiting for or running the install, placing game data, finishing. */
+    /** Unpacking a release, checking the app, waiting for or running the install, placing game data, finishing. */
     Installing,
 
     /** Downloaded; waits for the Install button. */
@@ -42,7 +42,9 @@ fun taskGroup(state: TaskState): TaskGroup = when (state) {
     is TaskState.Preparing, is TaskState.Downloading, is TaskState.Verifying -> TaskGroup.Downloading
     is TaskState.Checking -> if (state.kind == CheckKind.GameData) TaskGroup.Downloading else TaskGroup.Installing
     is TaskState.WaitingForDownload -> TaskGroup.InLine
-    is TaskState.WaitingForInstall, is TaskState.HandingOver, is TaskState.PlacingData, is TaskState.Finishing -> TaskGroup.Installing
+    is TaskState.WaitingForInstall, is TaskState.HandingOver, is TaskState.PlacingData, is TaskState.Finishing,
+    // After the download, and before the app is checked: the install stage, not a download.
+    is TaskState.Unpacking -> TaskGroup.Installing
     is TaskState.ReadyToInstall -> TaskGroup.Ready
     is TaskState.Failed -> TaskGroup.Failed
     is TaskState.Paused -> TaskGroup.Paused

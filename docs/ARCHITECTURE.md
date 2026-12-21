@@ -184,14 +184,31 @@ in this order, and later ones use earlier ones:
    `Failed(blocked = true)` ("Update all" leaves it out; a new catalog entry starts afresh). Both endings are worded for the user
    by `downloadFailure` (`tasks/JobMessages.kt:36`; a bare 404/410 and 401/403 get a sentence of their own about the catalog entry or the server) and reach the task as `JobFailedException` (`:71`),
    which `start` turns into the `Failed` state (`:292`).
-7. **Check the downloaded APK** (`:940-958`): if an APK step is needed (`needsApkStep`,
+7. **Unpack a packed release** (`unpackRelease`, `:975`, called at `:1080`; state `Unpacking(done,
+   total)`, step `JobStep.Unpack`): when the library says the entry is one password-protected archive
+   (`CatalogSource.releasePasswordOf`, which the mirror answers and an ordinary source does not), the
+   downloaded parts are read as one archive (`unpack/VolumeChannel.kt`), the archive's own header decides
+   what the release is (`unpack/ReleaseArchive.kt` reading the header only, then `releaseLayout` or
+   `releaseLayoutFromInstructions`), and the app and the game data are written into **the game's download
+   folder** (`unpack/ReleaseUnpacker.kt`: temporary name, one move, the archive's CRC checked). From here
+   the job plans, checks and installs *those* files; the folder record and the install record stay keyed
+   to the catalog entry (rule 21). Two answers end the job with nothing written: a release whose shape
+   QuestShelf does not handle (an `install.txt` outside its rules, save data in `Android/data`, no app or
+   two of them, a file name that would collide) as `Failed(blocked = true)`, and output that would not
+   fit as `Failed(kind = NotEnoughSpace)` saying the downloaded archive is kept
+   (`notEnoughSpaceToUnpackText`). What an earlier run already wrote at the size the archive promises is
+   not written again, so a resumed job does not unpack a multi-gigabyte release twice. An entry that is
+   not packed is returned unchanged and runs no step.
+   `stateFromDisk` (`:912`) gives a packed entry no total: the other parts are only known by asking the
+   mirror, which a look at the disk does not do.
+8. **Check the downloaded APK** (`:940-958`): if an APK step is needed (`needsApkStep`,
    `update/UpdatePlanner.kt:159`: there is an APK and the catalog `versionCode` is not already installed),
    `checkDownloadedApk` runs in state `Checking(App)`. A block ends the job as `Failed(blocked = true)`
    with its message and changes nothing on the headset.
-8. **Gate** (`waitsForTheUser`, `:971`, called at `:959` and again at `:962`, after the install lock was
+9. **Gate** (`waitsForTheUser`, `:971`, called at `:959` and again at `:962`, after the install lock was
    obtained): if the app is not on screen or "Install unknown apps" is off, the task becomes
    `ReadyToInstall(NotOnScreen | NoPermission)` and waits for the user.
-9. **Install** (`installAll`, `:1285`; `withInstallLock`, `:1015`: while another game installs the task is
+10. **Install** (`installAll`, `:1285`; `withInstallLock`, `:1015`: while another game installs the task is
    `WaitingForInstall(holder)`), the order that keeps a working game at every step:
    - a fresh scan again. If it shows something other than what was installed when the job decided
      whether to install the APK (`decidedOn`, `:932`; another app installed or updated the game while
@@ -275,7 +292,8 @@ header and the activity indicator is `taskCounts` (`ui/TaskCounts.kt:74`, sectio
 | `Checking(done, total, kind, file, files)` | `GameData`: hashing game data already in `Android/obb`, measured bar; `App`: reading the downloaded APK, busy bar. |
 | `Downloading(done, total, bytesPerSecond, retry, stalled)` | Files downloading. `total` is -1 if unknown. `retry` (`Retry(n, max, atMs)`) while a dropped connection waits; `stalled` after 5 s with no byte. |
 | `Verifying(done, total, fileName, file, files, jobDone, jobTotal)` | Checking a finished file against the catalog's SHA-256, measured; Pause works during it. `jobDone`/`jobTotal` keep the bar on the whole download while a file is read. |
-| `Paused(done, total, toCheckBytes, byUser)` | Stopped, partial data kept. `byUser` false when QuestShelf closed (restored from disk). |
+| `Unpacking(done, total)` | Writing the files inside a packed release into its download folder, measured by the bytes the archive's header promises (`total` -1 when it says none). Stoppable: what is written stays in the folder, and a later run leaves a file that is already whole. Only a packed release runs it (rule 21). |
+| `Paused(done, total, toCheckBytes, byUser)` | Stopped, partial data kept. `byUser` false when QuestShelf closed (restored from disk). `total` is -1 for a packed entry, whose other parts are not known without asking the mirror. |
 | `ReadyToInstall(why)` | Nothing left to download; waiting for the user. `why`: `Downloaded`, `NotOnScreen`, `NoPermission`, `PromptClosed`, `Stopped`. |
 | `WaitingForInstall(holder)` | Downloaded and checked; another game holds the install lock. |
 | `HandingOver(done, total)` | Copying the APK into Android's installer session (measured); when both are equal the APK is committed and the job waits for Android's answer. |
@@ -285,8 +303,9 @@ header and the activity indicator is `taskCounts` (`ui/TaskCounts.kt:74`, sectio
 | `Done` | Finished. Dropped from the list when a scan of this run no longer shows the game at the version it installed (`dropUninstalledDone`, `:242`). |
 | `Failed(message, blocked, kind)` | An error; the message is shown. `blocked`: the same file will meet the same refusal; `kind`: `NotEnoughSpace` offers the Storage page. |
 
-`GameTask.steps` come from `jobSteps` (`TaskState.kt:229`): `CheckData`, `Download`, `CheckApp`, `Install`,
-`Finish`, only those the job runs. `stepText` (`:247`) turns the state into "Step 2 of 4: downloading"; the
+`GameTask.steps` come from `jobSteps` (`TaskState.kt:229`): `CheckData`, `Download`, `Unpack`, `CheckApp`,
+`Install`, `Finish`, only those the job runs (`Unpack` only for a release packed in an archive, rule 21).
+`stepText` (`:247`) turns the state into "Step 2 of 4: downloading"; the
 list is fixed when the plan is known (`prepareDownload`, `GameTaskManager.kt:1059-1075`, adjusted at
 `:933-937`).
 
@@ -507,7 +526,7 @@ Consequences:
 - `DownloadService` does not download; it holds a foreground notification, a partial wake lock (12 h cap,
   `DownloadService.kt:76`) and a Wi-Fi lock. It runs for every phase that `keepsServiceRunning` covers, so
   its notification (`download/WorkNotification.kt`) is worded to be true for all of them: the title is
-  "Working on a game" (`:33`) and the text names every `WorkPhase` (downloading, checking, installing; `workPhase`,
+  "Working on a game" (`:33`) and the text names every `WorkPhase` (downloading, checking, unpacking, installing; `workPhase`,
   `:24`, a `when` with no `else`: a new state does not compile until someone decides what the notification
   says for it). Whether the notification shows at all is unverified: `POST_NOTIFICATIONS` is never requested. Downloads run in the app scope and continue, unprotected, if
   the service cannot start.
@@ -579,7 +598,7 @@ Consequences:
 - A game's download folder contains only files of the entry its folder record names, their `.part` files,
   their `.validator` files and the record (`.questshelf-download.json`, `.tmp`). `deleteTree` on it is safe
   because `safeId` is one plain segment and `SafePaths.childOf` checks the canonical parent.
-- Pipeline order is fixed (section 2, step 9). Game data moved out of the download folder is no longer
+- Pipeline order is fixed (section 2, step 10). Game data moved out of the download folder is no longer
   there; a retry plans from what is in `Android/obb` and does not download it again.
 - A job is cancelled only before its point of no return; after it, deleting its download is refused and a
   stop waits for Android's answer (section 4). The install record is saved before the download folder is
@@ -865,7 +884,7 @@ still `toCheck` count as downloads.
 
 ### Game data of an update that did not finish (`update/PendingGameData.kt`)
 
-New-named game data is placed before the APK (step 9 of section 2) so a refused or closed prompt leaves a
+New-named game data is placed before the APK (step 10 of section 2) so a refused or closed prompt leaves a
 working game. Those files are written to the install record as `pending` (`PendingUpdate`: the catalog
 entry, its folder, the version installed at that moment, the files as placed with size and modified time;
 `placeObbs`, `GameTaskManager.kt:1488`), not as `placed`. When Android has accepted the APK (`adoptPending`, `:1396`) or, at the latest, when the job finishes (`saveInstallRecord`,

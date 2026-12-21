@@ -87,4 +87,38 @@ class TaskStateTest {
         assertNull(stepText(GameTask(game, TaskState.Paused(0, 1), steps)))
         assertNull(stepText(GameTask(game, TaskState.Downloading(0, 1, 0), emptyList())))
     }
+
+    @Test
+    fun aPackedReleaseRunsTheUnpackStepBetweenDownloadingAndCheckingTheApp() {
+        assertEquals(
+            listOf(JobStep.CheckData, JobStep.Download, JobStep.Unpack, JobStep.CheckApp, JobStep.Install, JobStep.Finish),
+            jobSteps(checksData = true, downloads = true, checksApp = true, unpacks = true),
+        )
+        // A library whose files are used exactly as listed never claims a step it does not run.
+        assertEquals(
+            listOf(JobStep.Download, JobStep.CheckApp, JobStep.Install, JobStep.Finish),
+            jobSteps(checksData = false, downloads = true, checksApp = true, unpacks = false),
+        )
+        val game = Game(id = "g", title = "G", packageName = "com.example.g")
+        val steps = jobSteps(checksData = true, downloads = true, checksApp = true, unpacks = true)
+        assertEquals("Step 3 of 6: unpacking", stepText(GameTask(game, TaskState.Unpacking(0, 10), steps)))
+        // A job that does not unpack says nothing about it, even if the state arrives by mistake.
+        assertNull(stepText(GameTask(game, TaskState.Unpacking(0, 10), jobSteps(false, true, true))))
+    }
+
+    /**
+     * Unpacking sits before the app is checked and before Android is asked for anything: what it has
+     * written is in the game's download folder, so a stop and a delete are both still possible, and the
+     * task is not ready to install (the app may not be written out yet).
+     */
+    @Test
+    fun unpackingIsAStepThatCanStillBePausedAndWhoseFilesCanStillBeDeleted() {
+        val state = TaskState.Unpacking(1, 2)
+        assertTrue(state.isBusy)
+        assertTrue("it works on files, which is what keeps the service running", state.keepsServiceRunning)
+        assertTrue(state.canStop)
+        assertFalse(state.stopsBeforeInstall)
+        assertNull(deleteRefusal(state, committed = false))
+        assertEquals(DeleteRefusal.Installing, deleteRefusal(state, committed = true))
+    }
 }

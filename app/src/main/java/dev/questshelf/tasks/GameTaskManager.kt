@@ -34,6 +34,10 @@ import dev.questshelf.update.installedByAnother
 import dev.questshelf.update.needsApkStep
 import dev.questshelf.update.normalizeSha256
 import dev.questshelf.update.planUpdate
+import dev.questshelf.unpack.ReleaseArchive
+import dev.questshelf.unpack.ReleaseContents
+import dev.questshelf.unpack.ReleaseFormatException
+import dev.questshelf.unpack.ReleaseUnpacker
 import dev.questshelf.update.resolveAbandoned
 import dev.questshelf.util.SafePaths
 import kotlinx.coroutines.CancellationException
@@ -46,6 +50,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -53,6 +58,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -161,6 +167,23 @@ class GameTaskManager(
     private val headersFor: (String) -> Map<String, String>,
     /** The files one of an entry's files really is. A source that splits a release answers with all its parts. Replaced in tests. */
     private val volumesOf: suspend (RemoteFile) -> List<RemoteFile> = { listOf(it) },
+    /**
+     * The password a release of this entry is packed with, or null when its listed files are used as
+     * they are (the library the entry came from answers, see `CatalogSource.releasePasswordOf`).
+     * Never shown, never part of a message. Replaced in tests by a plain "this entry is packed".
+     */
+    private val releasePassword: (Game) -> String? = { null },
+    /** What a release's archive holds, read from its own header. Replaced in tests. */
+    private val readContents: suspend (password: String, volumes: List<File>, packageName: String) -> ReleaseContents = { password, volumes, packageName ->
+        ReleaseArchive(password).read(volumes, packageName)
+    },
+    /** Writes the files a release holds, through [targetOf]. Replaced in tests. */
+    private val writeRelease: suspend (
+        password: String,
+        volumes: List<File>,
+        targetOf: (name: String) -> File?,
+        onProgress: (doneBytes: Long, totalBytes: Long) -> Unit,
+    ) -> Unit = { password, volumes, targetOf, onProgress -> ReleaseUnpacker(password).unpack(volumes, targetOf, onProgress) },
     private val notices: Notices,
     /** What QuestShelf installed and checked, per package. */
     private val installRecords: InstallRecordStore,
@@ -557,7 +580,7 @@ class GameTaskManager(
             is TaskState.HandingOver, TaskState.Installing, is TaskState.PlacingData, is TaskState.Finishing,
             TaskState.Done -> return
             is TaskState.Preparing, is TaskState.WaitingForDownload, is TaskState.Downloading, is TaskState.Verifying,
-            is TaskState.Checking, is TaskState.WaitingForInstall -> {
+            is TaskState.Unpacking, is TaskState.Checking, is TaskState.WaitingForInstall -> {
                 val running = jobs[game.id]
                 if (running != null) {
                     // It reached its point of no return meanwhile: the install is under way.
@@ -893,7 +916,9 @@ class GameTaskManager(
         val files = plan.download + plan.toCheck
         // Game data on the headset still to be checked is counted apart: it is downloaded only if
         // it changed, so counting it as "left to download" would make the total shrink on resume.
-        val sizesKnown = plan.download.all { it.size > 0 }
+        // A packed release's other parts are only known by asking the mirror, which a look at the disk
+        // does not do; saying "of 4 GB" from the one file the entry lists would be part of the truth.
+        val sizesKnown = plan.download.all { it.size > 0 } && releasePassword(game) == null
         val total = if (sizesKnown) plan.download.sumOf { it.size } else -1L
         val toCheck = plan.toCheck.sumOf { it.size.coerceAtLeast(0) }
         val entries = dir.list()?.toList().orEmpty()
@@ -926,6 +951,113 @@ class GameTaskManager(
         return volumesOf(archive).drop(1)
     }
 
+    /**
+     * The files the rest of the job works with: [game] as it is, or — for a release that arrives as one
+     * archive ([releasePassword] answers for it) — the same entry with the file lists it really has,
+     * once its app and game data are written out into the same download folder.
+     *
+     * The download folder, and not `Android/obb` or a folder of QuestShelf's own, because everything
+     * already decided about that folder then holds: it belongs to this exact catalog entry (rule 16, so
+     * unpacked files go stale with it), what reaches `Android/obb` still goes through
+     * `install/ObbInstaller.kt` and is recorded like any other placed file (rule 15), and the job's
+     * last step already deletes it, so no new delete rule is needed for the archive. Only [game] is
+     * ever handed to `DownloadFolderRecord.recordFor`: a folder is claimed for the catalog entry, not
+     * for the files that came out of it.
+     *
+     * Two answers end the job before a byte is written, both `blocked` or of a kind the screen can
+     * answer: a release whose shape QuestShelf does not handle (the same release meets the same answer
+     * again, and the message says nothing was changed), and not enough room for what it would write
+     * (the archive it already downloaded stays, so freeing space does not mean fetching the game again).
+     *
+     * Throws [ReleaseFormatException] for an archive that will not open or is damaged: that is a failure
+     * to read, not a release that is refused, and pressing Try again is a sensible answer to it.
+     */
+    private suspend fun unpackRelease(game: Game, dir: File, parts: List<RemoteFile>): Game {
+        val password = releasePassword(game) ?: return game
+        val archive = game.apks.firstOrNull()
+            ?: throw JobFailedException(
+                TaskState.Failed(
+                    "The catalog entry for ${game.title} names no archive to unpack, so nothing was installed. " +
+                        "Check the entry, then press Try again.",
+                    blocked = true,
+                ),
+            )
+        val volumes = parts.map { fileIn(dir, it) }
+        setState(game, TaskState.Unpacking(0, -1))
+        val contents = when (val read = withContext(Dispatchers.IO) { readContents(password, volumes, game.packageName) }) {
+            is ReleaseContents.Refused -> throw JobFailedException(TaskState.Failed(read.reason, blocked = true))
+            is ReleaseContents.Planned -> read
+        }
+        val layout = contents.layout
+        val apkName = layout.apk?.substringAfterLast('/')
+        if (layout.apk != null && apkName.isNullOrBlank()) {
+            throw JobFailedException(refusal("${game.title}'s release names its app in a way QuestShelf cannot write. Nothing was changed."))
+        }
+        val targets = LinkedHashMap<String, File>()
+        val names = mutableSetOf<String>()
+        val partNames = parts.mapTo(mutableSetOf()) { it.fileName.lowercase() }
+        // The archive's own entry name to the place it is written: the catalog's rules for a file name
+        // are the job's rules here, because these names come out of a file nobody checked before now.
+        // [exact] is true for game data: a game looks its own data up by name, so a name QuestShelf
+        // would have to clean up is a release it must not install rather than one it installs with a
+        // file renamed. An APK's own name is not read by anything after the install, so it may be cleaned.
+        fun claim(entryName: String, name: String, exact: Boolean) {
+            val size = contents.sizes[entryName]?.coerceAtLeast(0L) ?: 0L
+            val file = RemoteFile(url = archive.url, name = name, size = size)
+            val problem = when {
+                !SafePaths.isSingleSegment(name) -> "it keeps a file in a place QuestShelf cannot write ($name)"
+                exact && file.fileName != name -> "it keeps its game data under a name QuestShelf cannot use ($name)"
+                file.fileName.lowercase() in partNames -> "it holds a file with the same name as one of its own archive parts ($name)"
+                !names.add(file.fileName.lowercase()) -> "it has two files with the same name ($name)"
+                else -> null
+            }
+            if (problem != null) throw JobFailedException(refusal("${game.title}'s release cannot be unpacked because $problem. Nothing was changed."))
+            targets[entryName] = fileIn(dir, file)
+        }
+        apkName?.let { claim(layout.apk!!, it, exact = false) }
+        layout.obb.forEach { (entryName, name) -> claim(entryName, name, exact = true) }
+
+        val free = withContext(Dispatchers.IO) { dir.usableSpace }
+        if (contents.outputBytes > 0 && free < contents.outputBytes) {
+            throw JobFailedException(
+                TaskState.Failed(notEnoughSpaceToUnpackText(game.title, contents.outputBytes, free), kind = FailureKind.NotEnoughSpace),
+            )
+        }
+
+        // What an earlier run of this job already wrote whole is left alone: the folder holds this
+        // exact entry's archive, so the same archive gives the same file. Its bytes count towards the
+        // bar from the moment the archive is read past them, which is why the bar can step rather
+        // than climb.
+        val throttle = Throttle()
+        // The job, not a scope: a progress report is the one place this read can notice a stop, and the
+        // read itself is a blocking loop that a cancelled scope does not interrupt on its own.
+        val job = currentCoroutineContext().job
+        var already = 0L
+        withContext(Dispatchers.IO) {
+            writeRelease(password, volumes, { name ->
+                val target = targets[name] ?: return@writeRelease null
+                val size = contents.sizes[name] ?: -1L
+                if (target.isFile && size >= 0 && target.length() == size) {
+                    already += size
+                    return@writeRelease null
+                }
+                target
+            }) { done, total ->
+                // A stop takes effect between files, never in the middle of one: what is written is
+                // whole, and the archive's temporary file is removed on the way out.
+                job.ensureActive()
+                if (throttle.ready(force = false)) setState(game, TaskState.Unpacking(already + done, total))
+            }
+        }
+
+        val apk = apkName?.let { name -> RemoteFile(url = archive.url, name = name, size = contents.sizes[layout.apk] ?: 0L) }
+        val data = layout.obb.map { (entryName, name) -> RemoteFile(url = archive.url, name = name, size = contents.sizes[entryName] ?: 0L) }
+        return game.copy(apks = listOfNotNull(apk), obbs = data)
+    }
+
+    /** A release QuestShelf will not unpack: the same entry meets the same answer again. */
+    private fun refusal(reason: String) = TaskState.Failed(reason, blocked = true)
+
     private suspend fun runPipeline(game: Game, gate: JobGate) {
         if (game.apks.isEmpty() && game.obbs.isEmpty()) throw IOException(NO_FILES)
         val dir = dirFor(game)
@@ -948,14 +1080,19 @@ class GameTaskManager(
         // goes on to its install while another game downloads.
         if (prepared.toFetch.isNotEmpty()) withDownloadSlot(game) { downloadAll(game, dir, prepared) }
 
+        // A release that arrives as one archive: its app and its game data are written out of it now,
+        // and the rest of the job works with those files. For every other entry this is [game] as it is.
+        val contents = unpackRelease(game, dir, prepared.files)
+
         // Skip the APK step if this exact version is already installed (a retry after the
         // data copy failed, for example). What is installed now is what the rest of the job rests
         // on: if it changes before the install, the job stops (installAll).
         val decidedOn = installedKnowledge(game.packageName).now
-        val needsApk = needsApkStep(game, decidedOn.versionCode)
+        // A release whose install list installs game data only has no app to hand to Android.
+        val needsApk = contents.apks.isNotEmpty() && needsApkStep(contents, decidedOn.versionCode)
         stepsOf[game.id]?.let { steps ->
             if ((JobStep.CheckApp in steps) != needsApk) {
-                stepsOf[game.id] = jobSteps(JobStep.CheckData in steps, JobStep.Download in steps, needsApk)
+                stepsOf[game.id] = jobSteps(JobStep.CheckData in steps, JobStep.Download in steps, needsApk, JobStep.Unpack in steps)
             }
         }
 
@@ -965,8 +1102,8 @@ class GameTaskManager(
             setState(game, TaskState.Checking(0, -1, CheckKind.App))
             val verdict = runInterruptible(Dispatchers.IO) {
                 checkDownloadedApk(
-                    game,
-                    packageFacts.readApk(fileIn(dir, game.apks.first())),
+                    contents,
+                    packageFacts.readApk(fileIn(dir, contents.apks.first())),
                     packageFacts.installed(game.packageName),
                 )
             }
@@ -983,7 +1120,7 @@ class GameTaskManager(
         withInstallLock(game) {
             // Waiting for another game's install may have taken long: check again before handing over.
             if (needsApk && waitsForTheUser(game)) return@withInstallLock
-            installAll(game, dir, decidedOn, needsApk, apkVersion, prepared.checked, gate)
+            installAll(game, contents, dir, decidedOn, needsApk, apkVersion, prepared.checked, gate)
         }
     }
 
@@ -1079,10 +1216,13 @@ class GameTaskManager(
         }
         var plan = planned.plan
         val needsApk = needsApkStep(game, installed)
+        // A packed release runs the unpack step whatever else it does; nothing else claims it.
+        val unpacks = releasePassword(game) != null
         stepsOf[game.id] = jobSteps(
             checksData = plan.toCheck.isNotEmpty(),
             downloads = plan.download.any { !isComplete(dir, it) },
             checksApp = needsApk,
+            unpacks = unpacks,
         )
         var checked = emptyList<RecordedFile>()
         if (plan.toCheck.isNotEmpty()) {
@@ -1095,7 +1235,12 @@ class GameTaskManager(
         val files = plan.download + extraPartsOf(game) + plan.toCheck
         val toFetch = files.filterNot { isComplete(dir, it) }
         if (toFetch.isNotEmpty() && stepsOf[game.id]?.contains(JobStep.Download) == false) {
-            stepsOf[game.id] = jobSteps(checksData = JobStep.CheckData in stepsOf[game.id].orEmpty(), downloads = true, checksApp = needsApk)
+            stepsOf[game.id] = jobSteps(
+                checksData = JobStep.CheckData in stepsOf[game.id].orEmpty(),
+                downloads = true,
+                checksApp = needsApk,
+                unpacks = unpacks,
+            )
         }
         val sizesKnown = files.all { it.size > 0 }
         val prepared = Prepared(plan, files, toFetch, if (sizesKnown) files.sumOf { it.size } else -1L, checked)
@@ -1308,6 +1453,7 @@ class GameTaskManager(
      */
     private suspend fun installAll(
         game: Game,
+        contents: Game,
         dir: File,
         decidedOn: InstalledNow,
         needsApk: Boolean,
@@ -1325,7 +1471,7 @@ class GameTaskManager(
         cleanUpPending(game.packageName, exceptTask = game.id, scan = false, title = null) { item ->
             item.entry == DownloadFolderRecord.recordFor(game)
         }
-        val planned = planNow(game, checked, installsApk = needsApk)
+        val planned = planNow(contents, checked, installsApk = needsApk)
         if (planned.installed.now != decidedOn) {
             setState(game, TaskState.Failed(installedNotAsDecidedText(game.title, decidedOn, planned.installed.now)))
             return
@@ -1353,7 +1499,7 @@ class GameTaskManager(
             placeObbs(game, dir, plan.placeBeforeApk, placed, pendingSince = installedBefore)
         }
         if (needsApk) {
-            val apks = game.apks.map { fileIn(dir, it) }
+            val apks = contents.apks.map { fileIn(dir, it) }
             setState(game, TaskState.HandingOver(0, withContext(Dispatchers.IO) { apks.sumOf { it.length() } }))
             val throttle = Throttle()
             val progress = object : InstallProgress {
@@ -1408,7 +1554,7 @@ class GameTaskManager(
             if (needsApk) adoptPending(game, newVersion)
             val rest = if (newNamesFirst) plan.placeAfterApk else plan.placeBeforeApk + plan.placeAfterApk
             if (rest.isNotEmpty()) placeObbs(game, dir, rest, placed)
-            finish(game, dir, needsApk, newVersion, plan.superfluous, placed)
+            finish(game, contents, dir, needsApk, newVersion, plan.superfluous, placed)
         }
     }
 
@@ -1439,10 +1585,12 @@ class GameTaskManager(
     /**
      * Saves the install record, removes old game data, deletes the download, waits for Android's
      * list, then Done. [expected] is the version the APK installs (null if there was no APK step, or
-     * it is not known).
+     * it is not known). [contents] is the entry as the job works with it (see [unpackRelease]): its
+     * game-data names are the ones now in place, while the record stays keyed to [game]'s entry.
      */
     private suspend fun finish(
         game: Game,
+        contents: Game,
         dir: File,
         needsApk: Boolean,
         expected: Long?,
@@ -1454,7 +1602,7 @@ class GameTaskManager(
         // was installed and placed. Without an APK step QuestShelf installed nothing now, so the
         // version it says it installed stays as it was.
         val versionNow = if (needsApk) expected ?: installedKnowledge(game.packageName).version else null
-        saveInstallRecord(game, placed, versionNow)
+        saveInstallRecord(game, contents, placed, versionNow)
         val notRemoved = removeSuperfluous(game.packageName, superfluous)
         val removed = superfluous.filterNot { name -> notRemoved.any { it.equals(name, ignoreCase = true) } }
         if (removed.isNotEmpty()) {
@@ -1740,7 +1888,7 @@ class GameTaskManager(
      * Files placed for this entry while its update was unfinished ([PendingUpdate]) are now the
      * installed version's: they count as placed, and the pending entry is closed.
      */
-    private suspend fun saveInstallRecord(game: Game, placedNow: List<RemoteFile>, versionCode: Long?) {
+    private suspend fun saveInstallRecord(game: Game, contents: Game, placedNow: List<RemoteFile>, versionCode: Long?) {
         val disk = withContext(Dispatchers.IO) { obbInstaller.listFiles(game.packageName) }.associateBy { it.name.lowercase() }
         val entry = DownloadFolderRecord.recordFor(game)
         saveRecord(game) { previous ->
@@ -1748,7 +1896,7 @@ class GameTaskManager(
             val placedNames = (placedNow.map { it.fileName } + previous.placed.map { it.name } + finished.flatMap { it.files }.map { it.name })
                 .map { it.lowercase() }
                 .toSet()
-            val listed = game.obbs.associateBy { it.fileName.lowercase() }
+            val listed = contents.obbs.associateBy { it.fileName.lowercase() }
             val known = (previous.placed + previous.checked + finished.flatMap { it.files }).groupBy { it.name.lowercase() }
             fun knownSha(file: dev.questshelf.update.DiskFile): String? = known[file.name.lowercase()].orEmpty()
                 .firstOrNull { it.sha256 != null && it.size == file.size && (it.modifiedAt == 0L || it.modifiedAt == file.modifiedAt) }
