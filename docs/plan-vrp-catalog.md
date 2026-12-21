@@ -788,12 +788,18 @@ the project as well. `scripts/verify.ps1` now builds the release APK as well and
 produced; on a machine or worktree without the key it comes out `UNSIGNED`, which is reported and not
 failed, because such a checkout can still build, test and lint everything.
 
-**Not verified: the release APK has never run on a headset.** That matters more than it sounds — R8
-problems appear at runtime, and the unit tests run unshrunk code. The smoke test that covers the most in
-thirty seconds is the mirror list load, because it leans on OkHttp, TLS, HTTP/2, the key, 7z decoding and
-serialization at once. Note also that a debug-signed and a release-signed copy cannot replace one
-another: the first release install needs an uninstall, which clears QuestShelf's records and any download
-in progress.
+**That gap is closed (2026-12-21).** R8 problems appear at runtime and the unit tests run unshrunk code,
+so the smoke test picked was the mirror list load - the one press that leans on OkHttp, TLS, HTTP/2, the
+key, 7z decoding and the catalog cache at the same time. `QuestShelf-0.1.0.apk` (versionCode 1) replaced
+the debug build on the owner's Quest 3, the mirror was switched on and the whole list came back: the
+`okhttp3.internal.platform.**` keep rule holds under the shrink, and so does the rest of it.
+
+Two facts for whoever does this again. A debug-signed and a release-signed copy cannot replace one
+another, so the first release install needs an uninstall - which was free that evening only because a
+successful job had already deleted its download folder; it still costs the settings, the catalog cache,
+the cover pictures and the install records. And a release build is **not debuggable**: `run-as
+dev.questshelf` refuses, so what it does on a device is read off the screen or from `dumpsys package`,
+never from its private files.
 
 ## 18. The first big release, and the name rule it broke (2026-12-21)
 

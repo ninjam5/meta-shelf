@@ -1,6 +1,11 @@
 # Headset testing checklist
 
-**Almost nothing in this checklist has been done yet.** The only things observed on a device are these,
+**Almost nothing in this checklist has been done yet - except the mirror checks A9, A9a and A9b**, which
+were done on the owner's Quest 3 on 2026-12-21, along with a release-signed build doing its first mirror
+load. Those three sections carry the measured answers (what the mirror costs, what a 6.5 GB release
+costs, what the covers cost); the rest of this file is still unwalked. One thing a device will not tell
+you about a **release** build: `run-as` refuses it (not debuggable) and the app keeps no logs, so read it
+off the screen or from `dumpsys package`. The only other things observed on a device are these,
 read over `adb` from the owner's Quest 3 (Android 14, SDK 34) on the build of commit `02dc1cb`: QuestShelf
 (`dev.questshelf`, installed with `adb install -r`) was started by the owner and its process was running;
 Android's package manager shows two of the demo catalog's apps, `org.fossify.clock` 1.6.0 (versionCode 10)

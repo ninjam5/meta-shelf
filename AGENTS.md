@@ -417,7 +417,11 @@ calls only feed the progress text.
   volumes) whose 601 game-data files (7.3 GiB) were unpacked and placed in `Android/obb` **under their
   own names, brackets and accents included** - then installed and run. The system install prompt
   appeared and the owner accepted it. A refused release left its download folder in place; a successful
-  job deleted it (`FinishStep.CleaningUp`). What the big one cost: **~40 minutes for 7.9 GB out
+  job deleted it (`FinishStep.CleaningUp`). The **signed release build** (0.1.0, versionCode 1, R8
+  shrunk) then replaced the debug build on the same headset and the owner turned the mirror on and
+  fetched the whole list, so the shrink keeps OkHttp's platform integration and HTTP/2 working. Note for
+  the next person at a device: a release build is not debuggable, so `run-as` cannot read its private
+  files - what it did there is read off the screen or from `dumpsys package`. What the big one cost: **~40 minutes for 7.9 GB out
   (~3.3 MB/s)**, with **one thread at 103% of one core while 473% of the device sat idle**, and peak
   memory **168 MB** against this device's 256 MB growth limit (steady 141 MB - the unpack streams, so
   archive size does not move it). `docs/plan-vrp-catalog.md` section 18.

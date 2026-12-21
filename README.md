@@ -101,13 +101,17 @@ safe**: if the key is lost, every installed copy has to be uninstalled and reins
 will not let a differently-signed app replace it. On a machine without the key the build still works and
 the APK comes out unsigned (the check says so).
 
-Then send `appuild\outputspkeleasepp-release.apk` — chat, Drive, a link — and the other
+Then send `app\build\outputs\apk\release\app-release.apk` — chat, Drive, a link — and the other
 person does this on their headset, with no PC:
 
 1. Settings, System: turn on **Unknown sources** (the headset needs Developer Mode, which is free).
 2. Open the file in the headset's Browser. It downloads and offers Install.
 3. In QuestShelf's Settings, turn on **Rookie mirror**. Nothing to type: the mirror's address, key and
    archive password are built-in defaults.
+
+The first build handed out, 0.1.0 (`versionCode` 1), was run on a Quest 3 before it went to anybody. A
+newer build you send later needs a higher `versionCode` in `app\build.gradle.kts`, or Android will
+refuse to update a copy that is already installed.
 
 Two things worth telling them: the first library load takes around half a minute and writes about 65 MB
 of cover pictures into the app's cache; and archive mode is the one feature that needs a PC, so that
