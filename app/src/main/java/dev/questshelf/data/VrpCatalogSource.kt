@@ -14,7 +14,7 @@ import java.io.File
  *
  * This is not a JSON fetch. The mirror publishes its list only inside `meta.7z` — a
  * password-protected, solid LZMA2 archive with an encrypted header, about 64 MB — and the list is one
- * entry inside it (`VRP-GameList.txt`, [VrpList] reads what comes out). The header is encrypted and
+ * entry inside it (either name [LIST_NAMES] accepts; [VrpList] reads what comes out). The header is encrypted and
  * 7z keeps it at the end, so the bytes have to be somewhere seekable before anything can be read:
  * they are written to a scratch file, the entry is taken out, and the scratch file is deleted on the
  * way out whatever happens. Nothing here buffers a whole archive in memory (measured at about 93 MB
@@ -128,15 +128,30 @@ class VrpCatalogSource(
      * rule 9 forbids for a secret. A cancelled job is passed straight back.
      */
     private fun readListEntry(archive: File): String {
-        try {
-            SevenZFile(archive, password.toCharArray()).use { file ->
-                var entry = file.nextEntry
-                while (entry != null) {
-                    if (!entry.isDirectory && entry.name.endsWith(LIST_NAME)) return readAll(file)
-                    entry = file.nextEntry
-                }
+        // Two opens, like unpack/ReleaseArchive.kt: the first reads only the header to learn which
+        // entry is the list, the second walks to that entry and reads it. A header read is cheap and
+        // choosing before reading means an archive that offers nothing fails before any bytes move.
+        val wanted = open(archive) { file -> listEntryName(file.entries.filterNot { it.isDirectory }.map { it.name }) }
+            ?: throw CatalogFormatException(
+                "The mirror's archive did not contain its list (${LIST_NAMES.joinToString(" or ")}).",
+            )
+        return open(archive) { file ->
+            var entry = file.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory && entry.name == wanted) return@open readAll(file)
+                entry = file.nextEntry
             }
+            throw CatalogFormatException("The mirror's archive lost its list ($wanted) while reading it.")
+        }
+    }
+
+    /** Opens [archive] with the password and runs [block], turning a library failure into the user's words. */
+    private inline fun <R> open(archive: File, block: (SevenZFile) -> R): R =
+        try {
+            SevenZFile(archive, password.toCharArray()).use(block)
         } catch (e: CancellationException) {
+            throw e
+        } catch (e: CatalogFormatException) {
             throw e
         } catch (e: Exception) {
             throw CatalogFormatException(
@@ -144,9 +159,19 @@ class VrpCatalogSource(
                 e,
             )
         }
-        throw CatalogFormatException("The mirror's archive did not contain its list ($LIST_NAME).")
-    }
 
+    /**
+     * Which of [names] is the list, or null when none of them is. The match is on the **last path
+     * segment** and must equal one of [LIST_NAMES]: the archive also carries `.meta/thumbnails/…jpg`
+     * and `.meta/upload.config`, and `endsWith` would let a `GameList.txt.bak` or some future
+     * `notes/GameList.old` be taken for the library. A nested entry whose name is exactly right is
+     * accepted (the mirror has moved things before, and a wrapper folder must not break a load).
+     */
+    internal fun listEntryName(names: List<String>): String? =
+        LIST_NAMES.firstNotNullOfOrNull { wanted -> names.firstOrNull { it.segmentName() == wanted } }
+
+    /** The last `/`-or-`\` separated part of an archive entry name. */
+    private fun String.segmentName(): String = this.substringAfterLast('/').substringAfterLast('/').substringAfterLast('\\')
     /** The rest of the current entry. The list is a few hundred KB, so holding it is reasonable. */
     private fun readAll(file: SevenZFile): String {
         val out = ByteArrayOutputStream()
@@ -174,6 +199,15 @@ class VrpCatalogSource(
 
         /** The entry inside it. The mirror keeps the list at the top level under this exact name. */
         const val LIST_NAME = "VRP-GameList.txt"
+
+        /**
+         * Every name the mirror has used for that entry. It renamed the file once — the older
+         * `VRP-GameList.txt`, plain `GameList.txt` today (measured on the live archive 2026-12-21:
+         * 3,085 rows, and exactly one entry named either) — and a load that knew only the first one
+         * would report a list that is plainly there as missing. Listed in preference order: today's
+         * spelling first, so an archive that somehow carried both would be read as the mirror reads it.
+         */
+        val LIST_NAMES = listOf("GameList.txt", LIST_NAME)
 
         private const val COPY_BUFFER = 64 * 1024
     }

@@ -11,6 +11,7 @@ import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -56,6 +57,67 @@ class VrpCatalogSourceTest {
 
     private fun load(password: String = "testpass", base: String = server.url("/").toString()) =
         runBlocking { source(password, base).load() }
+
+    /** One row, in the mirror's own nine columns, for an archive written below. */
+    private val listBody =
+        "Game Name;Release Name;Package Name;Version Code;Last Updated;Size (MB);Downloads;Rating;Rating Count\r\n" +
+            "One Game;One Game v1+1 -VRP;com.example.one;1;2026-01-01 00:00 UTC;10;0;0;0\r\n"
+
+    /**
+     * A plain (unencrypted, single-part) 7z holding [entries]. Fine for a question about entry names —
+     * which is what this is; questions about split, solid or CRC behaviour use the real fixtures.
+     */
+    private fun listArchive(entries: List<Pair<String, String>>): ByteArray {
+        // 1.21's writer takes a File, not a stream, so the archive is written where the source is
+        // allowed to keep scratch and read back.
+        val temp = java.io.File.createTempFile("vrp-list-", ".7z", scratch)
+        org.apache.commons.compress.archivers.sevenz.SevenZOutputFile(temp).use { archive ->
+            for (item in entries) {
+                val body = item.second.toByteArray()
+                val entry = org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry()
+                entry.name = item.first
+                entry.size = body.size.toLong()
+                archive.putArchiveEntry(entry)
+                archive.write(body)
+                archive.closeArchiveEntry()
+            }
+        }
+        return temp.readBytes().also { temp.delete() }
+    }
+
+    @Test
+    fun `the list entry is matched on its whole name, not a suffix`() {
+        val mirrorSource = source()
+        assertEquals("GameList.txt", mirrorSource.listEntryName(listOf(".meta/thumbnails/a.jpg", "GameList.txt")))
+        assertEquals("VRP-GameList.txt", mirrorSource.listEntryName(listOf("VRP-GameList.txt", "notes/x.txt")))
+        // The live archive also carries .meta/thumbnails and .meta/upload.config: none of that is a list,
+        // and a suffix match would take a renamed or extended look-alike for one.
+        assertNull(mirrorSource.listEntryName(listOf(".meta/GameList.txt.bak", "notes/GameList.old", ".meta/upload.config")))
+        assertNull(mirrorSource.listEntryName(emptyList()))
+        // Both spellings in one archive: today's wins, so the read matches what the mirror publishes.
+        assertEquals("GameList.txt", mirrorSource.listEntryName(listOf("VRP-GameList.txt", "GameList.txt")))
+    }
+
+    @Test
+    fun `the list is read from the name the mirror uses today`() {
+        // Written as the current archive is: the list at the top level under plain `GameList.txt`, with
+        // a .meta tree beside it. A load that knew only the older name called this an empty mirror.
+        server.enqueue(MockResponse().setBody(Buffer().write(listArchive(listOf(
+            ".meta/thumbnails/com.example.one.jpg" to "not really a jpeg",
+            "GameList.txt" to listBody,
+        )))))
+        val catalog = load()
+        assertEquals(1, catalog.games.size)
+        assertEquals("com.example.one", catalog.games[0].packageName)
+    }
+
+    @Test
+    fun `an archive whose only look-alike is renamed says the list is missing`() {
+        server.enqueue(MockResponse().setBody(Buffer().write(listArchive(listOf(".meta/GameList.txt.bak" to listBody)))))
+        val failure = runCatching { load() }.exceptionOrNull()
+        assertTrue(failure is CatalogFormatException)
+        assertTrue(failure!!.message!!, failure.message!!.contains("GameList.txt"))
+    }
 
     @Test
     fun readsTheListOfReleasesOutOfAProtectedArchive() {
