@@ -598,7 +598,13 @@ is the one the job already does for every source.
   own rules, not to a real sheet; if a real one uses something outside it, the release is refused today.
 - How many releases carry `install.txt`, `Android/data` save data, or a nested `.7z` — all three are
   refused whole today. Sampling needs about 2 MB per release (the table of contents is at the end of a
-  `7z`, and the mirror answers `Range`), not the whole game.
+  `7z`, and the mirror answers `Range`), not the whole game. The tool for that is
+  `scripts/vrp-toc.java`: it reads one release's contents list over HTTP range requests and prints
+  entry names, sizes, the uncompressed total, and whether a sheet / save data / nested archive is
+  there. It re-implements the mirror's address rule and identity (as `data/VrpMirror.kt` does) and is
+  verified offline against both `7z` fixtures, over files and over a range-answering local server —
+  which produced the same entry list both ways. What it has never done is reach the mirror: from this
+  PC the mirror answers 403, so the survey still has not run.
 - Whether the headset's own HTTP client passes the Cloudflare rule (`rclone/v1.70` is what this PC uses).
 - What unpacking costs on a Quest: time, and the heap a solid LZMA2 + AES decode needs at the mirror's
   dictionary size. Measured on a PC JVM only (`docs/HEADSET-TESTING.md` A10).
@@ -608,6 +614,13 @@ is the one the job already does for every source.
 - `Game.apks` means "the APK set to hand to Android". Split archive parts are a separate download list
   (`extraPartsOf`); merging them into `apks` hands the installer three files.
 - OkHttp reports **no body length for a `HEAD`** — read `Content-Length`.
+- The mirror's two 403s mean different things: a body of `Invalid API key` is the key, while
+  Cloudflare's `Sorry, you have been blocked` page is the device or the request rate and the key is
+  fine. The same status, opposite advice — `data/VrpCatalogSource.kt` `answerProblem` hedges for both.
+- A second `SevenZFile` over the *same* seekable channel does not rewind it: the header walk leaves the
+  position part way through and the next reader fails with `Bad 7z signature`. `ReleaseArchive.open`
+  builds a fresh `VolumeChannel` per open, which is why the app never sees this; a throwaway tool that
+  reused one did.
 - The `7z` class this project compiles against has **no `builder()`** (constructor only) and its CRC
   accessor is **signed**, so compare masked to 32 bits.
 - Android's platform jar carries a partial `org.apache.commons.compress`; a missing dependency shows up
