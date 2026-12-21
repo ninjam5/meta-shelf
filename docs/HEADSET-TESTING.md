@@ -180,11 +180,17 @@ carry and what the app shows.
   Cloudflare address, our request acknowledged) and nothing comes back; no scratch file is ever
   created, so the 64 MB never starts. Memory sat at about 40 MB the whole time (device growth limit
   256 MB, `heapsize` 512 MB), so the decode question below never got exercised.
-- **Not known yet:** whether the mirror will answer this client at all (see `docs/plan-vrp-catalog.md`
-  section 14 for what has been ruled out: not the address, not the password, not the key, not the
-  address the PC shares with the headset), how long a list load takes on a Quest, and the memory a
-  decode needs — measured on a PC JVM only so far. A9's download and A10's unpack have still never run
-  on a device, because nothing has ever been downloaded.
+- **Known now, and it decides what to look for on the device:** the mirror answers or refuses according
+  to whether the client offers **HTTP/2**. From this PC in the same minute: rclone (h2) and OkHttp 4.12
+  with QuestShelf's own headers (`h2`) both got the archive, while HTTP/1.1 requests were refused with
+  Cloudflare's page. Address, password and key were each checked against the user's installed client and
+  are right. So the device question is narrow: **does OkHttp on Quest 3 offer `h2`?** If it does, the
+  list should simply load; if it refuses with 403 again, ALPN is the suspect and the options are in
+  `docs/plan-vrp-catalog.md` section 14 (a Conscrypt dependency, or the mirror's operator allowing
+  HTTP/1.1) — the owner's call, not a guess.
+- **Still unknown:** how long a list load takes on a Quest and the memory a decode needs (a PC JVM only
+  so far — about 93-101 MB there, against a 256 MB limit here). A9's download and A10's unpack have
+  still never run on a device, because nothing has ever been downloaded.
 - **Code:** `data/VrpMirror.kt`, `data/VrpCatalogSource.kt`, `data/VrpList.kt`,
   `data/CatalogRepository.kt` (`sourceFor`), `ui/SettingsScreen.kt` (`VrpMirrorCard`).
 

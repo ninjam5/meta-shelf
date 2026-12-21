@@ -611,9 +611,19 @@ is the one the job already does for every source.
   the `baseUri` in the user's own `public.json`), **not the password** (same file), **not the key** (the
   only 64-hex string in the installed `AndroidSideloader.exe` is the one `data/VrpMirror.kt` sends), and
   **not the IP** (Rookie fetched `meta.7z` successfully from this machine while our requests were
-  refused). What is left: the request burst (see the trap below) or the client itself. The test that
-  separates them: after 20+ minutes of silence, one request — if `curl` is refused in the same minute
-  that `rclone.exe` succeeds, it is the client, not the network, and the answer is with the mirror.
+  refused). **Solved a few minutes later, and it is the client: HTTP/2.** In the same minute, from the
+  same address with the same key — rclone (Go, negotiates h2) returned `66924884` bytes, and
+  `scripts/vrp-probe-okhttp.java`, which is OkHttp 4.12 with the app's own headers and defaults, returned
+  `206 protocol=h2`; while `curl` on HTTP/1.1 and `java.net.http` pinned to HTTP/1.1 were both refused
+  with the Cloudflare page. The only thing that changed between refused and served was whether `h2` was
+  offered in ALPN. `scripts/vrp-probe-jvm.java` (HTTP/1.1, refused) and its HTTP/2 variant (206) are the
+  pair that proves it.
+- **The one thing still unknown, and it is a device question:** whether OkHttp on Quest 3 offers `h2`.
+  Android has had ALPN since API 24, so it probably does — and if it does, the app already works and the
+  headset's refusal was the HTTP/1.1 fallback or something beside it. If the device turns out to offer
+  only HTTP/1.1 the ways forward are: a Conscrypt dependency (a new dependency, so the owner's call —
+  rule 6), asking the mirror's operator to allow HTTP/1.1 too, or leaving the refusal message as the
+  answer. Nobody should guess which: one load on a headset says which world we are in.
 - What unpacking costs on a Quest: time, and the heap a solid LZMA2 + AES decode needs at the mirror's
   dictionary size. Measured on a PC JVM only (`docs/HEADSET-TESTING.md` A10).
 
@@ -628,9 +638,16 @@ is the one the job already does for every source.
   does this (`WAITS="60 180 600 1800"`). The app is already polite (nothing retries a list load by
   itself), and should stay that way.
 - **Rookie is not a plain HTTP client.** It drives `rclone` (v1.72.1 for 3.4, 1.76.0 for the 3.5 beta)
-  with a generated config and the `:http:` backend, and passes the key in the environment rather than
-  on the command line — so "what Rookie sends" is not a request OkHttp can imitate header for header,
-  and a Go TLS fingerprint is a real difference if the mirror's guard ever turns out to look at that.
+  with the `:http:` backend, and `MainForm.PublicMirrorExtraArgs` in the client's own source is exactly
+  `--tpslimit 1.0 --tpslimit-burst 3 --header "X-API-Key: <key>"` — one transfer per second, and **no
+  User-Agent of its own**: rclone's default is what the mirror sees. The key is embedded at build time
+  as `API_KEY` metadata (`3.4`'s release note is literally "Feat: Add api key header support"), so
+  reading it out of the installed `.exe` is legitimate — it is the only 64-hex string in there.
+- **The mirror's guard looks at the negotiation, not the identity: no `h2`, no answer.** Before this was
+  known, the same request was refused for an hour and the natural conclusion was a rate penalty; the
+  cost of that was an hour of waiting and a pacing theory that was only half right. Ask "which protocol
+  did I offer?" before "am I being rate limited?" — and print the protocol in any probe (`scripts/`
+  has two that do).
 - The mirror's two 403s mean different things: a body of `Invalid API key` is the key, while
   Cloudflare's `Sorry, you have been blocked` page is the device or the request rate and the key is
   fine. The same status, opposite advice — `data/VrpCatalogSource.kt` `answerProblem` hedges for both.
