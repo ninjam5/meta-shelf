@@ -822,5 +822,24 @@ it, which is how switching to the release-signed build in the middle of a big do
 download. And the list's `Size (MB)` column is again not the download size: that row says 8360 while the
 archive on the mirror is 6.96 GB.
 
-Still unmeasured, because the retry has not run yet: how long ~6.5 GB of solid LZMA2 takes to decode on
-a Quest 3, and what its peak heap is. Those are the numbers section 10 asked for.
+### What the big unpack cost, measured the same evening
+
+The retry went through: 601 game-data files (7.3 GiB) were placed in `Android/obb`, the app installed at
+19:33, and the game ran.
+
+| Measured on Quest 3 | Value |
+| --- | --- |
+| Unpack of 7.9 GB out | 18:48 to 19:28 - **~40 min, ~3.3 MB/s** |
+| CPU | `top -H`: **one thread at 103% of one core, 473% of the device idle** |
+| Peak memory | **168 MB** TOTAL PSS (steady 141 MB while writing), against a 256 MB growth limit |
+| Memory against archive size | none - the unpack streams, so 6.5 GB and 100 MB cost the same |
+| After success | `finish` deletes the download folder (`FinishStep.CleaningUp`), so an update re-downloads |
+
+Section 10's question is answered: **memory is a non-issue, and the wall is single-threaded decoding.**
+`org.tukaani.xz` cannot decode a solid LZMA2 stream in parallel even though 7-Zip writes one as several
+interleaved thread streams; 7-Zip's own decoder can. So the only real lever on those 40 minutes is a
+native decoder over JNI - a dependency, native libraries per ABI and a licence mix, which is rule 6 and
+therefore the owner's call, not a tuning. Nothing inside the current library is worth changing: the copy
+buffer is already 64 KB, the UI thread sits at 0% while it runs, the wake lock and the foreground service
+cover the whole job rather than only the download, and `ObbInstaller` renames where it can - so those
+7.9 GB are written once, not twice.

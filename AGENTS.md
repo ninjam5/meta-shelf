@@ -33,14 +33,13 @@ doing (task phases, measured bars, an activity indicator on every page) and has 
   (`data/CatalogSource.kt:17`) is the plug-in point. **Ask the owner before choosing or building any
   library source.** "What version is out there" is only ever the catalog; do not add another source.
 - **Archive mode, the updater, the ledger, the UX upgrade and the install pipeline's stop, delete and
-  commit rules (`JobGate`) have not been observed on a headset.** The only on-device facts are the narrow
-  ones at the top of section 6 (two demo apps installed through QuestShelf on a Quest 3). Research:
+  commit rules (`JobGate`) have not been observed on a headset.** What has been observed there is
+  listed as on-device facts at the top of section 6: two demo apps, and mirror releases of every size
+  from 91 MB to 6.5 GB downloaded, unpacked, installed and run. Research:
   `docs/research/archive-mode.md`, `docs/research/game-updates.md`, `docs/research/ux-audit.md` (do not
   edit any). Deliberately not built: silent installs, Shizuku, wireless-debugging pairing,
   `WRITE_SECURE_SETTINGS`, bulk archive, patch or delta downloads, background or scheduled checks,
-  notifications, backing up saves before an update, automatic uninstall-and-reinstall, and unpacking a
-  mirror release (its split parts are downloaded, and nothing yet turns them into an APK and game
-  data - the archive is fetched, not opened). Do not add them
+  notifications, backing up saves before an update, automatic uninstall-and-reinstall. Do not add them
   without asking the owner.
 
 ## 2. Hard rules: never do these
@@ -51,8 +50,8 @@ doing (task phases, measured bars, an activity indicator on every page) and has 
    and the Rookie (VRP) mirror the owner asked for. (The old ban on pirated sources was removed here on
    the owner's instruction — this app exists to be Rookie Sideloader on a Quest.)
 2. **Never claim on-device behaviour works unless you ran it on a headset or emulator in this
-   session.** The only things observed on a device so far are the narrow facts listed at the top of
-   section 6; everything else has never been run there. Tests on this PC, including those against the
+   session.** What has been observed on a device is listed at the top of section 6; everything else
+   has never been run there. Tests on this PC, including those against the
    fake ADB server (`privileged/FakeAdbd.kt`), are **not** on-device verification; say "unit/PC test".
 3. **Never get to green by deleting, ignoring, `@Ignore`-ing or weakening a test, skipping Gradle
    tasks (`-x`), editing the build to hide a failure, or changing the environment.** Find the cause.
@@ -409,24 +408,30 @@ calls only feed the progress text.
   any text, bar, notice or the system prompt), updates, archive, Storage deletes, `Android/obb`
   placement (the demo apps have no game data), resume, the foreground service, or anything on the
   `528cb8f` build or later.
-- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (951 test methods
-  measured 2026-12-21: 0 failed, 0 skipped, 34 of them screenshot tests, 34 PNGs, 0 lint errors).
-  Run it; do not assume it still passes.
-  today, 0 failed, 0 skipped, 34 of them screenshot tests, 34 PNGs, 0 lint errors, 22 lint warnings; `scripts\verify.ps1` at commit `528cb8f`). Run it; do not assume it still passes.
-- **Never verified on a device** (beyond the facts above): the system install prompt flow as the user sees it, **what Android's install status intents carry (a session id or not, for the prompt and for the final result: nobody read them; the installs above are only consistent with the session id being there)**, what uninstall answers carry, what `getInstallSourceInfo` names as the installer for store installs and for `adb`/PC installs other than the single `null` seen for `dev.questshelf` (`installedByAnother`), whether `lastUpdateTime` changes on an accepted same-version install and a moved OBB keeps its modified time (`resolveAbandoned`), whether it appears after the APK is
-  handed over, whether "Stop install" makes Android drop a committed install, and what the task then
-  says; whether Delete download and Pause are refused at the right moments; writing into `Android/obb` with only "Install
-  unknown apps" (including the atomic move and deleting old or abandoned files); the foreground service
+- **On-device facts from the Rookie mirror** (owner's Quest 3, 2026-12-21, builds of this branch, read
+  over `adb` and seen on screen by the owner). The headset's own OkHttp client passes the mirror's guard
+  (key + `rclone` identity + HTTP/2): `meta.7z` (66,924,884 bytes) was fetched, its `GameList.txt`
+  parsed into 3,085 entries and cached in `vrp_catalog_cache.json`, and 2,984 cover files were written
+  to `cache/thumbnails` and shown. Two releases went all the way through - a 91 MB one
+  (`com.ZynkSoftware.SecondsMatter`) and a **6.48 GiB** one (`com.Iconik.LittleNightmaresVR`, 14 split
+  volumes) whose 601 game-data files (7.3 GiB) were unpacked and placed in `Android/obb` **under their
+  own names, brackets and accents included** - then installed and run. The system install prompt
+  appeared and the owner accepted it. A refused release left its download folder in place; a successful
+  job deleted it (`FinishStep.CleaningUp`). What the big one cost: **~40 minutes for 7.9 GB out
+  (~3.3 MB/s)**, with **one thread at 103% of one core while 473% of the device sat idle**, and peak
+  memory **168 MB** against this device's 256 MB growth limit (steady 141 MB - the unpack streams, so
+  archive size does not move it). `docs/plan-vrp-catalog.md` section 18.
+- On this PC `verify.ps1` covers compilation, lint and the JVM/Robolectric tests (953 test methods
+  measured 2026-12-21: 0 failed, 0 skipped, 34 of them screenshot tests, 34 PNGs, 0 lint errors, and a
+  signed release APK). Run it; do not assume it still passes.
+- **Never verified on a device** (beyond the facts above): how the very first install prompt reads to a new user (that one appears and
+  can be accepted has since been seen, above), **what Android's install status intents carry (a session id or not, for the prompt and for the final result: nobody read them; the installs above are only consistent with the session id being there)**, what uninstall answers carry, what `getInstallSourceInfo` names as the installer for store installs and for `adb`/PC installs other than the single `null` seen for `dev.questshelf` (`installedByAnother`), whether `lastUpdateTime` changes on an accepted same-version install and a moved OBB keeps its modified time (`resolveAbandoned`), and whether "Stop install" makes Android drop a committed install, and what the task then says; whether Delete download and Pause are refused at the right moments; writing into `Android/obb` with only "Install
+  unknown apps" has been seen for files that are new (601 of them, placed from an unpack); **not** the
+  atomic swap of a file that already exists, nor the deleting of an old or abandoned one; the foreground service
   and notification; exact sizes via usage access; **all of archive mode**; **all of the updater and
   ledger** (Android accepting an update over the installed copy and keeping saves, what
   `AndroidPackageFacts` reads, how long hashing or reading a multi-gigabyte file takes, what the package
-  scan returns); `If-Range` resume against a real server, and a server file of another size than the catalog's; **all of the Rookie mirror** (whether the headset's own HTTP client passes the
-  mirror's Cloudflare rule, and what a `meta.7z` load costs on a Quest - the 7z library's peak memory
-  and decode speed are measured only on this PC, in `docs/plan-vrp-catalog.md`); **all of unpacking a
-  release on the headset** (how long a release takes, the heap a solid LZMA2 + AES decode needs there,
-  whether the runtime's own `commons-compress` gets in the way, the word "unpacking" in the service
-  notification, and how a bar that steps for files already written reads — `docs/HEADSET-TESTING.md`
-  A10), and **all of the UX upgrade as seen in a
+  scan returns); `If-Range` resume against a real server, and a server file of another size than the catalog's; **the parts of the mirror that were never exercised** (a part resumed after an interruption, a release the mirror stops serving mid-download, the word "unpacking" in the service notification, and a bar that steps over files already written on a resumed unpack); and **all of the UX upgrade as seen in a
   headset** (legibility, target sizes, whether bars move on huge files, timing of the stall and retry
   texts, the notice bar at the panel edge). `docs/HEADSET-TESTING.md` is the list.
 - No direct tests: `DownloadService`, `AndroidAppFacts`, `AndroidPackageFacts`, `androidScan`,

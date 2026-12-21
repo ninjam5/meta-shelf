@@ -219,11 +219,19 @@ carry and what the app shows.
   download folder keeps the archive: press Try again, not Delete download, because only the header is
   read again. Never uninstall QuestShelf while a large download is unfinished - uninstalling takes the
   download folder with it.
-- **Also write down, if you can:** how long the unpacking took, and whether the app ever looked stuck or
-  was closed by the system. Nobody has measured a multi-gigabyte solid archive on a headset
-  (`docs/plan-vrp-catalog.md` section 18).
+- **Also write down, if you can:** how long the unpacking took on a *different* release or headset, and
+  whether the app ever looked stuck or was closed by the system. The first figure exists now (below,
+  ~3.3 MB/s on a Quest 3), but a release packed differently - or a game with a nested archive, which is
+  still refused - has never been tried there.
 - **Code:** `data/Catalog.kt` (`UNSAFE_NAME_CHARS`), `tasks/GameTaskManager.kt` (`unpackRelease`),
-  `unpack/ReleaseUnpacker.kt`. PC-tested only.
+  `unpack/ReleaseUnpacker.kt`.
+- **Measured 2026-12-21 on Quest 3: passed.** The 6.5 GB release unpacked, installed and ran. It came
+  out as 601 game-data files (7.3 GiB) written between 18:48 and 19:28 - **~40 minutes, ~3.3 MB/s** -
+  with one thread at 103% of one core while `top` showed 473% of the device idle, so it is busy decoding
+  and not waiting on storage. Peak memory **168 MB** against this device's 256 MB growth limit, flat
+  from start to finish: an archive ten times bigger costs the same memory, because the unpack streams.
+  Afterwards the successful job deleted the download folder, as it always does, so an update of a mirror
+  release downloads again.
 
 ### A9b. The covers and the note that ride along with the list
 - **Do:** turn on the mirror, load the list, look at the Library grid; then open a title and look at its
