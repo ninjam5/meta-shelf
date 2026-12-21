@@ -605,7 +605,15 @@ is the one the job already does for every source.
   verified offline against both `7z` fixtures, over files and over a range-answering local server —
   which produced the same entry list both ways. What it has never done is reach the mirror: from this
   PC the mirror answers 403, so the survey still has not run.
-- Whether the headset's own HTTP client passes the Cloudflare rule (`rclone/v1.70` is what this PC uses).
+- Whether the mirror will answer QuestShelf at all. Measured on 2026-12-21, on a Quest 3 and on this
+  PC in the same minutes: the headset's request goes out and is acknowledged, and nothing answers; this
+  PC gets Cloudflare's block page. Ruled out by measurement, not by theory — **not the address** (it is
+  the `baseUri` in the user's own `public.json`), **not the password** (same file), **not the key** (the
+  only 64-hex string in the installed `AndroidSideloader.exe` is the one `data/VrpMirror.kt` sends), and
+  **not the IP** (Rookie fetched `meta.7z` successfully from this machine while our requests were
+  refused). What is left: the request burst (see the trap below) or the client itself. The test that
+  separates them: after 20+ minutes of silence, one request — if `curl` is refused in the same minute
+  that `rclone.exe` succeeds, it is the client, not the network, and the answer is with the mirror.
 - What unpacking costs on a Quest: time, and the heap a solid LZMA2 + AES decode needs at the mirror's
   dictionary size. Measured on a PC JVM only (`docs/HEADSET-TESTING.md` A10).
 
@@ -614,6 +622,15 @@ is the one the job already does for every source.
 - `Game.apks` means "the APK set to hand to Android". Split archive parts are a separate download list
   (`extraPartsOf`); merging them into `apks` hands the installer three files.
 - OkHttp reports **no body length for a `HEAD`** — read `Content-Length`.
+- **The mirror refuses bursts.** Rookie's own release notes say it now paces mirror requests — one
+  minute after an error, growing to thirty — "instead of retrying in a burst". A script that polled
+  every two minutes kept itself blocked for an hour. One request, then back off; `scripts/vrp-survey.sh`
+  does this (`WAITS="60 180 600 1800"`). The app is already polite (nothing retries a list load by
+  itself), and should stay that way.
+- **Rookie is not a plain HTTP client.** It drives `rclone` (v1.72.1 for 3.4, 1.76.0 for the 3.5 beta)
+  with a generated config and the `:http:` backend, and passes the key in the environment rather than
+  on the command line — so "what Rookie sends" is not a request OkHttp can imitate header for header,
+  and a Go TLS fingerprint is a real difference if the mirror's guard ever turns out to look at that.
 - The mirror's two 403s mean different things: a body of `Invalid API key` is the key, while
   Cloudflare's `Sorry, you have been blocked` page is the device or the request rate and the key is
   fine. The same status, opposite advice — `data/VrpCatalogSource.kt` `answerProblem` hedges for both.

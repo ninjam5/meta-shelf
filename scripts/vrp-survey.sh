@@ -20,8 +20,21 @@ CACHE="${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1"
 BASE="https://go.srcdl1.xyz/"
 KEY="6ca62a7d57d5eff818789f441eac3af033877be9eed862865aea6d2afb6f2091"
 PROBE="${BASE}meta.7z"
-MAX_WAIT_TRIES=20
-WAIT_SECONDS=120
+# Back off like the client does, not like a script: Rookie's own release notes say it pauses mirror
+# requests for a minute after an error, growing to thirty, "instead of retrying in a burst" - because
+# bursts are what the mirror refuses. A flat two-minute poll was measured prolonging the block.
+WAITS="60 180 600 1800"
+LEVEL=0
+wait_seconds() { echo "    (mirror refused; waiting $(echo $WAITS | cut -d" " -f$((LEVEL + 1))) s)" >&2; }
+pause() {
+    local s
+    s="$(echo "$WAITS" | cut -d" " -f"$((LEVEL + 1))")"
+    [ -n "$s" ] || s=1800
+    echo "    (mirror refused; waiting $s s before the next request)"
+    sleep "$s"
+    [ "$LEVEL" -lt 4 ] && LEVEL=$((LEVEL + 1))
+}
+reset_pace() { LEVEL=0; }
 
 CP=""
 for jar in commons-compress-1.21.jar xz-1.10.jar; do
@@ -39,15 +52,15 @@ mirror_answers() {
 
 {
     echo "=== survey start $(date -Is)"
-    tries=0
     until mirror_answers; do
-        tries=$((tries + 1))
-        if [ "$tries" -ge "$MAX_WAIT_TRIES" ]; then
-            echo "=== gave up waiting for the mirror after $tries tries, $(date -Is)"
+        # Four waits, one minute to thirty; after that the block is not a burst and this PC should stop.
+        if [ "$LEVEL" -ge 4 ]; then
+            echo "=== gave up after waiting up to 30 minutes between probes, $(date -Is)"
             exit 0
         fi
-        sleep "$WAIT_SECONDS"
+        pause
     done
+    reset_pace
     echo "=== mirror answering, $(date -Is)"
 
     failures=0
@@ -65,7 +78,8 @@ mirror_answers() {
             echo "=== stopped: three releases failed in a row, $(date -Is)"
             exit 0
         fi
-        sleep 1.5
+        # Two releases a second apart is a burst by the mirror's own definition.
+        if [ "$failures" -gt 0 ]; then pause; else reset_pace; sleep 5; fi
     done < "$NAMES"
     echo "=== survey done, $(date -Is)"
 } >> "$OUT" 2>&1

@@ -172,11 +172,19 @@ carry and what the app shows.
   installed like any other game's. The parts are what to look at first: they are fetched in order, the
   total counts all of them, and a mirror that refuses mid-probe ends the job saying so instead of
   downloading a shorter list.
-- **Not known yet:** whether the headset's own HTTP client passes the mirror's Cloudflare rule (this PC
-  is refused today), how long a list load takes on a Quest, and the memory a decode needs. Measuring the
-  same decode on this PC is in `docs/plan-vrp-catalog.md`. A9 has never been run on a device at all,
-  because the mirror refuses this PC: nothing about the switch, the list or the parts has been seen on a
-  headset.
+- **Seen on a Quest 3 (2026-12-21, build 0.1.0, first time any of this ran on a device):** turning the
+  switch on does change the source — the Library page said it was loading from `go.srcdl1.xyz` — and
+  when the mirror does not answer, the failure reaches the screen as a message rather than a silent
+  spinner or a crash. That is the whole load-and-report path, verified on a headset.
+- **Also measured, from the PC while it ran:** the request really leaves the headset (TCP and TLS to a
+  Cloudflare address, our request acknowledged) and nothing comes back; no scratch file is ever
+  created, so the 64 MB never starts. Memory sat at about 40 MB the whole time (device growth limit
+  256 MB, `heapsize` 512 MB), so the decode question below never got exercised.
+- **Not known yet:** whether the mirror will answer this client at all (see `docs/plan-vrp-catalog.md`
+  section 14 for what has been ruled out: not the address, not the password, not the key, not the
+  address the PC shares with the headset), how long a list load takes on a Quest, and the memory a
+  decode needs — measured on a PC JVM only so far. A9's download and A10's unpack have still never run
+  on a device, because nothing has ever been downloaded.
 - **Code:** `data/VrpMirror.kt`, `data/VrpCatalogSource.kt`, `data/VrpList.kt`,
   `data/CatalogRepository.kt` (`sourceFor`), `ui/SettingsScreen.kt` (`VrpMirrorCard`).
 
