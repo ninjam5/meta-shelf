@@ -1,4 +1,6 @@
-# Runs every check for the project: unit tests, screenshot tests, the debug APK build and lint.
+# Runs every check for the project: unit tests, screenshot tests, the debug and release APK builds,
+# and lint. The release APK is part of the check because it is the file to hand to somebody else,
+# and shrinking can break something a debug build never shows (see app/proguard-rules.pro).
 # Exits non-zero if anything failed. Usage:  powershell -ExecutionPolicy Bypass -File scripts\verify.ps1
 
 $ErrorActionPreference = 'Stop'
@@ -9,7 +11,7 @@ Set-ProjectJavaHome
 
 # --continue: run every check even if an earlier one fails, so one run shows all problems.
 # Nothing is excluded: testDebugUnitTest includes the screenshot tests in dev.questshelf.screenshots.
-$gradleExit = Invoke-Gradle @('--continue', '--console=plain', ':app:testDebugUnitTest', ':app:assembleDebug', ':app:lintDebug')
+$gradleExit = Invoke-Gradle @('--continue', '--console=plain', ':app:testDebugUnitTest', ':app:assembleDebug', ':app:lintDebug', ':app:assembleRelease')
 
 $problems = New-Object System.Collections.Generic.List[string]
 if ($gradleExit -ne 0) { $problems.Add("Gradle exited with code $gradleExit") }
@@ -48,6 +50,12 @@ if ($shots.Count -lt $screenshotTests) {
 $apk = Join-Path $ProjectRoot 'app\build\outputs\apk\debug\app-debug.apk'
 if (-not (Test-Path $apk)) { $problems.Add('The debug APK was not built') }
 
+# The release APK is the one to give away. Without a signing key (local.properties, keystore/) AGP
+# names the output app-release-unsigned.apk; that is reported rather than failed, because a worktree
+# legitimately has no key. An unsigned APK cannot be installed, so the line says which one it is.
+$releaseApk = Join-Path $ProjectRoot 'app\build\outputs\apk\release\app-release.apk'
+$releaseUnsigned = Join-Path $ProjectRoot 'app\build\outputs\apk\release\app-release-unsigned.apk'
+
 # ---- lint ----
 $lintXml = Join-Path $ProjectRoot 'app\build\reports\lint-results-debug.xml'
 $lintErrors = 0; $lintWarnings = 0
@@ -72,6 +80,14 @@ if (Test-Path $apk) {
     Write-Host ("APK:         {0} ({1:N1} MB)" -f $apk, ((Get-Item $apk).Length / 1MB))
 } else {
     Write-Host 'APK:         not built'
+}
+if (Test-Path $releaseApk) {
+    Write-Host ("Release APK: {0} ({1:N1} MB, signed with the release key)" -f $releaseApk, ((Get-Item $releaseApk).Length / 1MB))
+} elseif (Test-Path $releaseUnsigned) {
+    Write-Host ("Release APK: {0} ({1:N1} MB, UNSIGNED - no keystore on this machine; see local.properties)" -f $releaseUnsigned, ((Get-Item $releaseUnsigned).Length / 1MB))
+} else {
+    $problems.Add('The release APK was not built')
+    Write-Host 'Release APK: not built'
 }
 Write-Host ("Lint:        {0} error(s), {1} warning(s)  (report: app\build\reports\lint-results-debug.html)" -f $lintErrors, $lintWarnings)
 

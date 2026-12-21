@@ -758,3 +758,39 @@ Built on `vrp-catalog-impl`, in one pass over the archive (`data/Thumbnails.kt`,
 Not built, on purpose: any pruning of covers that leave the list (they are cache, and Android takes the
 folder when it needs the room), and descriptions from anywhere else. **What has not been seen is the
 thing itself: no human has looked at a cover on a headset** (`docs/HEADSET-TESTING.md` A9b).
+
+## 17. A release build to hand out (2026-12-21)
+
+The app is worth giving to somebody now that a real game installs from the mirror, and a debug APK is a
+rude thing to ask a friend to download. `buildTypes.release` therefore shrinks: **42.8 MB debug → 3.2 MB
+release**, signed with a key of the project's own. R8 ships with AGP, so this added no dependency.
+
+One thing R8 would have broken silently, and this is the finding worth keeping:
+
+- OkHttp chooses its platform integration with `Class.forName("okhttp3.internal.platform.…")`. Shrunk,
+  those classes are renamed (measured in `app/build/outputs/mapping/release/mapping.txt`:
+  `Android10Platform -> f4`), the lookup fails, and OkHttp quietly falls back without Android's TLS and
+  ALPN handling. This mirror **answers 403 to HTTP/1.1** (section 12), so the failure would have looked
+  like a dead mirror, on the one path the whole app is for. `app/proguard-rules.pro` keeps
+  `okhttp3.internal.platform.**`; the APK grew 16 KB. OkHttp's own shipped rules only `-dontwarn` them.
+- What did *not* need help: `kotlinx-serialization`, which the catalog cache, the ledger and the install
+  and archive records all run on. Its own R8 rules are in the merged set (`configuration.txt` shows
+  `kotlinx-serialization-common.pro`), so the generated serializers work renamed. This was checked on the
+  built mapping file rather than assumed, because a renamed serializer would only show up as a cache that
+  never loads.
+- `commons-compress`, `xz` and `dadb` ship no rules and need none here: the 7z path is called directly and
+  looks nothing up by name.
+
+The key lives outside git: `keystore/questshelf-release.keystore`, with the four `questshelf.*`
+properties in `local.properties` (also ignored). It is PKCS12, whose key password is its store password.
+Losing it means every installed copy has to be uninstalled and reinstalled, so it is backed up outside
+the project as well. `scripts/verify.ps1` now builds the release APK as well and prints which kind it
+produced; on a machine or worktree without the key it comes out `UNSIGNED`, which is reported and not
+failed, because such a checkout can still build, test and lint everything.
+
+**Not verified: the release APK has never run on a headset.** That matters more than it sounds — R8
+problems appear at runtime, and the unit tests run unshrunk code. The smoke test that covers the most in
+thirty seconds is the mirror list load, because it leans on OkHttp, TLS, HTTP/2, the key, 7z decoding and
+serialization at once. Note also that a debug-signed and a release-signed copy cannot replace one
+another: the first release install needs an uninstall, which clears QuestShelf's records and any download
+in progress.

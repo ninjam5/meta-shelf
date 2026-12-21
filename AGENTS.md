@@ -211,6 +211,10 @@ doing (task phases, measured bars, an activity indicator on every page) and has 
   Java 17+, else uses that folder. When you call `gradlew.bat` yourself, set `JAVA_HOME` in the shell
   session first; do not change it permanently or edit Gradle files to work around it.
 - Android SDK `E:\AndroidSDK` (`local.properties`, git-ignored). Gradle wrapper 9.4.1 (`gradlew.bat`).
+- The **release signing key** is not in the repository: `keystore/` and the four `questshelf.*` lines in
+  `local.properties` are both git-ignored. Keep a backup elsewhere — a lost key means every installed
+  copy must be uninstalled and reinstalled. It is PKCS12, whose key password *is* its store password.
+  Without the key `assembleRelease` still builds, unsigned.
 - Versions are pinned to **Kotlin 2.2.10** and **Android Gradle Plugin 9.2.1** (`build.gradle.kts`,
   `app/build.gradle.kts`). AGP 9 has Kotlin built in, so there is no `kotlin-android` plugin. On a
   Kotlin metadata or version error, pick a compatible version; do not simply upgrade; tell the owner.
@@ -248,6 +252,7 @@ assume which branch is checked out; look with `git status` / `git branch --show-
 | Read the Rookie mirror: its request, its list, its `meta.7z` | `data/VrpMirror.kt` (request identity, address rule), `data/VrpList.kt` (the mirror's list -> `Catalog`), `data/VrpCatalogSource.kt` (fetch and decode), `data/VrpVolumes.kt` + `CatalogSource.volumesOf` (how many split parts a release has,
   asked once per job in `GameTaskManager.prepareDownload`; `VrpVolumesTest`) the switch is `data/Settings.kt` + `CatalogRepository.sourceFor`. `docs/plan-vrp-catalog.md` is the plan and the measurements |
 | Change where a library's own cover pictures live, or which tiles show one | `data/Thumbnails.kt`, `data/VrpCatalogSource.kt` (`readExtras`), `ui/Common.kt` (`GameArt`), `ThumbnailCacheTest.kt` |
+| Change the release build, its shrinking or its signing | `app/build.gradle.kts` (`buildTypes.release`, the `local.properties` read above it), `app/proguard-rules.pro`, `scripts/verify.ps1` |
 | Change search ranking | `search/SearchIndex.kt`, `SearchIndexTest.kt` |
 | Change downloads (resume, checksum, retry, size limit) | `download/FileDownloader.kt` (one file, `If-Range`, `FileSizeMismatchException`), `tasks/GameTaskManager.kt` (`downloadAll`), `FileDownloaderTest.kt`, `PipelineSafetyTest.kt` |
 | Change what an update downloads, skips or removes, or which entries are refused | `update/UpdatePlanner.kt` (`planUpdate`, `gameDataRefusal`, pure), `UpdatePlannerTest.kt`; rule 15 |
@@ -290,8 +295,7 @@ assume which branch is checked out; look with `git status` / `git branch --show-
 | Change the screenshots | `ui/` code, then `scripts/screenshots.ps1`; harness `screenshots/ScreenshotTest.kt`, sample data `screenshots/UpdatesWorld.kt` |
 | Change docs | `AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/HEADSET-TESTING.md`, `README.md`, `CLAUDE.md`; `docs/research/` is not edited |
 
-Not present: a database, DI, navigation library, instrumented (`androidTest`) tests, CI, a release
-signing config.
+Not present: a database, DI, navigation library, instrumented (`androidTest`) tests, or CI. A release signing config exists (section 3).
 
 ## 5. Input-safety checks that must not be weakened
 
@@ -376,7 +380,10 @@ calls only feed the progress text.
 .\scripts\screenshots.ps1     # re-render UI screenshots into docs\screenshots\
 ```
 
-- `verify.ps1` runs `:app:testDebugUnitTest :app:assembleDebug :app:lintDebug` with `--continue`, and
+- `verify.ps1` runs `:app:testDebugUnitTest :app:assembleDebug :app:lintDebug :app:assembleRelease` with
+  `--continue` — the release APK is built and reported too, because that is the file to hand to someone
+  else. A machine with no signing key gets it unsigned and the summary says `UNSIGNED`; that is a note,
+  not a failure, so a worktree without the key still checks clean. And
   fails on: Gradle failure, no test results, failed tests, **skipped or ignored tests**, no screenshot
   tests, fewer PNGs than screenshot tests, no APK, no lint report, lint errors. It ends with
   `RESULT: OK` or `RESULT: FAILED` and reasons. Quote that.

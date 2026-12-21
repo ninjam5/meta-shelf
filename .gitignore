@@ -1,6 +1,9 @@
 .gradle/
 build/
 local.properties
+# The release signing key. It lives beside the code and must never be cloned with it:
+# the passwords are in local.properties, which is ignored just above. See app/build.gradle.kts.
+/keystore/
 .idea/
 *.iml
 .kotlin/

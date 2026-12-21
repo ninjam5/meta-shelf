@@ -1,8 +1,22 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
 }
+
+// The release signing key is read from local.properties (git-ignored, like the SDK path) and points
+// at keystore/, which is git-ignored too. A signing key that travels with the clone is not a signing
+// key, and a machine without one can still build, test and lint: the release build then simply comes
+// out unsigned, and scripts/verify.ps1 says so instead of pretending otherwise.
+val localProperties = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) file.inputStream().use { load(it) }
+}
+fun signingProperty(name: String): String? = localProperties.getProperty(name)?.trim()?.takeIf { it.isNotEmpty() }
+val releaseKeystore = signingProperty("questshelf.storeFile")?.let { rootProject.file(it) }
+val releaseSigningAvailable = releaseKeystore != null && releaseKeystore.isFile
 
 android {
     namespace = "dev.questshelf"
@@ -17,9 +31,34 @@ android {
         versionName = "0.1.0"
     }
 
+    signingConfigs {
+        if (releaseSigningAvailable) {
+            create("release") {
+                storeFile = releaseKeystore
+                storePassword = signingProperty("questshelf.storePassword")
+                keyAlias = signingProperty("questshelf.keyAlias")
+                keyPassword = signingProperty("questshelf.keyPassword")
+            }
+        }
+    }
+
     buildTypes {
+        // The build to hand to somebody else. Minification is not decoration: the debug APK is 42.8 MB
+        // and most of that is libraries nobody strips, which is a rude thing to ask a friend to
+        // download. R8 comes with the Android Gradle Plugin, so this adds no dependency.
+        //
+        // No proguard-rules.pro: nothing here looks a class up by name at runtime except
+        // kotlinx-serialization's generated serializers and OkHttp's platform classes, and both ship
+        // their own R8 rules. That is checked on the built APK rather than assumed - see
+        // docs/plan-vrp-catalog.md section 17 - and if a future dependency breaks this, its keep rule
+        // goes here with the reason next to it.
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (releaseSigningAvailable) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

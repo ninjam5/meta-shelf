@@ -87,6 +87,34 @@ command is offered instead. It is untried: nobody has checked on a real headset 
 adb shell appops set dev.questshelf REQUEST_INSTALL_PACKAGES allow
 ```
 
+## Handing it to somebody else
+
+Build the release APK: the same app, shrunk from 42.8 MB to about 3.2 MB and signed with your own key.
+
+```powershell
+$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"; .\gradlew.bat assembleRelease
+```
+
+The signing key is not in the repository. `keystore\questshelf-release.keystore` and the four
+`questshelf.*` lines in `local.properties` are both git-ignored, so **back those two up somewhere
+safe**: if the key is lost, every installed copy has to be uninstalled and reinstalled, because Android
+will not let a differently-signed app replace it. On a machine without the key the build still works and
+the APK comes out unsigned (the check says so).
+
+Then send `appuild\outputspkeleasepp-release.apk` — chat, Drive, a link — and the other
+person does this on their headset, with no PC:
+
+1. Settings, System: turn on **Unknown sources** (the headset needs Developer Mode, which is free).
+2. Open the file in the headset's Browser. It downloads and offers Install.
+3. In QuestShelf's Settings, turn on **Rookie mirror**. Nothing to type: the mirror's address, key and
+   archive password are built-in defaults.
+
+Two things worth telling them: the first library load takes around half a minute and writes about 65 MB
+of cover pictures into the app's cache; and archive mode is the one feature that needs a PC, so that
+switch can stay alone. A debug-signed copy and a release-signed copy cannot replace one another, so
+switching from one to the other needs an uninstall — which clears QuestShelf's own records and any
+download in progress.
+
 ## Archive mode setup
 
 Archive mode uses Android's "uninstall but keep data", which an ordinary app is not allowed to do. So
