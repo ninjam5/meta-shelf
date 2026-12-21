@@ -7,10 +7,13 @@ import java.security.MessageDigest
 /**
  * What a Rookie (VRP) public mirror needs to answer, and how a release name becomes an address.
  *
- * Two measured facts about the live mirror shape this class (see `docs/research/vrp-catalog.md`):
- * it refuses a request unless **both** a current `X-API-Key` and an allowed `User-Agent` are present
- * (`rclone/v1.70` passes; `okhttp/4.12.0` and the Dalvik default get a Cloudflare 403), and it keeps
- * every release in a folder named by a hash of the release name rather than by the name itself.
+ * Three measured facts about the live mirror shape this class (see `docs/research/vrp-catalog.md` and
+ * `docs/plan-vrp-catalog.md` section 14): it refuses a request unless **both** a current `X-API-Key`
+ * and an allowed `User-Agent` are present (`rclone/v1.70` passes; `okhttp/4.12.0` and the Dalvik
+ * default get a Cloudflare 403); it refuses them unless the connection negotiates **HTTP/2** — the same
+ * refused request is answered as soon as `h2` is offered in ALPN, so an HTTP/1.1 client sees only a
+ * block page however correct its headers are; and it keeps every release in a folder named by a hash
+ * of the release name rather than by the name itself.
  *
  * Both the key and the address go stale in the real world — the operator rotates the key and the
  * mirror host has already moved once — so they arrive as arguments. The defaults here are only what

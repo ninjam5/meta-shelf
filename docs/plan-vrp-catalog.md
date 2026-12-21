@@ -617,7 +617,10 @@ is the one the job already does for every source.
   `206 protocol=h2`; while `curl` on HTTP/1.1 and `java.net.http` pinned to HTTP/1.1 were both refused
   with the Cloudflare page. The only thing that changed between refused and served was whether `h2` was
   offered in ALPN. `scripts/vrp-probe-jvm.java` (HTTP/1.1, refused) and its HTTP/2 variant (206) are the
-  pair that proves it.
+  pair that proves it. And the older rules still hold — the same probe, still on h2, with OkHttp's own
+  `okhttp/4.12.0` User-Agent was refused, and so was a request with no key at all. The mirror therefore
+  wants **three things at once: a valid key, a `rclone/...` User-Agent, and `h2` in ALPN.** QuestShelf
+  sends the first two already (`data/VrpMirror.kt`), so the third is the whole remaining question.
 - **The one thing still unknown, and it is a device question:** whether OkHttp on Quest 3 offers `h2`.
   Android has had ALPN since API 24, so it probably does — and if it does, the app already works and the
   headset's refusal was the HTTP/1.1 fallback or something beside it. If the device turns out to offer
